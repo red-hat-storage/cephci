@@ -240,35 +240,46 @@ def run(ceph_cluster, **kw):
     )
 
     neg_export_session = [None]
+    failed = []
     try:
         for phase_idx, workflow_key in enumerate(phases, start=1):
-            _run_negative_workflow(
-                ceph_cluster,
-                config,
-                workflow_key,
-                phase_idx,
-                len(phases),
-                neg_export_session,
-            )
             workflow = NEGATIVE_WORKFLOWS[workflow_key]
             try:
+                _run_negative_workflow(
+                    ceph_cluster,
+                    config,
+                    workflow_key,
+                    phase_idx,
+                    len(phases),
+                    neg_export_session,
+                )
                 wait_for_ceph_health(
                     ceph_cluster, config, context=f"post-{workflow['tc']}"
                 )
-            except ConfigError as exc:
-                log.error("Post-%s health check failed: %s", workflow["tc"], exc)
-                return 1
+            except Exception as exc:
+                log.error(
+                    "%s (%s) failed; continuing remaining phases: %s",
+                    workflow_key,
+                    workflow["tc"],
+                    exc,
+                )
+                failed.append(f"{workflow['tc']}: {exc}")
 
         try:
             wait_for_ceph_health(ceph_cluster, config, context="post-suite")
         except ConfigError as exc:
             log.error("Post-suite health check failed: %s", exc)
+            failed.append(f"post-suite health: {exc}")
+
+        if failed:
+            log.error(
+                "Ingress negative session finished with %d failure(s): %s",
+                len(failed),
+                "; ".join(failed),
+            )
             return 1
         log.info("Ingress negative test session completed successfully")
         return 0
-    except Exception as exc:
-        log.error("Ingress negative test session failed: %s", exc)
-        return 1
     finally:
         if neg_export_session[0] is not None:
             try:

@@ -2,6 +2,8 @@
 
 # Timeouts (seconds)
 DEPLOY_TIMEOUT = 300
+# Reboot path: mgr may keep "host is offline" ~10m after SSH is back
+REBOOT_DAEMON_TIMEOUT = 900
 IO_RESUME_TIMEOUT = 300
 IO_JOIN_TIMEOUT = 120
 MARKER_IO_TIMEOUT = 60

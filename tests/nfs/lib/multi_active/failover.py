@@ -7,7 +7,7 @@ from ceph.waiter import WaitUntil
 from cli.exceptions import OperationFailedError
 from cli.utilities.utils import reboot_node
 from tests.nfs.lib.multi_active.config import NfsMultiActiveConfig
-from tests.nfs.lib.multi_active.constants import log_section
+from tests.nfs.lib.multi_active.constants import REBOOT_DAEMON_TIMEOUT, log_section
 from tests.nfs.lib.multi_active.validation import NfsMultiActiveValidation
 from utility.log import Log
 
@@ -80,11 +80,43 @@ class NfsMultiActiveFailover:
         )
 
     @staticmethod
+    def wait_orch_host_online(client, hostname, timeout=REBOOT_DAEMON_TIMEOUT):
+        """Wait until *hostname* is no longer Offline in ``ceph orch host ls``."""
+        log_section(log, f"WAIT ORCH HOST ONLINE — {hostname}")
+        last_status = None
+        for _ in WaitUntil(timeout=timeout, interval=10):
+            out, _ = client.exec_command(
+                sudo=True, cmd="ceph orch host ls -f json", check_ec=False
+            )
+            try:
+                hosts = json.loads((out or "[]").strip() or "[]")
+            except json.JSONDecodeError:
+                hosts = []
+            match = next(
+                (h for h in hosts if (h.get("hostname") or "") == hostname),
+                None,
+            )
+            if match is None:
+                last_status = "missing"
+                log.info("Host %s not yet listed in orch host ls", hostname)
+                continue
+            last_status = str(match.get("status") or "").strip() or "online"
+            if last_status.lower() != "offline":
+                log.info("Orch host %s is online (status=%r)", hostname, last_status)
+                return
+            log.info("Waiting for orch host %s to leave Offline", hostname)
+        raise OperationFailedError(
+            f"Timed out after {timeout}s waiting for orch host {hostname!r} "
+            f"to leave Offline (last_status={last_status!r})"
+        )
+
+    @staticmethod
     def wait_nfs_daemons(
         validator,
         nfs_name,
         expected_count,
         exclude_host=None,
+        require_host=None,
         timeout=300,
         timings=None,
     ):
@@ -100,13 +132,18 @@ class NfsMultiActiveFailover:
                 daemon.get("hostname") == exclude_host for daemon in running
             ):
                 continue
+            if require_host and not any(
+                daemon.get("hostname") == require_host for daemon in running
+            ):
+                continue
             if len(running) == expected_count:
                 hosts = [daemon.get("hostname") for daemon in running]
                 log.info(
-                    "%d NFS daemon(s) running on %s (excluded %r)",
+                    "%d NFS daemon(s) running on %s (excluded %r, require %r)",
                     expected_count,
                     hosts,
                     exclude_host,
+                    require_host,
                 )
                 if timings is not None:
                     timings["nfs_ready"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -118,6 +155,7 @@ class NfsMultiActiveFailover:
             timeout,
             last_daemons,
             NfsMultiActiveValidation.running_daemons(last_daemons),
+            extra=(f"require_host={require_host!r}" if require_host else None),
         )
 
     @staticmethod
@@ -271,6 +309,7 @@ class NfsMultiActiveFailover:
         nfs_name,
         expected_count,
         exclude_host=None,
+        require_host=None,
         timeout=300,
         timings=None,
     ):
@@ -296,13 +335,20 @@ class NfsMultiActiveFailover:
                 d.get("hostname") == exclude_host for d in haproxy + keepalived
             ):
                 continue
+            if require_host and (
+                not any(d.get("hostname") == require_host for d in haproxy)
+                or not any(d.get("hostname") == require_host for d in keepalived)
+            ):
+                continue
             if len(haproxy) == expected_count and len(keepalived) == expected_count:
                 hosts = [d.get("hostname") for d in haproxy]
                 log.info(
-                    "%d ingress daemon pair(s) running on %s (excluded %r)",
+                    "%d ingress daemon pair(s) running on %s "
+                    "(excluded %r, require %r)",
                     expected_count,
                     hosts,
                     exclude_host,
+                    require_host,
                 )
                 if timings is not None:
                     timings["ingress_ready"] = datetime.now().strftime(
@@ -329,7 +375,8 @@ class NfsMultiActiveFailover:
             running,
             extra=(
                 f"Ingress component counts: haproxy={len(haproxy)}, "
-                f"keepalived={len(keepalived)} (expected {expected_count} each)"
+                f"keepalived={len(keepalived)} (expected {expected_count} each); "
+                f"require_host={require_host!r}"
             ),
         )
 
@@ -503,6 +550,37 @@ class NfsMultiActiveFailover:
             post_apply_callback=post_apply_callback,
         )
 
+    @staticmethod
+    def wait_host_daemons_not_offline(
+        validator, service_names, hostname, timeout=REBOOT_DAEMON_TIMEOUT
+    ):
+        """Wait until no daemon on *hostname* still reports ``host is offline``."""
+        log_section(log, f"WAIT ORCH DAEMONS LEAVE OFFLINE — {hostname}")
+        last_stale = []
+        for _ in WaitUntil(timeout=timeout, interval=10):
+            last_stale = []
+            for service_name in service_names:
+                for daemon in validator.get_orch_ps_daemons(service_name):
+                    if daemon.get("hostname") != hostname:
+                        continue
+                    status = str(daemon.get("status_desc") or "").strip().lower()
+                    if "offline" in status:
+                        last_stale.append(
+                            daemon.get("daemon_name") or daemon.get("name")
+                        )
+            if not last_stale:
+                log.info("No offline orch daemons remain on %s", hostname)
+                return
+            log.info(
+                "Waiting for offline orch daemons on %s to clear: %s",
+                hostname,
+                last_stale,
+            )
+        raise OperationFailedError(
+            f"Timed out after {timeout}s waiting for orch daemons on {hostname!r} "
+            f"to leave 'host is offline' (still={last_stale})"
+        )
+
     def reboot_and_wait_nfs(
         self,
         ceph_cluster,
@@ -510,17 +588,36 @@ class NfsMultiActiveFailover:
         nfs_name,
         hostname,
         nfs_count,
-        deploy_timeout=300,
+        expected_ingress_count,
+        deploy_timeout=REBOOT_DAEMON_TIMEOUT,
         timings=None,
     ):
-        """Reboot an NFS backend node and wait for daemons to recover."""
+        """Reboot an NFS backend node and wait for host + daemons to recover.
+
+        Also waits for full ingress recovery: a colocated NFS reboot takes down
+        haproxy/keepalived on the same host, and mgr may keep ``host is offline``
+        for several minutes after SSH returns. NFS ranks may relocate off the
+        rebooted host, so NFS wait is by count; offline daemon entries on the
+        host must still clear.
+        """
         log_section(log, f"NFS MULTI-ACTIVE FAILOVER — reboot nfs backend {hostname}")
         node = self._node_by_hostname(ceph_cluster, hostname)
         if not reboot_node(node):
             raise OperationFailedError(
                 f"Node {hostname!r} did not reconnect after reboot"
             )
-        return self.wait_nfs_daemons(
+        self.wait_orch_host_online(
+            validator.installer, hostname, timeout=deploy_timeout
+        )
+        nfs_service = f"nfs.{nfs_name}"
+        ingress_service = f"ingress.nfs.{nfs_name}"
+        self.wait_host_daemons_not_offline(
+            validator,
+            [nfs_service, ingress_service],
+            hostname,
+            timeout=deploy_timeout,
+        )
+        running = self.wait_nfs_daemons(
             validator,
             nfs_name,
             nfs_count,
@@ -528,6 +625,15 @@ class NfsMultiActiveFailover:
             timeout=deploy_timeout,
             timings=timings,
         )
+        self.wait_ingress_daemons(
+            validator,
+            nfs_name,
+            expected_ingress_count,
+            exclude_host=None,
+            timeout=deploy_timeout,
+            timings=timings,
+        )
+        return running
 
     def reboot_and_wait_ingress(
         self,
@@ -538,7 +644,7 @@ class NfsMultiActiveFailover:
         vip,
         ingress_hosts,
         expected_ingress_count,
-        deploy_timeout=300,
+        deploy_timeout=REBOOT_DAEMON_TIMEOUT,
         timings=None,
     ):
         """Reboot an ingress node and wait for VIP + ingress daemons to recover."""
@@ -548,6 +654,15 @@ class NfsMultiActiveFailover:
             raise OperationFailedError(
                 f"Node {hostname!r} did not reconnect after reboot"
             )
+        self.wait_orch_host_online(
+            validator.installer, hostname, timeout=deploy_timeout
+        )
+        self.wait_host_daemons_not_offline(
+            validator,
+            [f"ingress.nfs.{nfs_name}"],
+            hostname,
+            timeout=deploy_timeout,
+        )
         self.get_active_ingress_host(
             ceph_cluster, vip, ingress_hosts, exclude_hosts=set()
         )
@@ -556,6 +671,7 @@ class NfsMultiActiveFailover:
             nfs_name,
             expected_ingress_count,
             exclude_host=None,
+            require_host=hostname,
             timeout=deploy_timeout,
             timings=timings,
         )

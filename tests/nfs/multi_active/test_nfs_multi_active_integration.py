@@ -120,6 +120,32 @@ def _resolve_integration_vip(config, workflow=None, vip_slot=None):
     return vips[slot - 1]
 
 
+def _nfs_failover_add_host(session, pinned_nfs):
+    """Pick label-drain destination; never the currently pinned NFS backend."""
+    spare = session.spare_host
+    if spare and spare != pinned_nfs:
+        return spare
+
+    preferred = [host for host in (session.nfs_hosts or []) if host != pinned_nfs]
+    fallback = []
+    for node in session.deploy_nodes or session.nfs_nodes or []:
+        host = getattr(node, "hostname", None) or node
+        if host and host != pinned_nfs and host not in preferred:
+            fallback.append(host)
+    for host in preferred + fallback:
+        return host
+    raise OperationFailedError(
+        f"No alternate NFS failover host available (pinned={pinned_nfs!r}, "
+        f"spare={session.spare_host!r})"
+    )
+
+
+def _remember_nfs_failover_spare(session, drained_host):
+    """After a label drain, the emptied host becomes the next failover spare."""
+    session.spare_host = drained_host
+    log.info("Updated NFS failover spare to drained host %s", drained_host)
+
+
 class IntegrationClusterSession:
     """Cluster state shared between TC-1..TC-4 in one integration session."""
 
@@ -787,11 +813,12 @@ def run_tc2_cqos_pershare_failover_io(ceph_cluster, config, case_id, session=Non
                 )
 
         pinned_nfs = session.haproxy.get_client_backend_hostname(client1)
+        add_host = _nfs_failover_add_host(session, pinned_nfs)
         log.info(
             "%s NFS failover: drain pinned backend %s -> spare %s",
             case_id,
             pinned_nfs,
-            session.spare_host,
+            add_host,
         )
         timings["nfs_failover_triggered_at"] = datetime.now().strftime(
             "%Y-%m-%d %H:%M:%S"
@@ -813,7 +840,7 @@ def run_tc2_cqos_pershare_failover_io(ceph_cluster, config, case_id, session=Non
             session.nfs_spec,
             session.deploy_nodes,
             pinned_nfs,
-            session.spare_host,
+            add_host,
             session.labels["nfs"],
             session.nfs_count,
             deploy_timeout=session.deploy_timeout,
@@ -821,6 +848,7 @@ def run_tc2_cqos_pershare_failover_io(ceph_cluster, config, case_id, session=Non
             timings_trigger_key="nfs_failover_triggered_at",
             post_apply_callback=_wait_io_after_nfs_failover,
         )
+        _remember_nfs_failover_spare(session, pinned_nfs)
         log.info("%s background IO resumed after NFS failover", case_id)
 
         NfsMultiActiveQos.validate_persisted(
@@ -1187,11 +1215,12 @@ def run_tc3_rw_delegation_failover_io(
                 )
 
         pinned_nfs = session.haproxy.get_client_backend_hostname(client1)
+        add_host = _nfs_failover_add_host(session, pinned_nfs)
         log.info(
             "%s NFS failover: drain pinned backend %s -> spare %s",
             case_id,
             pinned_nfs,
-            session.spare_host,
+            add_host,
         )
         timings["nfs_failover_triggered_at"] = datetime.now().strftime(
             "%Y-%m-%d %H:%M:%S"
@@ -1213,7 +1242,7 @@ def run_tc3_rw_delegation_failover_io(
             session.nfs_spec,
             session.deploy_nodes,
             pinned_nfs,
-            session.spare_host,
+            add_host,
             session.labels["nfs"],
             session.nfs_count,
             deploy_timeout=session.deploy_timeout,
@@ -1221,6 +1250,7 @@ def run_tc3_rw_delegation_failover_io(
             timings_trigger_key="nfs_failover_triggered_at",
             post_apply_callback=_wait_io_after_nfs_failover,
         )
+        _remember_nfs_failover_spare(session, pinned_nfs)
         log.info("%s background IO resumed after NFS failover", case_id)
 
         NfsMultiActiveDelegation.assert_delegation_access_after_failover(
@@ -1295,6 +1325,7 @@ def run(ceph_cluster, **kw):
 
     session = IntegrationClusterSession()
     log.info("NFS Multi-Active integration tests | %d phase(s)", len(phases))
+    failed = []
     try:
         for phase_idx, workflow_key in enumerate(phases, start=1):
             workflow = INTEGRATION_WORKFLOWS[workflow_key]
@@ -1343,19 +1374,30 @@ def run(ceph_cluster, **kw):
                     f"No runner registered for integration workflow {workflow_key!r}"
                 )
             if rc != 0:
-                return rc
+                log.error(
+                    "%s failed; continuing remaining integration phases",
+                    workflow["tc"],
+                )
+                failed.append(workflow["tc"])
+                continue
             try:
                 wait_for_ceph_health(
                     ceph_cluster, config, context=f"post-{workflow['tc']}"
                 )
             except ConfigError as exc:
                 log.error("Post-%s health check failed: %s", workflow["tc"], exc)
-                return 1
-
+                failed.append(f"post-{workflow['tc']} health: {exc}")
         try:
             wait_for_ceph_health(ceph_cluster, config, context="post-suite")
         except ConfigError as exc:
             log.error("Post-suite health check failed: %s", exc)
+            failed.append(f"post-suite health: {exc}")
+        if failed:
+            log.error(
+                "Integration suite finished with %d failure(s): %s",
+                len(failed),
+                "; ".join(failed),
+            )
             return 1
         log.info("NFS Multi-Active integration test session completed successfully")
         return 0
