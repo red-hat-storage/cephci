@@ -391,6 +391,7 @@ tests:
         test_fast_ec_space_gain: true
       desc: Verify space savings with EC optimizations - zeros not appended to objects smaller than stripe width
 
+# the below to be repeated for other profiles
 # 2+2@4 specific scenarios, with Fast EC features enabled:
 #        scenario-1: Test the effects of bulk flag and no IO stoppage
 #        scenario-2: Perform rolling reboot of all the OSDs on a particular host.
