@@ -1,0 +1,368 @@
+# Folio upgrade-thrashing with 3AZ crush locations + NFS zone labels.
+# Suite: suites/tentacle/cephfs/upgrade-thrashing-folio-cephfs-nfs.yaml
+# Use: --cluster-conf conf/tentacle/cephfs/upgrade-thrashing-folio-3az.yaml
+#
+# Logical sites (Folio is one L2; AZs are label-defined). Suite bootstrap
+# Crush zone location is stamped on OSD hosts only (suite apply-spec):
+#   zone1: folio15-17 (node15-17)
+#   zone2: folio18-20 (node18-20)
+#   zone3: folio21,23,24 (node21,23,24)
+# Service hosts (folio02-05,08,11-14) get orch labels without crush zone.
+#   folio22/node22: client only (5 NVMe vs 8 on other OSD nodes — uneven crush)
+#
+# NFS zone labels (hosts in one AZ — customer count_per_label shape):
+#   nfs_z1: folio02, folio03, folio04
+#   nfs_z2: folio05, folio08, folio11
+#   nfs_z3: folio12, folio13, folio14
+#
+# Umbrella nfs/mds kept for eligibility helpers and MDS placement (not site-wise).
+# Clients unchanged from conf/tentacle/rados/upgrade-thrashing-folio.yaml.
+
+globals:
+  - ceph-cluster:
+      name: ceph
+      networks:
+        public: ['10.64.91.0/27']
+      nodes:
+        - hostname: folio01
+          ip: 10.64.91.5
+          id: node1
+          root_private_key: ~/.ssh/id_rsa
+          role:
+            - client
+        - hostname: folio02
+          ip: 10.64.91.6
+          id: node2
+          root_private_key: ~/.ssh/id_rsa
+          role:
+            - _admin
+            - installer
+            - mon
+            - mgr
+            - mds
+            - nfs
+            - nfs_z1
+            - rgw
+            - alertmanager
+            - grafana
+            - prometheus
+            - crash
+          volumes:
+            - /dev/sda
+            - /dev/sdb
+            - /dev/sdc
+            - /dev/sdd
+            - /dev/sde
+        - hostname: folio03
+          ip: 10.64.91.7
+          id: node3
+          root_private_key: ~/.ssh/id_rsa
+          role:
+            - mon
+            - mgr
+            - mds
+            - nfs
+            - nfs_z1
+            - rgw
+            - _admin
+            - crash
+          volumes:
+            - /dev/sda
+            - /dev/sdb
+            - /dev/sdc
+            - /dev/sdd
+            - /dev/sde
+        - hostname: folio04
+          ip: 10.64.91.8
+          id: node4
+          root_private_key: ~/.ssh/id_rsa
+          role:
+            - mon
+            - mgr
+            - mds
+            - nfs
+            - nfs_z1
+            - rgw
+            - crash
+          volumes:
+            - /dev/sda
+            - /dev/sdb
+            - /dev/sdc
+            - /dev/sdd
+            - /dev/sde
+        - hostname: folio05
+          ip: 10.64.91.9
+          id: node5
+          root_private_key: ~/.ssh/id_rsa
+          role:
+            - mon
+            - mds
+            - nfs
+            - nfs_z2
+            - rgw
+            - crash
+            - alertmanager
+            - grafana
+            - prometheus
+          volumes:
+            - /dev/sda
+            - /dev/sdb
+            - /dev/sdc
+            - /dev/sdd
+            - /dev/sde
+        - hostname: folio06
+          ip: 10.64.91.10
+          id: node6
+          root_private_key: ~/.ssh/id_rsa
+          role:
+            - client
+        - hostname: folio07
+          ip: 10.64.91.11
+          id: node7
+          root_private_key: ~/.ssh/id_rsa
+          role:
+            - client
+        - hostname: folio08
+          ip: 10.64.91.12
+          id: node8
+          root_private_key: ~/.ssh/id_rsa
+          role:
+            - mon
+            - mds
+            - nfs
+            - nfs_z2
+            - rgw
+            - crash
+          volumes:
+            - /dev/sda
+            - /dev/sdb
+            - /dev/sdc
+            - /dev/sdd
+            - /dev/sde
+        - hostname: folio09
+          ip: 10.64.91.13
+          id: node9
+          root_private_key: ~/.ssh/id_rsa
+          role:
+            - client
+        - hostname: folio10
+          ip: 10.64.91.14
+          id: node10
+          root_private_key: ~/.ssh/id_rsa
+          role:
+            - client
+        - hostname: folio11
+          ip: 10.64.91.15
+          id: node11
+          root_private_key: ~/.ssh/id_rsa
+          role:
+            - mds
+            - nfs
+            - nfs_z2
+            - rgw
+            - crash
+          volumes:
+            - /dev/sdb
+            - /dev/sdc
+            - /dev/sdd
+            - /dev/sde
+            - /dev/nvme0n1
+        - hostname: folio12
+          ip: 10.64.91.16
+          id: node12
+          root_private_key: ~/.ssh/id_rsa
+          role:
+            - mds
+            - nfs
+            - nfs_z3
+            - rgw
+            - crash
+          volumes:
+            - /dev/sdb
+            - /dev/sdc
+            - /dev/sdd
+            - /dev/sde
+            - /dev/nvme0n1
+        - hostname: folio13
+          ip: 10.64.91.17
+          id: node13
+          root_private_key: ~/.ssh/id_rsa
+          role:
+            - mds
+            - nfs
+            - nfs_z3
+            - rgw
+            - crash
+          volumes:
+            - /dev/sda
+            - /dev/sdc
+            - /dev/sdd
+            - /dev/sde
+            - /dev/nvme0n1
+        - hostname: folio14
+          ip: 10.64.91.18
+          id: node14
+          root_private_key: ~/.ssh/id_rsa
+          role:
+            - mds
+            - nfs
+            - nfs_z3
+            - rgw
+            - crash
+          volumes:
+            - /dev/sda
+            - /dev/sdc
+            - /dev/sdd
+            - /dev/sde
+            - /dev/nvme0n1
+        - hostname: folio15
+          ip: 10.64.91.19
+          id: node15
+          root_private_key: ~/.ssh/id_rsa
+          role:
+            - osd
+            - crash
+          volumes:
+            - /dev/nvme0n1
+            - /dev/nvme1n1
+            - /dev/nvme2n1
+            - /dev/nvme3n1
+            - /dev/nvme4n1
+            - /dev/nvme5n1
+            - /dev/nvme6n1
+            - /dev/nvme7n1
+        - hostname: folio16
+          ip: 10.64.91.20
+          id: node16
+          root_private_key: ~/.ssh/id_rsa
+          role:
+            - osd
+            - crash
+          volumes:
+            - /dev/nvme0n1
+            - /dev/nvme1n1
+            - /dev/nvme2n1
+            - /dev/nvme3n1
+            - /dev/nvme4n1
+            - /dev/nvme5n1
+            - /dev/nvme6n1
+            - /dev/nvme7n1
+        - hostname: folio17
+          ip: 10.64.91.21
+          id: node17
+          root_private_key: ~/.ssh/id_rsa
+          role:
+            - osd
+            - crash
+          volumes:
+            - /dev/nvme0n1
+            - /dev/nvme1n1
+            - /dev/nvme2n1
+            - /dev/nvme3n1
+            - /dev/nvme4n1
+            - /dev/nvme5n1
+            - /dev/nvme6n1
+            - /dev/nvme7n1
+        - hostname: folio18
+          ip: 10.64.91.22
+          id: node18
+          root_private_key: ~/.ssh/id_rsa
+          role:
+            - osd
+            - crash
+          volumes:
+            - /dev/nvme0n1
+            - /dev/nvme1n1
+            - /dev/nvme2n1
+            - /dev/nvme3n1
+            - /dev/nvme4n1
+            - /dev/nvme5n1
+            - /dev/nvme6n1
+            - /dev/nvme7n1
+        - hostname: folio19
+          ip: 10.64.91.23
+          id: node19
+          root_private_key: ~/.ssh/id_rsa
+          role:
+            - osd
+            - crash
+          volumes:
+            - /dev/nvme0n1
+            - /dev/nvme1n1
+            - /dev/nvme2n1
+            - /dev/nvme3n1
+            - /dev/nvme4n1
+            - /dev/nvme5n1
+            - /dev/nvme6n1
+            - /dev/nvme7n1
+        - hostname: folio20
+          ip: 10.64.91.24
+          id: node20
+          root_private_key: ~/.ssh/id_rsa
+          role:
+            - osd
+            - crash
+          volumes:
+            - /dev/nvme0n1
+            - /dev/nvme1n1
+            - /dev/nvme2n1
+            - /dev/nvme3n1
+            - /dev/nvme4n1
+            - /dev/nvme5n1
+            - /dev/nvme6n1
+            - /dev/nvme7n1
+        - hostname: folio21
+          ip: 10.64.91.25
+          id: node21
+          root_private_key: ~/.ssh/id_rsa
+          role:
+            - osd
+            - crash
+          volumes:
+            - /dev/nvme0n1
+            - /dev/nvme1n1
+            - /dev/nvme2n1
+            - /dev/nvme3n1
+            - /dev/nvme4n1
+            - /dev/nvme5n1
+            - /dev/nvme6n1
+            - /dev/nvme7n1
+        - hostname: folio22
+          ip: 10.64.91.26
+          id: node22
+          root_private_key: ~/.ssh/id_rsa
+          role:
+            # Was OSD with only 5 NVMe (peers have 8). Client keeps site OSD count even.
+            - client
+        - hostname: folio23
+          ip: 10.64.91.27
+          id: node23
+          root_private_key: ~/.ssh/id_rsa
+          role:
+            - osd
+            - crash
+          volumes:
+            - /dev/nvme0n1
+            - /dev/nvme1n1
+            - /dev/nvme2n1
+            - /dev/nvme3n1
+            - /dev/nvme4n1
+            - /dev/nvme5n1
+            - /dev/nvme6n1
+            - /dev/nvme7n1
+        - hostname: folio24
+          ip: 10.64.91.28
+          id: node24
+          root_private_key: ~/.ssh/id_rsa
+          role:
+            - osd
+            - crash
+          volumes:
+            - /dev/nvme0n1
+            - /dev/nvme1n1
+            - /dev/nvme2n1
+            - /dev/nvme3n1
+            - /dev/nvme4n1
+            - /dev/nvme5n1
+            - /dev/nvme6n1
+            - /dev/nvme7n1

@@ -26,6 +26,7 @@ Concurrency (multi-customer)
 
 from __future__ import annotations
 
+import base64
 import itertools
 import json
 import re
@@ -33,7 +34,7 @@ import shlex
 import threading
 import time
 import traceback
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from utility.log import Log
 
@@ -43,9 +44,102 @@ _DEFAULT_MOUNT_PREFIX = "/mnt/par_"
 _STABLE_NFS = "par_nfs_stable"  # underscore — safer for service_id
 _DEFAULT_SEED_COUNT = 3  # distinct subvols ≈ distinct customers
 _DUR_CAP = 200  # per-worker durations kept for p50/p95
+# Gap above scale.nfs reserved ranges when suite omits par_ops port bases.
+_PORT_GAP = 50
 # Per-command rc marker — installer.exit_status is racy across worker threads.
 _RC_RE = re.compile(r"__PAR_OPS_RC__=(\d+)\s*$")
 # Minute aggregates for phase bucketing (full-hop accurate; no ring wrap).
+
+
+def _scale_nfs_reserved_ports(nfs_scale: Optional[Dict[str, Any]]) -> Set[int]:
+    """Ports claimed by suite ``scale.nfs`` (data / monitoring / cqos ranges)."""
+    used: Set[int] = set()
+    if not nfs_scale:
+        return used
+    count = int(nfs_scale.get("cluster_count") or 0)
+    if count <= 0:
+        return used
+    base = int(nfs_scale.get("base_port", 2049))
+    mon = int(nfs_scale.get("base_monitoring_port", 9587))
+    cqos = int(nfs_scale.get("base_cqos_port", 31311))
+    for i in range(count):
+        used.add(base + i)
+        used.add(mon + i)
+        used.add(cqos + i)
+    return used
+
+
+def _ports_from_orch_nfs_services(services: Any) -> Set[int]:
+    """Ports from orch NFS JSON: ``spec.*_port`` and ``status.ports``.
+
+    CLI-created NFS often omits ``cluster_qos_port`` in spec but still binds
+    default 31311 — that only shows up under ``status.ports``.
+    """
+    used: Set[int] = set()
+    if not isinstance(services, list):
+        return used
+    for svc in services:
+        if not isinstance(svc, dict):
+            continue
+        spec = svc.get("spec") if isinstance(svc.get("spec"), dict) else {}
+        for key in ("port", "monitoring_port", "cluster_qos_port"):
+            val = spec.get(key)
+            if val is None:
+                continue
+            try:
+                used.add(int(val))
+            except (TypeError, ValueError):
+                pass
+        status = svc.get("status") if isinstance(svc.get("status"), dict) else {}
+        for val in status.get("ports") or []:
+            try:
+                used.add(int(val))
+            except (TypeError, ValueError):
+                pass
+    return used
+
+
+def _next_free_port(start: int, used: Set[int], max_port: int = 65534) -> int:
+    """First port >= start not in ``used``."""
+    port = max(1, int(start))
+    while port <= max_port and port in used:
+        port += 1
+    if port > max_port:
+        raise RuntimeError(f"no free TCP port >= {start} (used={len(used)})")
+    return port
+
+
+def _allocate_nfs_port_triple(
+    base_port: int,
+    base_monitoring_port: int,
+    base_cqos_port: int,
+    used: Set[int],
+) -> Tuple[int, int, int]:
+    """Pick free (nfs, monitoring, cqos); mutates ``used`` with the picks."""
+    nfs_port = _next_free_port(base_port, used)
+    used.add(nfs_port)
+    mon_port = _next_free_port(base_monitoring_port, used)
+    used.add(mon_port)
+    cqos_port = _next_free_port(base_cqos_port, used)
+    used.add(cqos_port)
+    return nfs_port, mon_port, cqos_port
+
+
+def _default_par_ops_port_bases(
+    nfs_scale: Optional[Dict[str, Any]],
+) -> Tuple[int, int, int]:
+    """Defaults just above ``scale.nfs`` reserved ranges (+ gap)."""
+    nfs_scale = nfs_scale or {}
+    count = max(int(nfs_scale.get("cluster_count") or 0), 1)
+    base = int(nfs_scale.get("base_port", 2049))
+    mon = int(nfs_scale.get("base_monitoring_port", 9587))
+    cqos = int(nfs_scale.get("base_cqos_port", 31311))
+    return (
+        base + count + _PORT_GAP,
+        mon + count + _PORT_GAP,
+        cqos + count + _PORT_GAP,
+    )
+
 
 # worker-name prefix → (category, logical_op, description, suite_flag)
 _OP_CATALOG = {
@@ -185,7 +279,18 @@ class UpgradeThrashParallelOps:
         self.svg = self.cfg.get("svg", "par_ops")
         self.churn_svg = f"{self.svg}_churn"
         self.nfs_prefix = self.cfg.get("nfs_prefix", "par_nfs")
-        self.base_port = int(self.cfg.get("base_port", 2100))
+        # Port bases: suite override, else just above scale.nfs reserved ranges.
+        # Live orch ls + in-process reservation still uniquify at create time
+        # (scale monitoring/cqos defaults collide with hard-coded 9587/31311).
+        nfs_scale = (self.config.get("scale") or {}).get("nfs") or {}
+        def_port, def_mon, def_cqos = _default_par_ops_port_bases(nfs_scale)
+        self.base_port = int(self.cfg.get("base_port", def_port))
+        self.base_monitoring_port = int(self.cfg.get("base_monitoring_port", def_mon))
+        self.base_cqos_port = int(self.cfg.get("base_cqos_port", def_cqos))
+        self._reserved_ports: Set[int] = set()
+        # ponytail: cache orch NFS ports ~30s; invalidate on create/rm
+        self._orch_ports_cache: Optional[Set[int]] = None
+        self._orch_ports_cache_at: float = 0.0
         self.max_live_nfs = int(self.cfg.get("max_live_nfs_clusters", 2))
         self.mount_prefix = self.cfg.get("mount_prefix", _DEFAULT_MOUNT_PREFIX)
         self.snap_sched_interval = self.cfg.get("snap_schedule_interval", "1h")
@@ -605,6 +710,77 @@ class UpgradeThrashParallelOps:
         with self._lock:
             return [n for n in self._nfs_created if n != _STABLE_NFS]
 
+    def _invalidate_orch_ports_cache(self) -> None:
+        self._orch_ports_cache = None
+        self._orch_ports_cache_at = 0.0
+
+    def _collect_used_nfs_ports(self) -> Set[int]:
+        """Union of scale ranges, live orch NFS ports, and in-process reservations."""
+        used = set(self._reserved_ports)
+        used |= _scale_nfs_reserved_ports(
+            (self.config.get("scale") or {}).get("nfs") or {}
+        )
+        now = time.monotonic()
+        if self._orch_ports_cache is None or (now - self._orch_ports_cache_at) > 30.0:
+            services = self._shell_json(
+                "ceph orch ls --service-type nfs -f json", default=[]
+            )
+            self._orch_ports_cache = _ports_from_orch_nfs_services(services)
+            self._orch_ports_cache_at = now
+        used |= self._orch_ports_cache
+        return used
+
+    def _pick_ports_locked(self) -> Tuple[int, int, int]:
+        """Free (nfs, monitoring, cqos). Caller must hold ``_nfs_init_lock``."""
+        used = self._collect_used_nfs_ports()
+        triple = _allocate_nfs_port_triple(
+            self.base_port,
+            self.base_monitoring_port,
+            self.base_cqos_port,
+            used,
+        )
+        self._reserved_ports.update(triple)
+        log.info(
+            "[par_ops] allocated NFS ports nfs=%s mon=%s cqos=%s",
+            triple[0],
+            triple[1],
+            triple[2],
+        )
+        return triple
+
+    def _allocate_ports(self) -> Tuple[int, int, int]:
+        with self._nfs_init_lock:
+            return self._pick_ports_locked()
+
+    def _nfs_cluster_create(self, name: str, port: int, mon: int, cqos: int) -> None:
+        """Create NFS via orch apply so cluster_qos_port is set (CLI lacks it).
+
+        Not using ``create_nfs_via_file_and_verify`` — that path needs installer
+        ``remote_file`` + hard verify waits; par_ops is soft-fail churn.
+        """
+        host = self._nfs_host()
+        if host:
+            placement = f"  hosts:\n  - {host}\n"
+        else:
+            placement = "  count: 1\n"
+        spec = (
+            f"service_type: nfs\n"
+            f"service_id: {name}\n"
+            f"placement:\n"
+            f"{placement}"
+            f"spec:\n"
+            f"  port: {port}\n"
+            f"  monitoring_port: {mon}\n"
+            f"  cluster_qos_port: {cqos}\n"
+        )
+        remote = f"/tmp/par_nfs_{name}.yaml"
+        b64 = base64.b64encode(spec.encode()).decode()
+        self._shell(
+            f"echo {b64} | base64 -d > {remote} && ceph orch apply -i {remote}",
+            timeout=180,
+        )
+        self._invalidate_orch_ports_cache()
+
     # ------------------------------------------------------------------
     # Bootstrap
     # ------------------------------------------------------------------
@@ -635,43 +811,36 @@ class UpgradeThrashParallelOps:
             )
         )
 
+    def _nfs_cluster_names(self) -> Set[str]:
+        existing = self._shell_ok("ceph nfs cluster ls")
+        try:
+            parsed = json.loads(existing) if existing.startswith("[") else None
+            if isinstance(parsed, list):
+                return {str(x) for x in parsed}
+        except Exception:
+            pass
+        return set(existing.replace(",", " ").split())
+
     def _ensure_stable_nfs(self) -> None:
         """Create stable NFS + per-seed exports. Serialized (multi-worker safe)."""
         name = _STABLE_NFS
         with self._nfs_init_lock:
-            existing = self._shell_ok("ceph nfs cluster ls")
-            # ls may be JSON array or newline/space separated
-            names = set()
-            try:
-                parsed = json.loads(existing) if existing.startswith("[") else None
-                if isinstance(parsed, list):
-                    names = {str(x) for x in parsed}
-            except Exception:
-                names = set(existing.replace(",", " ").split())
-            if name not in names:
-                host = self._nfs_host()
-                placement = host or "1"
-                # Pin monitoring_port so throwaways (9600+) never collide with
-                # stable/default 9587 (CEPHADM_DAEMON_PLACE_FAIL on Dell).
-                self._shell(
-                    f'ceph nfs cluster create {name} "{placement}" '
-                    f"--port {self.base_port} --monitoring_port 9587",
-                    timeout=180,
+            if name in self._nfs_cluster_names():
+                self._track_nfs(name, True)
+            else:
+                port, mon, cqos = self._pick_ports_locked()
+                self._nfs_cluster_create(name, port, mon, cqos)
+                self._nfs_endpoint = None
+                self._track_nfs(name, True)
+        for sv in self._seed_subvols:
+            path = self._shell_ok(
+                f"ceph fs subvolume getpath {self.fs_name} {sv} "
+                f"--group_name {self.svg}"
+            )
+            if path:
+                self._shell_ok(
+                    self._nfs_export_create(name, self._seed_export(sv), path)
                 )
-                self._nfs_endpoint = None  # force re-resolve after create
-                time.sleep(5)
-            self._track_nfs(name, True)
-            # One export per seed — remount/export workers share the cluster
-            # but hit different volumes (multi-customer).
-            for sv in self._seed_subvols:
-                path = self._shell_ok(
-                    f"ceph fs subvolume getpath {self.fs_name} {sv} "
-                    f"--group_name {self.svg}"
-                )
-                if path:
-                    self._shell_ok(
-                        self._nfs_export_create(name, self._seed_export(sv), path)
-                    )
 
     def _enabled_workers(self) -> List[Tuple[str, Callable[[], None], int]]:
         """One thread per enabled op. Volume-bound ops fan out per seed subvol
@@ -983,12 +1152,6 @@ class UpgradeThrashParallelOps:
     def _op_nfs_cluster(self) -> None:
         n = self._next_id()
         name = f"{self.nfs_prefix}_{n}"
-        host = self._nfs_host()
-        port = self.base_port + 10 + (n % 40)
-        # Unique Ganesha prometheus port — default 9587 is host-global and
-        # collides when >1 NFS lands on the same node (MX74F5 PLACE_FAIL).
-        mon_port = 9600 + (n % 40)
-        placement = host or "1"
         # Cap live throwaways (stable not counted)
         while len(self._live_throwaway_nfs()) >= self.max_live_nfs:
             live = self._live_throwaway_nfs()
@@ -997,11 +1160,9 @@ class UpgradeThrashParallelOps:
             old = live[0]
             self._shell_ok(f"ceph nfs cluster rm {old}")
             self._track_nfs(old, False)
-        self._shell(
-            f'ceph nfs cluster create {name} "{placement}" '
-            f"--port {port} --monitoring_port {mon_port}",
-            timeout=180,
-        )
+            self._invalidate_orch_ports_cache()
+        port, mon, cqos = self._allocate_ports()
+        self._nfs_cluster_create(name, port, mon, cqos)
         self._track_nfs(name, True)
         try:
             self._shell_ok("ceph nfs cluster ls")
@@ -1009,6 +1170,11 @@ class UpgradeThrashParallelOps:
         finally:
             self._shell_ok(f"ceph nfs cluster rm {name}")
             self._track_nfs(name, False)
+            self._invalidate_orch_ports_cache()
+            with self._nfs_init_lock:
+                self._reserved_ports.discard(port)
+                self._reserved_ports.discard(mon)
+                self._reserved_ports.discard(cqos)
 
     def _op_nfs_config(self) -> None:
         self._ensure_stable_nfs()
