@@ -142,6 +142,7 @@ DEFAULT_CONFIG = {
     },
     "services": {},
     "features": {},
+    "crush": {},
     "bug_validations": {},
     "nfs_grace_validation": {
         "enabled": False,
@@ -1785,6 +1786,50 @@ def _ceph_version_build_tuple(ver_str: str) -> tuple:
     return tuple(int(x or 0) for x in m.groups())
 
 
+def _nfs_site_label(site_labels, idx: int) -> str:
+    """Rotate spanning site labels across NFS cluster index.
+
+    ``site_labels`` must be non-empty (e.g. ``[nfs-DC1, nfs-DC2, nfs-DC3]``).
+    """
+    if not site_labels:
+        raise ValueError("placement_mode=site requires non-empty scale.nfs.site_labels")
+    return site_labels[idx % len(site_labels)]
+
+
+def _nfs_site_placement(site_labels, idx: int, count: int):
+    """Return ``(yaml_placement, cli_placement)`` for site mode.
+
+    YAML feeds ``ceph orch apply``. CLI string is only used for the
+    IBMCEPH-17794 9.1 ``.nfs`` seed path (live-verified: ``label:nfs-DC1,count:3``).
+    """
+    label = _nfs_site_label(site_labels, idx)
+    return (
+        f"  label: {label}\n  count: {count}\n",
+        f"label:{label},count:{count}",
+    )
+
+
+def _nfs_count_per_label_placement(zone_labels, count_per_label: int):
+    """Return ``(yaml_placement, cli_placement)`` for count_per_label mode.
+
+    Customer-like shape: one daemon per zone label
+    (``labels: [nfs_z1,…]`` + ``count_per_label: 1``).
+    CLI string matches PlacementSpec.pretty_str on umbrella/tentacle.
+    """
+    if not zone_labels:
+        raise ValueError(
+            "placement_mode=count_per_label requires non-empty scale.nfs.zone_labels"
+        )
+    if count_per_label < 1:
+        raise ValueError("scale.nfs.count_per_label must be >= 1")
+    labels_csv = ",".join(zone_labels)
+    yaml_labels = "".join(f"    - {lbl}\n" for lbl in zone_labels)
+    return (
+        f"  count_per_label: {count_per_label}\n  labels:\n{yaml_labels}",
+        f"count-per-label:{count_per_label};labels:{labels_csv}",
+    )
+
+
 def _get_nfs_eligible_hosts(rados_obj) -> list:
     """Return hostnames eligible for NFS daemon placement.
 
@@ -1815,6 +1860,64 @@ def _get_nfs_eligible_hosts(rados_obj) -> list:
     return []
 
 
+def _setup_crush_failure_domain_rule(rados_obj, config):
+    """Create FD replicated CRUSH rule, set as default, rebind existing rep pools.
+
+    Suite: ``crush.failure_domain_rule: true`` + ``crush.failure_domain``.
+    Optional: ``rule_name``, ``root`` (default ``ugt_replicated_<fd>``, ``default``).
+    """
+    crush_cfg = config.get("crush") or {}
+    if not crush_cfg.get("failure_domain_rule"):
+        return
+
+    failure_domain = crush_cfg.get("failure_domain") or "host"
+    root = crush_cfg.get("root") or "default"
+    rule_name = crush_cfg.get("rule_name") or f"ugt_replicated_{failure_domain}"
+
+    log.info(
+        "CRUSH rule %s (root=%s, failure_domain=%s)",
+        rule_name,
+        root,
+        failure_domain,
+    )
+    try:
+        rados_obj.node.shell(
+            [
+                "ceph osd crush rule create-replicated "
+                f"{rule_name} {root} {failure_domain}"
+            ]
+        )
+    except Exception as err:
+        combined = str(err).lower()
+        if "already exists" not in combined and "eexist" not in combined:
+            raise
+
+    dump = rados_obj.run_ceph_command(cmd=f"ceph osd crush rule dump {rule_name}")
+    if isinstance(dump, list):
+        dump = dump[0] if dump else {}
+    rule_id = (dump or {}).get("rule_id")
+    if rule_id is None:
+        raise RuntimeError(f"No rule_id for CRUSH rule {rule_name}: {dump}")
+
+    rados_obj.node.shell(
+        [f"ceph config set global osd_pool_default_crush_rule {rule_id}"]
+    )
+    log.info("osd_pool_default_crush_rule=%s (%s)", rule_id, rule_name)
+
+    # Replicated only; EC pools use profile crush-failure-domain.
+    for pool in rados_obj.run_ceph_command(cmd="ceph osd pool ls detail") or []:
+        if pool.get("type") != 1:
+            continue
+        pname = pool.get("pool_name")
+        if not pname or pool.get("crush_rule") == rule_id:
+            continue
+        try:
+            rados_obj.node.shell([f"ceph osd pool set {pname} crush_rule {rule_name}"])
+            log.info("Bound pool %s -> %s", pname, rule_name)
+        except Exception as err:
+            log.warning("Could not set crush_rule on %s: %s", pname, err)
+
+
 def _setup_services(ceph_cluster, rados_obj, config):
     """
     Phase 1: Set up pools and services based on config toggles.
@@ -1822,6 +1925,9 @@ def _setup_services(ceph_cluster, rados_obj, config):
     """
     deployed = set()
     services_config = config.get("services", {})
+
+    # Failure-domain CRUSH rule + default before any test pools exist.
+    _setup_crush_failure_domain_rule(rados_obj, config)
 
     # Always create pools -- they're needed by all services
     try:
@@ -2004,6 +2110,20 @@ def _create_pools(rados_obj, config):
         except Exception as e:
             log.warning(f"Pool {spec['pool_name']} creation: {e}")
 
+    crush_cfg = config.get("crush") or {}
+    # Replicated uses suite failure_domain (zone/datacenter). EC defaults to
+    # host so k+m can place with few AZs; override via crush.ec_failure_domain.
+    _coarse = ("zone", "datacenter", "region", "room", "pod")
+    suite_fd = crush_cfg.get("failure_domain") or "host"
+    if "ec_failure_domain" in crush_cfg:
+        ec_fd = crush_cfg.get("ec_failure_domain")
+    elif crush_cfg.get("failure_domain_rule") and suite_fd in _coarse:
+        ec_fd = "host"
+    elif crush_cfg.get("failure_domain_rule"):
+        ec_fd = suite_fd
+    else:
+        ec_fd = None
+
     ec_pool_specs = [
         {
             "pool_name": "ec_k2m2_pool",
@@ -2021,6 +2141,11 @@ def _create_pools(rados_obj, config):
             "m": 2,
         },
     ]
+    if ec_fd:
+        for ep in ec_pool_specs:
+            ep["crush-failure-domain"] = ec_fd
+            ep["profile_name"] = f"{ep['profile_name']}_{ec_fd}"
+
     for ep in ec_pool_specs:
         try:
             rados_obj.create_erasure_pool(**ep)
@@ -3399,7 +3524,12 @@ def _open_nfs_firewall_ports(rados_obj, ceph_cluster, cluster_names):
 
 
 def _open_nfs_port_range(
-    rados_obj, ceph_cluster, cluster_names, base_port, cluster_count
+    rados_obj,
+    ceph_cluster,
+    cluster_names,
+    base_port,
+    cluster_count,
+    extra_ranges=None,
 ):
     """Open firewall ports for all NFS clusters on every NFS daemon host.
 
@@ -3413,7 +3543,11 @@ def _open_nfs_port_range(
         return
 
     end_port = base_port + cluster_count - 1
-    port_range = f"{base_port}-{end_port}/tcp"
+    ranges = [f"{base_port}-{end_port}/tcp"]
+    for start, count in extra_ranges or []:
+        if count and count > 0:
+            ranges.append(f"{start}-{start + count - 1}/tcp")
+    port_args = " ".join(f"--add-port={r}" for r in ranges)
 
     opened = []
     for hostname, node in _discover_nfs_daemon_nodes(
@@ -3423,18 +3557,54 @@ def _open_nfs_port_range(
             node.exec_command(
                 sudo=True,
                 cmd=(
-                    f"firewall-cmd --add-port={port_range} --permanent"
+                    f"firewall-cmd {port_args} --permanent"
                     " 2>/dev/null; firewall-cmd --reload 2>/dev/null"
                 ),
                 timeout=30,
             )
             opened.append(hostname)
-            log.info(f"NFS firewall: opened {port_range} on {hostname}")
+            log.info(f"NFS firewall: opened {ranges} on {hostname}")
         except Exception as e:
             log.warning(f"NFS firewall port range on {hostname}: {e}")
 
     if opened:
-        log.info(f"NFS firewall: opened {port_range} on {len(opened)} host(s)")
+        log.info(f"NFS firewall: opened {ranges} on {len(opened)} host(s)")
+
+
+def _nfs_qos_matrix(qos_bw: bool, qos_iops: bool):
+    """qos_type × control cells for orch cluster_qos_config (empty if both off)."""
+    if not (qos_bw or qos_iops):
+        return []
+    types = ("PerShare", "PerClient", "PerShare_PerClient")
+    if qos_bw and qos_iops:
+        ctrls = ((True, False), (False, True), (True, True))
+    elif qos_bw:
+        ctrls = ((True, False),)
+    else:
+        ctrls = ((False, True),)
+    return [(t, b, i) for t in types for b, i in ctrls]
+
+
+def _nfs_cluster_qos_yaml(qtype: str, want_bw: bool, want_iops: bool) -> str:
+    """YAML fragment under ``spec:`` for one cluster_qos_config block."""
+    need_client = qtype in ("PerClient", "PerShare_PerClient")
+    lines = [
+        "  cluster_qos_config:\n",
+        "    enable_qos: true\n",
+        f"    enable_bw_control: {str(want_bw).lower()}\n",
+        f"    enable_iops_control: {str(want_iops).lower()}\n",
+        f"    qos_type: {qtype}\n",
+    ]
+    if want_bw:
+        lines.append("    combined_rw_bw_control: true\n")
+        lines.append('    max_export_combined_bw: "104857600"\n')
+        if need_client:
+            lines.append('    max_client_combined_bw: "104857600"\n')
+    if want_iops:
+        lines.append("    max_export_iops: 5000\n")
+        if need_client:
+            lines.append("    max_client_iops: 5000\n")
+    return "".join(lines)
 
 
 def _setup_nfs(ceph_cluster, rados_obj, config):
@@ -3443,6 +3613,20 @@ def _setup_nfs(ceph_cluster, rados_obj, config):
     Scale is driven by ``config["scale"]["nfs"]``:
         cluster_count (int): Number of NFS clusters to deploy (default 1).
         daemons_per_cluster (int): Daemon count per cluster (default 1).
+        placement_mode (str): ``"site"`` rotates spanning ``site_labels``;
+            ``"count_per_label"`` uses zone ``zone_labels`` +
+            ``count_per_label`` (customer orch shape); omit for count /
+            single-host placement (default).
+        site_labels (list[str]): Spanning orch labels (e.g. nfs-DC1/2/3).
+            Required when placement_mode is ``site``.
+        zone_labels (list[str]): Per-AZ labels (e.g. nfs_z1/z2/z3).
+            Required when placement_mode is ``count_per_label``.
+        count_per_label (int): Daemons per zone label (default 1).
+        base_cqos_port (int): Starting CQOS port (default 31311); unique
+            per cluster under colocation (IBMCEPH-18028). When
+            ``features.nfs.qos_*`` is set, orch ``cluster_qos_config``
+            rotates qos_type × BW/IOPS/both across clusters; FeatureManager
+            verifies (enable skips if already applied).
         nfs_versions (list): NFS protocol versions to mount (default [3,4.1,4.2]).
         mounts_per_version (int): Mounts per version per cluster (default 2).
     Each cluster gets a dedicated subvolume group (``nfs_svg<N>``). Exports are
@@ -3454,6 +3638,41 @@ def _setup_nfs(ceph_cluster, rados_obj, config):
     nfs_scale = config.get("scale", {}).get("nfs", {})
     cluster_count = nfs_scale.get("cluster_count", 1)
     daemons_per_cluster = nfs_scale.get("daemons_per_cluster", 1)
+    # placement_mode=site: rotate spanning labels (nfs-DC1/2/3).
+    # placement_mode=count_per_label: zone labels + count_per_label.
+    # Else: count / single-host.
+    placement_mode = str(nfs_scale.get("placement_mode") or "").lower()
+    site_labels = [
+        str(x).strip() for x in (nfs_scale.get("site_labels") or []) if str(x).strip()
+    ]
+    zone_labels = [
+        str(x).strip() for x in (nfs_scale.get("zone_labels") or []) if str(x).strip()
+    ]
+    count_per_label = int(nfs_scale.get("count_per_label", 1) or 1)
+    site_placement = placement_mode == "site"
+    cpl_placement = placement_mode in ("count_per_label", "count-per-label")
+    if site_placement and not site_labels:
+        raise ValueError(
+            "scale.nfs.placement_mode=site requires scale.nfs.site_labels "
+            "(e.g. [nfs-DC1, nfs-DC2, nfs-DC3])"
+        )
+    if cpl_placement and not zone_labels:
+        raise ValueError(
+            "scale.nfs.placement_mode=count_per_label requires "
+            "scale.nfs.zone_labels (e.g. [nfs_z1, nfs_z2, nfs_z3])"
+        )
+    if site_placement:
+        log.info(
+            "NFS site placement: labels=%s daemons_per_cluster=%s",
+            site_labels,
+            daemons_per_cluster,
+        )
+    elif cpl_placement:
+        log.info(
+            "NFS count_per_label placement: zone_labels=%s count_per_label=%s",
+            zone_labels,
+            count_per_label,
+        )
 
     # Detect Ceph version once for all feature-flag decisions below.
     # Always normalize via _extract_version_number — raw `ceph version` lines
@@ -3484,9 +3703,18 @@ def _setup_nfs(ceph_cluster, rados_obj, config):
     #   < 9.1 (ver < 20.1.0): cap cluster_count to host count and use
     #       explicit per-host placement to prevent cephadm colocation
     #   >= 9.1 (ver >= 20.1.0): use spec-based creation with monitoring_port
+    # Site / count_per_label put many clusters on the same host sets → needs
+    # colocation (monitoring_port + cluster_qos_port). Fail early rather than
+    # silent pin/crash (IBMCEPH-11322 / IBMCEPH-18028).
     colocation_supported = ver_tuple >= (20, 1, 0)
+    label_dense = site_placement or cpl_placement
+    if label_dense and not colocation_supported:
+        raise RuntimeError(
+            f"scale.nfs.placement_mode={placement_mode} needs Ceph >= 9.1 "
+            f"colocation (IBMCEPH-11322); got {ceph_ver or ver_tuple}"
+        )
     nfs_hosts = []
-    if not colocation_supported and cluster_count > 1:
+    if not label_dense and not colocation_supported and cluster_count > 1:
         nfs_hosts = _get_nfs_eligible_hosts(rados_obj)
         if nfs_hosts:
             try:
@@ -3528,18 +3756,38 @@ def _setup_nfs(ceph_cluster, rados_obj, config):
         else ["upgrade_nfs"]
     )
 
-    # Port assignment: each cluster gets a unique port.
-    base_port = nfs_scale.get("base_port", 2049)
+    # Port assignment: each cluster gets a unique data / monitoring / CQOS port.
+    # Always uniquify cluster_qos_port under colocation — cephadm reserves the
+    # default 31311 even when QoS is off (IBMCEPH-18028). Policy (when
+    # features.nfs.qos_*) lands in cluster_qos_config like IBM Cloud.
+    base_port = int(nfs_scale.get("base_port", 2049))
+    base_monitoring_port = int(nfs_scale.get("base_monitoring_port", 9587))
+    base_cqos_port = int(nfs_scale.get("base_cqos_port", 31311))
     cluster_ports = {name: base_port + i for i, name in enumerate(cluster_names)}
+    qos_matrix = _nfs_qos_matrix(
+        bool(nfs_config.get("qos_bandwidth")),
+        bool(nfs_config.get("qos_iops")),
+    )
+    if qos_matrix:
+        log.info(
+            "NFS QoS matrix: %d variants across %d clusters (idx %% %d)",
+            len(qos_matrix),
+            cluster_count,
+            len(qos_matrix),
+        )
 
     # Build a multi-document YAML spec for all NFS clusters.
     # On < 9.1: pin each cluster to a specific host (no colocation).
-    # On >= 9.1: add monitoring_port so colocation is safe.
-    base_monitoring_port = 9587
+    # On >= 9.1: add monitoring_port + cluster_qos_port so colocation is safe.
+    # site: label:nfs-DCk + count; count_per_label: labels + count_per_label.
     spec_lines = []
     for idx, cluster_id in enumerate(cluster_names):
         port = cluster_ports[cluster_id]
-        if nfs_hosts and idx < len(nfs_hosts):
+        if site_placement:
+            placement, _ = _nfs_site_placement(site_labels, idx, daemons_per_cluster)
+        elif cpl_placement:
+            placement, _ = _nfs_count_per_label_placement(zone_labels, count_per_label)
+        elif nfs_hosts and idx < len(nfs_hosts):
             placement = f"  hosts:\n  - {nfs_hosts[idx]}\n"
         else:
             placement = f"  count: {daemons_per_cluster}\n"
@@ -3553,22 +3801,34 @@ def _setup_nfs(ceph_cluster, rados_obj, config):
         )
         if colocation_supported:
             spec_block += f"  monitoring_port: {base_monitoring_port + idx}\n"
+            spec_block += f"  cluster_qos_port: {base_cqos_port + idx}\n"
+            if qos_matrix:
+                spec_block += _nfs_cluster_qos_yaml(*qos_matrix[idx % len(qos_matrix)])
         if enable_nfsv3:
             spec_block += "  enable_nlm: true\n"
         spec_lines.append(spec_block)
 
     combined_spec = "---\n".join(spec_lines)
 
-    # IBMCEPH-17794: Use CLI to create the first NFS cluster so that Ceph
-    # auto-creates the .nfs RADOS pool with correct application tag.  Direct
-    # pool creation via `rados_obj.create_pool(".nfs", ...)` produces a pool
-    # that NFS-Ganesha cannot use (missing internal RADOS objects).  After the
-    # first cluster exists (and .nfs pool is ready), deploy all clusters via
-    # spec -- orch apply is idempotent for the already-created first cluster.
-    if ".nfs" not in rados_obj.list_pools():
+    # Prefer orch-spec deploy (unique port / monitoring_port / cluster_qos_port
+    # in one shot). IBMCEPH-17794: on 9.1, orch apply does NOT create .nfs;
+    # fixed in 10.0 / 21.x. CLI seed only for that pre-fix window when the
+    # pool is still missing — never the default path on Folio/umbrella.
+    orch_creates_nfs_pool = ver_tuple >= (21, 0, 0)
+    pools_before = set(rados_obj.list_pools() or [])
+    need_cli_seed = (".nfs" not in pools_before) and not orch_creates_nfs_pool
+    if need_cli_seed:
         first_name = cluster_names[0]
         first_port = cluster_ports[first_name]
-        if nfs_hosts:
+        if site_placement:
+            _, first_placement = _nfs_site_placement(
+                site_labels, 0, daemons_per_cluster
+            )
+        elif cpl_placement:
+            _, first_placement = _nfs_count_per_label_placement(
+                zone_labels, count_per_label
+            )
+        elif nfs_hosts:
             first_placement = nfs_hosts[0]
         else:
             first_placement = str(daemons_per_cluster)
@@ -3576,23 +3836,36 @@ def _setup_nfs(ceph_cluster, rados_obj, config):
             f"ceph nfs cluster create {first_name} "
             f'"{first_placement}" --port {first_port}'
         )
+        if colocation_supported:
+            cli_cmd += f" --monitoring_port {base_monitoring_port}"
         if enable_nfsv3:
             cli_cmd += " --enable-nfsv3"
-        log.info(f"Creating first NFS cluster via CLI (triggers .nfs pool): {cli_cmd}")
+        log.info(
+            "IBMCEPH-17794 (9.1): CLI seed for .nfs before orch apply: %s",
+            cli_cmd,
+        )
         rados_obj.node.shell([cli_cmd], timeout=120)
         time.sleep(5)
-        if ".nfs" not in rados_obj.list_pools():
+        if ".nfs" not in (rados_obj.list_pools() or []):
             raise RuntimeError(
                 "IBMCEPH-17794: .nfs pool not created after "
                 f"'ceph nfs cluster create {first_name}'"
             )
-        log.info(".nfs pool created successfully via CLI")
+    elif ".nfs" in pools_before:
+        log.info(".nfs pool already exists; orch-spec deploy only")
     else:
-        log.info(".nfs pool already exists")
+        log.info(
+            "IBMCEPH-17794 fixed on Ceph %s; orch apply will create .nfs",
+            ceph_ver or ver_tuple,
+        )
 
     log.info(
-        f"Deploying {len(cluster_names)} NFS cluster(s) via spec "
+        f"Deploying {len(cluster_names)} NFS cluster(s) via orch spec "
         f"(colocation={'yes' if colocation_supported else 'no'}, "
+        f"site={'yes' if site_placement else 'no'}, "
+        f"count_per_label={'yes' if cpl_placement else 'no'}, "
+        f"cqos_port={'yes' if colocation_supported else 'no'}, "
+        f"cli_seed={'yes' if need_cli_seed else 'no'}, "
         f"pinned={'yes' if nfs_hosts else 'no'})"
     )
     rados_obj.node.shell(
@@ -3603,9 +3876,22 @@ def _setup_nfs(ceph_cluster, rados_obj, config):
         timeout=max(120, len(cluster_names) * 15),
     )
 
+    # Spec-only path on 10.0+: wait briefly for .nfs if it was absent.
+    if ".nfs" not in pools_before and not need_cli_seed:
+        for _ in range(12):
+            if ".nfs" in (rados_obj.list_pools() or []):
+                log.info(".nfs pool created by orch apply")
+                break
+            time.sleep(5)
+        else:
+            raise RuntimeError(
+                "orch apply did not create .nfs (IBMCEPH-17794 expected fixed "
+                f"on {ceph_ver or ver_tuple}); check CEPHADM_APPLY_SPEC_FAIL"
+            )
+
     # Wait for all NFS services concurrently.
     def _wait_nfs_service(cid):
-        _wait_for_service(rados_obj, f"nfs.{cid}", timeout=180)
+        _wait_for_service(rados_obj, f"nfs.{cid}", timeout=300)
         return cid
 
     with ThreadPoolExecutor(max_workers=min(10, len(cluster_names))) as executor:
@@ -3628,9 +3914,18 @@ def _setup_nfs(ceph_cluster, rados_obj, config):
     if enable_nfsv3:
         _open_nfs_firewall_ports(rados_obj, ceph_cluster, cluster_names)
 
-    # Open firewall ports for multi-cluster port range (unconditional).
+    # Open firewall ports for multi-cluster data + CQOS ranges (unconditional).
+    extra_fw = []
+    if colocation_supported:
+        extra_fw.append((base_monitoring_port, cluster_count))
+        extra_fw.append((base_cqos_port, cluster_count))
     _open_nfs_port_range(
-        rados_obj, ceph_cluster, cluster_names, base_port, cluster_count
+        rados_obj,
+        ceph_cluster,
+        cluster_names,
+        base_port,
+        cluster_count,
+        extra_ranges=extra_fw,
     )
 
     # Validate which NFS clusters actually deployed
@@ -4527,14 +4822,22 @@ def _wait_for_stabilization(rados_obj, timeout_sec):
 
 
 def _sleep_with_io_sampling(stats, total_sec, interval=60):
-    """Sleep while taking periodic IO snapshots for chart data."""
-    elapsed = 0
-    while elapsed < total_sec:
-        chunk = min(interval, total_sec - elapsed)
-        time.sleep(chunk)
-        elapsed += chunk
-        if elapsed < total_sec:
-            stats.io_stats_snapshot()
+    """Wall-clock sleep with periodic IO snapshots for chart data.
+
+    Snapshot work (esp. MDS session ls at scale) must not extend the phase
+    beyond ``total_sec`` — only sleep time used to count toward the budget
+    previously ballooned a 30m baseline into hours.
+    """
+    deadline = time.monotonic() + max(0, int(total_sec))
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(interval, remaining))
+        # Skip starting a heavy snapshot if the budget is already gone.
+        if deadline - time.monotonic() <= 0:
+            break
+        stats.io_stats_snapshot()
 
 
 def _run_preflight_checks(rados_obj, orch_obj, config):

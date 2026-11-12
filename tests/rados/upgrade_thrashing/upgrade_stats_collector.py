@@ -479,7 +479,9 @@ class UpgradeStatsCollector:
             ranks = []
             for m in st.get("mdsmap") or []:
                 state = m.get("state") or ""
-                if "active" not in state and "standby-replay" not in state:
+                # Active only — standby-replay doubles tells on large MDS maps
+                # and dominated baseline wall time on Folio 3AZ (~48+ ranks).
+                if "active" not in state or "standby-replay" in state:
                     continue
                 rank, name = m.get("rank"), m.get("name")
                 # rank 0 is valid — use isinstance, not truthiness.
