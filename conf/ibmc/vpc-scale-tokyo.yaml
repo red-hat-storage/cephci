@@ -1,0 +1,25 @@
+---
+# Scale VPC in Tokyo (jp-tok). Single zone to start: jp-tok-1.
+# CephCI picks one datacenter and attaches that subnet as the only NIC.
+#
+# Subnets already in this VPC, for each zone N in {1,2,3} and rack M in {1,2,3}:
+#   sn-jp-tok-N-rack-M-ceph
+#   sn-jp-tok-N-rack-M-cluster
+#   sn-jp-tok-N-common
+# The primary NIC uses the zone-1 rack-1 ceph subnet. cluster and common
+# are not attached; the provisioner creates one interface.
+#
+# Guest image is not set here. The scale job resolves:
+#   rhel-9  -> conf/inventory/ibm-rhel-9.8.yaml  (rhel-98-server-amd64-kvm)
+#   rhel-10 -> conf/inventory/ibm-rhel-10.2.yaml (rhel-102-server-amd64-kvm)
+# SSH key: ci-user-rsa-fips
+datacenters:
+  - jp-tok-1
+dns_zone_name: "qe.ceph.lab"
+networks:
+  jp-tok-1: sn-jp-tok-1-rack-1-ceph
+private_key: ci-user-rsa-fips
+profile: bx2-2x8
+security_group: "sg-scale-tokyo"
+service_url: "https://jp-tok.iaas.cloud.ibm.com/v1"
+vpc_name: "vpc-scale-tokyo"
