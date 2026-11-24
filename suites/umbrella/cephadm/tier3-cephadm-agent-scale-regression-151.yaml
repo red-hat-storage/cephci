@@ -14,11 +14,14 @@
 #     DMFG regression stays on tier3-cephadm-agent-scale-regression.yaml (~50 OSD hosts).
 #     Context: tests/cephadm/cephadm_agent/CONTEXT.md
 #   - Guest image comes from --inventory (RHEL 9.8 or 10.2).
+#   - Dedicated pipeline VPC: --custom-config ibmc_vpc=vpc-scale-tokyo
+#     (conf/ibmc/vpc-scale-tokyo.yaml). Zone jp-tok-1, subnet
+#     sn-jp-tok-1-rack-1-ceph, SSH key ci-user-rsa-fips.
 #
 # IBM Cloud conf:
 #   conf/umbrella/cephadm/1admin-151node-1client-agent-scale-ibmc.yaml
-#   inventory: conf/inventory/ibm-rhel-9.8.yaml
-#              or conf/inventory/ibm-rhel-10.2.yaml
+#   inventory: conf/inventory/ibm-rhel-9.8.yaml  (rhel-98-server-amd64-kvm)
+#              or conf/inventory/ibm-rhel-10.2.yaml (rhel-102-server-amd64-kvm)
 #
 # TC1  Bootstrap 1 host (use_agent) -> add 100 hosts / 500 OSDs
 #      Measure: host-add+agent-UP, OSD-create+UP; deploy RGW/NFS/MDS
