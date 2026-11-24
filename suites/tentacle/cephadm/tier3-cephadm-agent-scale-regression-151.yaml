@@ -15,8 +15,8 @@
 #     Context: tests/cephadm/cephadm_agent/CONTEXT.md
 #   - Guest image comes from --inventory (RHEL 9.8 or 10.2).
 #   - Dedicated pipeline VPC: --custom-config ibmc_vpc=vpc-scale-tokyo
-#     (conf/ibmc/vpc-scale-tokyo.yaml). Zone jp-tok-1, subnet
-#     sn-jp-tok-1-rack-1-ceph, SSH key ci-user-rsa-fips.
+#     (conf/ibmc/vpc-scale-tokyo.yaml). Zones jp-tok-1, jp-tok-2, jp-tok-3
+#     (one per run), subnet sn-jp-tok-N-rack-1-ceph, SSH key ci-user-rsa-fips.
 #
 # IBM Cloud conf:
 #   conf/tentacle/cephadm/1admin-151node-1client-agent-scale-ibmc.yaml

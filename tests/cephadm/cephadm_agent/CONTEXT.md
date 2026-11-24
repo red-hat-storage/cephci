@@ -22,7 +22,8 @@ Dedicated pipeline conf: `conf/<release>/cephadm/1admin-151node-1client-agent-sc
 with `suites/<release>/cephadm/tier3-cephadm-agent-scale-regression-151.yaml`.
 That job is separate so the 152 VMs are not created beside the other DMFG suites.
 It runs in `vpc-scale-tokyo` (`conf/ibmc/vpc-scale-tokyo.yaml`): Tokyo region
-`jp-tok`, zone `jp-tok-1`, primary subnet `sn-jp-tok-1-rack-1-ceph`, SSH key
+`jp-tok`, zones `jp-tok-1`, `jp-tok-2`, and `jp-tok-3` (one zone per run,
+subnet `sn-jp-tok-N-rack-1-ceph`), SSH key
 `ci-user-rsa-fips`. Pass `--custom-config ibmc_vpc=vpc-scale-tokyo`.
 
 `allow_fewer_hosts: true` scales the host/OSD targets down when the lab conf

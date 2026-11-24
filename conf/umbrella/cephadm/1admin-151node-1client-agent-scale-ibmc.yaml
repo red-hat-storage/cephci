@@ -17,7 +17,8 @@
 #   suites/umbrella/cephadm/tier3-cephadm-agent-scale-regression-151.yaml
 #
 # VPC: conf/ibmc/vpc-scale-tokyo.yaml (--custom-config ibmc_vpc=vpc-scale-tokyo)
-# Zone jp-tok-1, subnet sn-jp-tok-1-rack-1-ceph, SSH key ci-user-rsa-fips.
+# Zones jp-tok-1, jp-tok-2, jp-tok-3 (one per run), subnet sn-jp-tok-N-rack-1-ceph,
+# SSH key ci-user-rsa-fips.
 # Guest image comes from --inventory:
 #   ibm-rhel-9.8.yaml  (rhel-98-server-amd64-kvm)
 #   ibm-rhel-10.2.yaml (rhel-102-server-amd64-kvm)
