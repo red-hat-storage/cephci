@@ -11,14 +11,14 @@ from __future__ import annotations
 from typing import Any, Dict, List
 
 from cephadm_agent.helpers import log, shell
-from cephadm_agent.scale_helpers import (
+from cephadm_agent.utils.scale_helpers import (
     get_active_mgr_ip,
     get_active_mgr_name,
     running_agent_hostnames,
     wait_for_agents_retarget,
     wait_for_mgr_active_change,
 )
-from cephadm_agent.scale_regression_ops import ensure_standby_mgr, run_scale_case
+from cephadm_agent.utils.scale_regression_ops import ensure_standby_mgr, run_scale_case
 
 
 def execute_tc2(ceph_cluster, installer, scale: Dict[str, Any], timings: List):

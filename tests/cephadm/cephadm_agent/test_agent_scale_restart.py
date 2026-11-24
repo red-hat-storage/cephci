@@ -16,8 +16,8 @@ from cephadm_agent.helpers import (
     log,
     wait_for_health_warning,
 )
-from cephadm_agent.scale_helpers import TimingRecord, utc_now
-from cephadm_agent.scale_regression_ops import run_scale_case
+from cephadm_agent.utils.scale_helpers import TimingRecord, utc_now
+from cephadm_agent.utils.scale_regression_ops import run_scale_case
 
 
 def _sample_hosts(installer, n: int) -> List[str]:

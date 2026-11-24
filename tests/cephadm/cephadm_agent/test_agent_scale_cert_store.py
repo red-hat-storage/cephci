@@ -11,7 +11,7 @@ import json
 from typing import Any, Dict, List
 
 from cephadm_agent.helpers import log, shell
-from cephadm_agent.scale_regression_ops import run_scale_case
+from cephadm_agent.utils.scale_regression_ops import run_scale_case
 
 
 def execute_tc9(ceph_cluster, installer, scale: Dict[str, Any], timings: List):

@@ -13,7 +13,7 @@ import time
 from typing import Any, Dict, List
 
 from cephadm_agent.helpers import log
-from cephadm_agent.scale_helpers import (
+from cephadm_agent.utils.scale_helpers import (
     TimingRecord,
     ensure_use_agent,
     online_hostnames,
@@ -25,7 +25,7 @@ from cephadm_agent.scale_helpers import (
     wait_for_hosts_online,
     wait_for_osds_up,
 )
-from cephadm_agent.scale_regression_ops import (
+from cephadm_agent.utils.scale_regression_ops import (
     add_hosts,
     apply_osd_drivegroup,
     cap_host_count,

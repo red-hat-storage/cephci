@@ -42,12 +42,14 @@ RHEL 9.6 is an older image than the builds this suite is compared against
 
 ## Timings
 
-`utility/collate_scale_timings.py` is the helper (JSON + HTML, and a two-run
-compare). Each TC calls it from `scale_regression_ops.print_report`.
+`tests/cephadm/cephadm_agent/utils/collate_scale_timings.py` is the helper
+(JSON + HTML, and a two-run compare). Shared scale ops live in
+`cephadm_agent/utils/` (`scale_helpers.py`, `scale_regression_ops.py`).
+Each TC calls the collate helper from `scale_regression_ops.print_report`.
 
 ```bash
-python3 -m utility.collate_scale_timings /path/to/runA /path/to/runB \
-  -o /tmp/compare.html --md /tmp/compare.md
+PYTHONPATH=tests/cephadm python3 -m cephadm_agent.utils.collate_scale_timings \
+  /path/to/runA /path/to/runB -o /tmp/compare.html --md /tmp/compare.md
 ```
 
 Artifacts land in the CephCI log dir (`agent_scale_timings*.json` / `.html`),

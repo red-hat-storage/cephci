@@ -10,8 +10,8 @@ from __future__ import annotations
 from typing import Any, Dict, List
 
 from cephadm_agent.helpers import get_node_for_host, log
-from cephadm_agent.scale_helpers import online_hostnames, running_agent_hostnames
-from cephadm_agent.scale_regression_ops import run_scale_case
+from cephadm_agent.utils.scale_helpers import online_hostnames, running_agent_hostnames
+from cephadm_agent.utils.scale_regression_ops import run_scale_case
 
 AUTH_PATH = "/etc/ceph/podman-auth.json"
 

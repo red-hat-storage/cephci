@@ -8,8 +8,11 @@ import json
 from typing import Any, Dict, List
 
 from cephadm_agent.helpers import log, shell
-from cephadm_agent.scale_helpers import online_hostnames
-from cephadm_agent.scale_regression_ops import ensure_monitoring_stack, run_scale_case
+from cephadm_agent.utils.scale_helpers import online_hostnames
+from cephadm_agent.utils.scale_regression_ops import (
+    ensure_monitoring_stack,
+    run_scale_case,
+)
 
 REQUIRED_TYPES = ("prometheus", "grafana", "alertmanager", "node-exporter")
 

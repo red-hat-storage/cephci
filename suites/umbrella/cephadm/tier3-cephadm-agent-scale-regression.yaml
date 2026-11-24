@@ -40,7 +40,7 @@
 #
 # Each TC is a separate suite test + module for clear reporting / maintenance:
 #   test_agent_scale_bringup.py | test_agent_scale_mgr_failover.py |
-#   test_agent_scale_expansion.py  (+ scale_regression_ops.py shared helpers)
+#   test_agent_scale_expansion.py  (+ cephadm_agent/utils shared helpers)
 # Add future TCs as new modules + suite entries (do not grow a monolith).
 # ==================================================================================
 tests:

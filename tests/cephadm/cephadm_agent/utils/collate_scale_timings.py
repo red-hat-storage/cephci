@@ -8,7 +8,7 @@ During a CephCI run each TC writes::
 
 Offline compare of two log dirs (or two aggregate JSON files)::
 
-  python3 -m utility.collate_scale_timings \\
+  PYTHONPATH=tests/cephadm python3 -m cephadm_agent.utils.collate_scale_timings \\
       /path/to/runA /path/to/runB -o /tmp/compare.html
 
 Also parses ``TIMING [...]`` lines from ``run.log`` when JSON is missing
