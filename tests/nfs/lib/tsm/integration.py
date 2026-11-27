@@ -101,10 +101,23 @@ def running_nfs_hosts(client, nfs_name):
     }
 
 
+def running_nfs_daemon_count(client, nfs_name):
+    """Count running NFS daemons (hosts may colocate more than one)."""
+    return sum(
+        1
+        for d in orch_nfs_daemons(client, nfs_name)
+        if d.get("status_desc") == "running"
+    )
+
+
 def wait_nfs_running_count(client, nfs_name, count, timeout=DAEMON_WAIT_TIMEOUT):
-    """Wait until >= count daemons are running (TC-10 count placement may leave a spare host)."""
+    """Wait until >= count daemons are running.
+
+    Counts daemons, not unique hosts — after peer reboot with a spare, ranks may
+    colocate (e.g. 3 daemons on 2 hosts) while still satisfying placement count.
+    """
     for _ in WaitUntil(timeout=timeout, interval=5):
-        if len(running_nfs_hosts(client, nfs_name)) >= count:
+        if running_nfs_daemon_count(client, nfs_name) >= count:
             return True
     return False
 

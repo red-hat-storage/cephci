@@ -1,28 +1,31 @@
 #===============================================================================================
-#---    Test Suite for NFS-Ganesha TSM — grace / open-conflict   ---
+#---    Test Suite for NFS-Ganesha TSM (Transparent State Migration) — basic / feature   ---
 #===============================================================================================
 # Conf: conf/tentacle/nfs/1admin-12node-4client.yaml (>=4 NFS + >=3 clients)
 #   or baremetal with >=4 NFS roles / equivalent
 #
 # Purpose:
-#   Automate NFS-Ganesha TSM grace-period IO conflict validation.
-#   Extends grace (~90s via iptables -I) and checks open/lock/deleg reclaim
-#   behavior across Ganesha peers with a spare client holding state.
+#   Automate NFS-Ganesha Transparent State Migration (TSM) validation.
+#   TSM syncs NFSv4 client state (opens/locks/delegations) across Ganesha peers
+#   via enable_TSM / Tsm_Port so HA/failover can reclaim state.
 #
 # Requirements:
-#   - >=4 NFS nodes (nfs_count: 4 — spare NFS + 3-daemon HA)
-#   - >=3 clients (mount clients + spare client open-hold)
+#   - >=3 NFS nodes in conf for deploy / negative / record / delegation (count=3)
+#   - >=4 NFS nodes when integration TC-09 is selected (teardown + 4-host/count=3 redeploy)
+#   - >=3 clients for integration (3 exports × 3 clients; deleg off/none/rw)
+#   - TC-08/09 reboot the mount server where clients are connected
 #   - Product build that renders enable_TSM / Tsm_Port in ganesha.conf
 #
 # Layout:
 #   1. Bootstrap + clients
-#   2. Grace IO open-conflict C01–C22 — test_nfs_tsm_grace_io.py
-#      (open/lock/deleg + pre-grace sticky C16–C22; NFSv4.2)
-#   3. Grace recover R01–R06 — test_nfs_tsm_grace_io.py (commented)
-#   4. Grace share-deny Rn4–DB5 — test_nfs_tsm_grace_share_deny.py (commented)
+#   2. Deployment workflows — test_nfs_tsm_basic.py (enable, ports, placement, scale, colocate)
+#   3. Negative workflows — test_nfs_tsm_negative.py (single-daemon reject, disable paths)
+#   4. Record validation — test_nfs_tsm_record_validation.py (open/lock peer counters)
+#   5. Delegation lifecycle — test_nfs_tsm_delegation.py (open/lock/deleg; NFSv4.2)
+#   6. Integration TC-01..TC-10 — test_nfs_tsm_integration.py (NFSv4.2)
+#   Versions: deploy / negative / record also run for NFSv4.1 and NFSv4.0
 #
-# Deploy / negative / record / delegation / integration live in
-# tier1-nfs-tsm-basic.yaml
+# Grace IO / grace recover / share-deny live in tier-1-nfs-tsm-grace.yaml
 #
 #===============================================================================================
 tests:
@@ -137,51 +140,50 @@ tests:
   # TSM feature tests
   #---------------------------------------------------------------------------------------------
   - test:
-      name: NFS TSM - Grace IO (open conflict)
-      module: tsm.test_nfs_tsm_grace_io.py
-      desc: TSM grace C01-C22 (open/lock/deleg + pre-grace sticky C16-C22)
+      name: NFS TSM - Deployment workflows
+      module: tsm.test_nfs_tsm_basic.py
+      desc: TSM deploy workflows (enable, ports, placement, scale, colocate)
+      polarion-id: CEPH-83632700
       abort-on-fail: false
       config:
         nfs_version: "4.2"
-        nfs_count: 4
-        # workflows: ["TC-TSM-G-C01"]
-      comments: |
-        TC-TSM-G-C13 - IBMCEPH-18588
-        TC-TSM-G-C16 - IBMCEPH-19165, IBMCEPH-18586
-        TC-TSM-G-C17 - IBMCEPH-19165, IBMCEPH-18586
-        TC-TSM-G-C18 - IBMCEPH-19165, IBMCEPH-18586
-        TC-TSM-G-C19 - IBMCEPH-19165, IBMCEPH-18586
-        TC-TSM-G-C20 - IBMCEPH-19165, IBMCEPH-18586
-        TC-TSM-G-C21 - IBMCEPH-19165, IBMCEPH-18586
-        TC-TSM-G-C22 - IBMCEPH-19165, IBMCEPH-18586
+      comments: "tsm_enable_flip - IBMCEPH-17501"
 
   - test:
-      name: NFS TSM - Grace recover (primary restart)
-      module: tsm.test_nfs_tsm_grace_io.py
-      desc: Primary restart chain R01–R06; sticky reclaim, grace opens, write-deleg conflict
+      name: NFS TSM - Negative workflows
+      module: tsm.test_nfs_tsm_negative.py
+      desc: Negative TSM (single-daemon reject, disable paths)
+      polarion-id: CEPH-83632703
       abort-on-fail: false
       config:
         nfs_version: "4.2"
-        nfs_count: 4
-        # workflows: ["TC-TSM-G-R01"]
-      comments: |
-        TC-TSM-G-C13 - IBMCEPH-18588
-        TC-TSM-G-C16 - IBMCEPH-19165, IBMCEPH-18586
-        TC-TSM-G-C17 - IBMCEPH-19165, IBMCEPH-18586
-        TC-TSM-G-C18 - IBMCEPH-19165, IBMCEPH-18586
-        TC-TSM-G-C19 - IBMCEPH-19165, IBMCEPH-18586
-        TC-TSM-G-C20 - IBMCEPH-19165, IBMCEPH-18586
-        TC-TSM-G-C21 - IBMCEPH-19165, IBMCEPH-18586
-        TC-TSM-G-C22 - IBMCEPH-19165, IBMCEPH-18586
 
   - test:
-      name: NFS TSM - Grace share-deny (Rn4-DB5)
-      module: tsm.test_nfs_tsm_grace_share_deny.py
-      desc: Share-deny with-deleg Rn4/Rb4/Rw4 + Wn5..DB5 (delegations=rw)
+      name: NFS TSM - Record validation
+      module: tsm.test_nfs_tsm_record_validation.py
+      desc: Peer TSM open/lock record counts across hold workflows
+      polarion-id: CEPH-83633067
       abort-on-fail: false
       config:
         nfs_version: "4.2"
-        nfs_count: 4
-        # workflows:
-        #   - "TC-TSM-G-SD-Rn4"
-        #   - "TC-TSM-G-SD-Rb4"
+      comments: "unlock failure - IBMCEPH-22801"
+
+  - test:
+      name: NFS TSM - Delegation lifecycle - NFSv4.2
+      module: tsm.test_nfs_tsm_delegation.py
+      desc: Peer TSM open/lock/deleg + Ganesha grant/recall/CLOSE across hold lifecycle / none
+      polarion-id: CEPH-83633066
+      abort-on-fail: false
+      config:
+        nfs_version: "4.2"
+
+  - test:
+      name: NFS TSM - Integration
+      module: tsm.test_nfs_tsm_integration.py
+      desc: TSM integration TC-01..TC-10 (single cluster, 3 exports, 3 clients, deleg off/none/rw)
+      polarion-id: CEPH-83632701
+      abort-on-fail: false
+      config:
+        nfs_version: "4.2"
+        mds_fail_delay_sec: 5
+      comments: "TC-10-IBMCEPH-17473"
