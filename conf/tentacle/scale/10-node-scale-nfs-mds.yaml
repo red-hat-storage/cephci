@@ -1,0 +1,53 @@
+# 9 Ceph servers + 1 client; 12 x 20 GB data disks.
+# Dedicated OSD nodes: node2, node5, node8 (4 volumes each = 12 OSDs).
+# Dedicated Protocol nodes: node3, node6, node9 (MDS and NFS colocated).
+# Control nodes: node1, node4, node7 (mon, mgr).
+globals:
+- ceph-cluster:
+    name: ceph
+    node1:
+      role:
+      - installer
+      - _admin
+      - mon
+      - mgr
+    node2:
+      role:
+      - osd
+      no-of-volumes: 4
+      disk-size: 20
+    node3:
+      role:
+      - mds
+      - nfs
+    node4:
+      role:
+      - _admin
+      - mon
+      - mgr
+    node5:
+      role:
+      - osd
+      no-of-volumes: 4
+      disk-size: 20
+    node6:
+      role:
+      - mds
+      - nfs
+    node7:
+      role:
+      - _admin
+      - mon
+      - mgr
+    node8:
+      role:
+      - osd
+      no-of-volumes: 4
+      disk-size: 20
+    node9:
+      role:
+      - mds
+      - nfs
+    node10:
+      role:
+      - client

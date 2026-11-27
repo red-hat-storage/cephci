@@ -949,6 +949,7 @@ def run(args):
     sys.path.append(os.path.abspath("tests/rgw/rest"))
     sys.path.append(os.path.abspath("tests/nfs"))
     sys.path.append(os.path.abspath("tests/smb"))
+    sys.path.append(os.path.abspath("tests/scale"))
 
     tests = suite.get("tests")
     tcs = []
