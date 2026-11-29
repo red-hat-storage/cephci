@@ -17,6 +17,7 @@ result.props
 
 # ignore Logs
 *.log
+*.err
 
 *venv*/
 
