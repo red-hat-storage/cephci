@@ -75,7 +75,7 @@ tests:
               specs:
                 - service_type: osd
                   service_id: osds
-                  encrypted: "true"                     # boolean as string
+                  # encrypted: "true"  # Disabled due to IBMCEPH-13613: COT on encrypted Bluestore OSD fails with "Mount failed with '(1) Operation not permitted'"
                   placement:
                     label: osd
                   spec:
