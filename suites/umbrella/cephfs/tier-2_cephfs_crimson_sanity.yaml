@@ -25,7 +25,10 @@
 # Notes:
 #   - Crimson is Tech Preview; set-allow-crimson is irreversible
 #   - For 10.0 use shared ceph image (no separate *-crimson-* image required)
-#   - Kernel / NFS / mirror / multimds suites intentionally omitted (epic out of scope)
+#   - Kernel / NFS / mirror intentionally omitted (epic out of scope; kernel mount
+#     times out against Crimson — magna cephfs/98: mount error 110)
+#   - conf/umbrella/cephfs/tier-0_fs.yaml has 1 client — do not add tests that
+#     require >=2 clients (e.g. cephfs_tier1_ops)
 #   - Related RGW matrix: suites/umbrella/rgw/tier-1_rgw_crimson_*.yaml
 #=======================================================================================================================
 tests:
@@ -214,27 +217,16 @@ tests:
       desc: Enable daemon file logging for crash triage
 
   # ---------------------------------------------------------------------------
-  # CephFS sanity operations (subset — no kernel / NFS / mirror)
+  # CephFS FUSE sanity (kernel / multi-client tests omitted — see Notes)
+  # Dropped after magna cephfs/98:
+  #   - cephfs_basic_tests / subvolume_authorize: require kernel_mount (ETIMEDOUT)
+  #   - cephfs_tier1_ops: requires >=2 clients; tier-0_fs conf has 1
   # ---------------------------------------------------------------------------
-  - test:
-      name: cephfs-basics
-      desc: CephFS basic operations on Crimson-backed cluster
-      module: cephfs_basic_tests.py
-      polarion-id: CEPH-11293
-      abort-on-fail: false
-
   - test:
       name: cephfs default values for mds
       desc: Deploy/verify MDS default values using cephadm
       module: mds_default_values.py
       polarion-id: CEPH-83574284
-      abort-on-fail: false
-
-  - test:
-      name: cephfs_tier1_ops
-      desc: CephFS tier1 operations (volume/subvol/IO style smoke)
-      module: cephfs_tier1_ops.py
-      polarion-id: CEPH-83573447
       abort-on-fail: false
 
   - test:
@@ -246,16 +238,9 @@ tests:
 
   - test:
       name: cephfs_snapshot_management
-      desc: CephFS snapshot management sanity
+      desc: CephFS snapshot management sanity (FUSE)
       module: cephfs_snapshot_management.py
       polarion-id: CEPH-83573259
-      abort-on-fail: false
-
-  - test:
-      name: cephfs subvolume authorize test
-      desc: Subvolume client authorize sanity
-      module: subvolume_authorize.py
-      polarion-id: CEPH-83574596
       abort-on-fail: false
 
   - test:
