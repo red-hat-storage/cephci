@@ -1,5 +1,5 @@
 # Suite contains tier-2 rados test: EC Pool recovery
-# Test suite covers N-2 -> 9.0 Upgrade path
+# Test suite covers N-1 -> 10.0 Upgrade path
 # CLuster should have atleast 6 OSD hosts for testing.
 # Suited best for BM pipeline.
 # Can be run on RHOS-d env as well.
@@ -27,9 +27,9 @@ tests:
               base_cmd_args:
                 verbose: true
               args:
-                rhcs-version: 7.1
+                rhcs-version: 9.2
                 release: released
-                platform: rhel-9
+                platform: rhel-10
                 orphan-initial-daemons: true
                 registry-url: registry.redhat.io
                 mon-ip: node1
@@ -195,7 +195,7 @@ tests:
         id: client.1                      # client Id (<type>.<Id>)
         nodes:                            # client node
           - node7:
-              release: 7.1
+              release: 9.2
               tag: released
         install_packages:
           - ceph-common

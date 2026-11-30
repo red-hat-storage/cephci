@@ -777,7 +777,7 @@ tests:
       name: OSD SIGKILL SIGTERM thrashing with concurrent IO
       desc: Kill OSD processes with SIGKILL SIGTERM
       module: test_osd_thrashing.py
-      polarion-id: CEPH-83632230
+      polarion-id: CEPH-83632947
       config:
         pool_configs:
           - pool_type: erasure
