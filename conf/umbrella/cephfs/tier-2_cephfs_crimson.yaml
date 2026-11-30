@@ -13,8 +13,10 @@
 #   - installer/mon/mgr
 #   - 3 OSD hosts (1 vol each)
 #   - MDS on node4/5/6
-#   - 2 CephFS clients: node7/node8
-#   - NFS omitted (epic out of scope)
+#   - 4 CephFS clients: node7–node10 (FUSE / libcephfs path)
+#   - Kernel / NFS / mirror omitted (epic out of scope)
+#
+# Executor: pass --custom-config cephfs_client_backends=fuse
 globals:
   - ceph-cluster:
       name: ceph
@@ -61,5 +63,13 @@ globals:
           - client
 
       node8:
+        role:
+          - client
+
+      node9:
+        role:
+          - client
+
+      node10:
         role:
           - client
