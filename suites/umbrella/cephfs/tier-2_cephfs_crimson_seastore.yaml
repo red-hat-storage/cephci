@@ -15,9 +15,8 @@
 # Notes:
 #   - Crimson is Tech Preview; set-allow-crimson is irreversible
 #   - RHCS >= 10.0: crimson_cpu_num only (no crimson_bluestore_num_threads)
-#   - Includes standalone NFS-Ganesha deploy (single host, no ingress/HA)
-#   - Kernel client / NFS HA / mirror omitted (kernel_mount ETIMEDOUT on Crimson
-#     — magna cephfs/98)
+#   - Kernel / NFS / mirror omitted (epic out of scope; kernel_mount ETIMEDOUT
+#     against Crimson — magna cephfs/98)
 #=======================================================================================================================
 tests:
   - test:
@@ -225,43 +224,6 @@ tests:
                 - "1"
 
   - test:
-      name: Deploy NFS standalone cluster
-      desc: Standalone NFS-Ganesha on node4 (count=1, no ingress/HA)
-      module: test_cephadm.py
-      polarion-id: CEPH-83573749
-      abort-on-fail: true
-      config:
-        steps:
-          - config:
-              command: apply_spec
-              service: orch
-              validate-spec-services: true
-              specs:
-                - service_type: nfs
-                  service_id: cephfs-nfs
-                  placement:
-                    nodes:
-                      - node4
-                    count: 1
-                  spec:
-                    port: 2049
-          - config:
-              command: shell
-              args:
-                - ceph
-                - nfs
-                - cluster
-                - ls
-          - config:
-              command: shell
-              args:
-                - ceph
-                - orch
-                - ps
-                - --daemon-type
-                - nfs
-
-  - test:
       name: Enable logging to file
       module: rados_prep.py
       config:
@@ -269,7 +231,7 @@ tests:
       desc: Enable daemon file logging for crash triage
 
   # ---------------------------------------------------------------------------
-  # CephFS FUSE sanity (kernel / NFS HA / mirror omitted — see Notes)
+  # CephFS FUSE sanity (kernel / NFS / mirror omitted — see Notes)
   # ---------------------------------------------------------------------------
   - test:
       name: cephfs default values for mds

@@ -13,8 +13,8 @@
 #   - installer/mon/mgr
 #   - 3 OSD hosts (1 vol each)
 #   - MDS on node4/5/6
-#   - NFS standalone host: node4 (suites place a single nfs daemon here; no ingress/HA)
 #   - 2 CephFS clients: node7/node8
+#   - NFS omitted (epic out of scope)
 globals:
   - ceph-cluster:
       name: ceph
@@ -43,7 +43,6 @@ globals:
 
       node4:
         role:
-          - nfs
           - mds
 
       node5:
