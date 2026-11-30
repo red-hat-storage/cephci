@@ -9,7 +9,6 @@
 #   - 1 OSD volume / OSD host (Crimson CPU guidance), MDS labels, 2 clients (node7/node8)
 #
 # Related: tier-2_cephfs_crimson_seastore.yaml (SeaStore native backend)
-# RGW analogue: suites/umbrella/rgw/tier-1_rgw_crimson_bluestore.yaml
 #
 # Notes:
 #   - Crimson is Tech Preview; set-allow-crimson is irreversible

@@ -1,6 +1,6 @@
 # Conf for Crimson OSD + CephFS deployment (Umbrella)
 #
-# Crimson CPU guidance (same as RGW crimson conf):
+# Crimson CPU guidance:
 #   (OSDs_per_host * crimson_cpu_num) < nproc
 # On typical lab VMs with crimson_cpu_num=1, use 1 OSD volume per OSD host.
 #
