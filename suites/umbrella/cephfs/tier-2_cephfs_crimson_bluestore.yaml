@@ -5,8 +5,8 @@
 # Backend: osd_type=crimson, objectstore=bluestore (non-native / alien), method=lvm
 # Doc: https://docs.ceph.com/en/latest/crimson/crimson/#deploying-crimson-osds
 #
-# Conf (suggested): conf/umbrella/cephfs/tier-0_fs.yaml
-#   - tier-0 uses node7 as the single CephFS client
+# Conf: conf/umbrella/cephfs/tier-2_cephfs_crimson.yaml
+#   - 1 OSD volume / OSD host (Crimson CPU guidance), MDS labels, 2 clients (node7/node8)
 #
 # Related: tier-2_cephfs_crimson_seastore.yaml (SeaStore native backend)
 # RGW analogue: suites/umbrella/rgw/tier-1_rgw_crimson_bluestore.yaml
@@ -14,8 +14,8 @@
 # Notes:
 #   - Crimson is Tech Preview; set-allow-crimson is irreversible
 #   - RHCS >= 10.0: crimson_cpu_num (+ optional crimson_bluestore_num_threads)
-#   - Kernel / NFS / mirror / multi-client tests omitted (epic out of scope;
-#     kernel_mount times out against Crimson — magna cephfs/98)
+#   - Kernel / NFS / mirror omitted (epic out of scope; kernel_mount ETIMEDOUT
+#     against Crimson — magna cephfs/98)
 #=======================================================================================================================
 tests:
   - test:
@@ -137,10 +137,10 @@ tests:
                 - versions
 
   # Client packages must be installed before verify-crimson-osds: that helper
-  # runs `ceph osd metadata` via client_exec on the CephFS client node (node7).
+  # runs `ceph osd metadata` via client_exec on a CephFS client node.
   - test:
-      name: Configure CephFS client
-      desc: Configure client with ceph-common and ceph-fuse (required before verify-crimson-osds)
+      name: Configure CephFS client.1
+      desc: Configure node7 with ceph-common and ceph-fuse (required before verify-crimson-osds)
       module: test_client.py
       destroy-cluster: false
       abort-on-fail: true
@@ -148,6 +148,26 @@ tests:
         command: add
         id: client.1
         node: node7
+        install_packages:
+          - ceph-common
+          - ceph-fuse
+        copy_admin_keyring: true
+        caps:
+          mon: "allow *"
+          osd: "allow *"
+          mds: "allow *"
+          mgr: "allow *"
+
+  - test:
+      name: Configure CephFS client.2
+      desc: Configure node8 with ceph-common and ceph-fuse (multi-client FUSE sanity)
+      module: test_client.py
+      destroy-cluster: false
+      abort-on-fail: true
+      config:
+        command: add
+        id: client.2
+        node: node8
         install_packages:
           - ceph-common
           - ceph-fuse
@@ -211,7 +231,7 @@ tests:
       desc: Enable daemon file logging for crash triage
 
   # ---------------------------------------------------------------------------
-  # CephFS FUSE sanity (kernel / multi-client tests omitted — see Notes)
+  # CephFS FUSE sanity (kernel / NFS / mirror omitted — see Notes)
   # ---------------------------------------------------------------------------
   - test:
       name: cephfs default values for mds
@@ -219,6 +239,9 @@ tests:
       module: mds_default_values.py
       polarion-id: CEPH-83574284
       abort-on-fail: false
+
+  # cephfs_tier1_ops omitted: uses kernel_mount (ETIMEDOUT on Crimson). Conf has
+  # 2 clients so FUSE multi-client coverage can be added without conf churn.
 
   - test:
       name: cephfs_volume_management
