@@ -741,7 +741,9 @@ def create_files(client, mount_point, file_count, windows_client=False, sudo=Tru
             raise OperationFailedError(f"failed to create file file{i}")
 
 
-def perform_lookups(client, mount_point, num_files, windows_client=False, sudo=True):
+def perform_lookups(
+    client, mount_point, num_files, windows_client=False, sudo=True, timeout=None
+):
     """
     Perform lookups
     Args:
@@ -750,6 +752,8 @@ def perform_lookups(client, mount_point, num_files, windows_client=False, sudo=T
         num_files (int): total file count
         windows_client (bool): Whether client is Windows
         sudo (bool): Whether to use sudo for Linux client commands
+        timeout (int): Max seconds per lookup command; None keeps the
+            exec_command default
     """
     for _ in range(num_files):
         try:
@@ -760,6 +764,7 @@ def perform_lookups(client, mount_point, num_files, windows_client=False, sudo=T
                 out, _ = client.exec_command(
                     sudo=sudo,
                     cmd=f"ls -laRt {mount_point}/",
+                    timeout=timeout,
                 )
                 log.info(out)
         except FileNotFoundError as e:

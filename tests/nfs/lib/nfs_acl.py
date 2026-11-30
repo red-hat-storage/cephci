@@ -17,6 +17,7 @@ Usage
 
 from time import sleep
 
+from cli.exceptions import OperationFailedError
 from utility.log import Log
 
 log = Log(__name__)
@@ -226,6 +227,21 @@ class NfsAcl:
             gid,
             client.hostname,
         )
+        # Guard against UID collisions with framework/system users (e.g. the
+        # framework-created ``cephuser``): if the UID is already taken by a
+        # different account, fail loudly instead of letting useradd abort the
+        # whole module with a cryptic "UID is not unique" error.
+        # NOTE: getent exits 2 when the UID is free (the normal case), so the
+        # lookup MUST run with check_ec=False -- otherwise exec_command raises
+        # CommandFailed and kills the happy path (umbrella-reg #5 verification).
+        out, _ = client.exec_command(
+            sudo=True, cmd=f"getent passwd {uid}", check_ec=False
+        )
+        if client.exit_status == 0 and out and username not in out:
+            raise OperationFailedError(
+                f"UID {uid} is already used by another user ({out.split(':')[0]}); "
+                f"pick a test UID outside the system auto-assign range (>=3100)"
+            )
         if gid is not None:
             create_cmd = f"useradd -u {uid} -g {gid} -M -s /bin/bash {username}"
         else:

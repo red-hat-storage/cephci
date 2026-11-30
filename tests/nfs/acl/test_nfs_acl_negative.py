@@ -16,7 +16,7 @@ from utility.log import Log
 
 log = Log(__name__)
 
-TEST_UID_1 = 1001
+TEST_UID_1 = 3111
 TEST_USER_1 = "user1"
 TEST_UID_2 = 2000
 TEST_USER_2 = "user2"
@@ -425,31 +425,31 @@ def _test_skip_symlink(acl):
     original_acl = acl.get_acl("real/f_real")
     log.info("Original ACL on real/f_real: %s", original_acl)
 
-    NfsAcl.create_user(acl.client, "user_1002", 1002)
-    acl.set_acl_recursive("d1", "A::1002:wx", follow_symlinks=False)
+    NfsAcl.create_user(acl.client, "user_3102", 3102)
+    acl.set_acl_recursive("d1", "A::3102:wx", follow_symlinks=False)
 
     current_acl = acl.get_acl("real/f_real")
     log.info("ACL on real/f_real after -P: %s", current_acl)
-    if any("1002" in entry for entry in current_acl):
+    if any("3102" in entry for entry in current_acl):
         log.error("Skip symlink (-P) failed: ACL was applied to symlink target")
-        NfsAcl.delete_user(acl.client, "user_1002")
+        NfsAcl.delete_user(acl.client, "user_3102")
         return 1
-    if not acl.verify_acl_not_contains("real/f_real", f"A::1002:{PERM_WX}"):
-        log.error("ACE for UID 1002 unexpectedly present on target after -P")
-        NfsAcl.delete_user(acl.client, "user_1002")
+    if not acl.verify_acl_not_contains("real/f_real", f"A::3102:{PERM_WX}"):
+        log.error("ACE for UID 3102 unexpectedly present on target after -P")
+        NfsAcl.delete_user(acl.client, "user_3102")
         return 1
 
     log.info(
-        "Access verification: user with UID 1002 should NOT write to symlink target"
+        "Access verification: user with UID 3102 should NOT write to symlink target"
     )
     if not acl.verify_access(
-        "user_1002", "real/f_real", operation="write", expect_success=False
+        "user_3102", "real/f_real", operation="write", expect_success=False
     ):
-        log.error("UID 1002 user can write to symlink target despite -P skip")
-        NfsAcl.delete_user(acl.client, "user_1002")
+        log.error("UID 3102 user can write to symlink target despite -P skip")
+        NfsAcl.delete_user(acl.client, "user_3102")
         return 1
 
-    NfsAcl.delete_user(acl.client, "user_1002")
+    NfsAcl.delete_user(acl.client, "user_3102")
     acl.cleanup_test_files("d1", "real")
     log.info("Skip Symlink (-P): PASSED")
     return 0
@@ -460,50 +460,50 @@ def _test_traversal_difference(acl):
     _setup_symlink_env(acl)
     acl.write_file("real/f_real", "traversal_diff_data")
 
-    NfsAcl.create_user(acl.client, "user_1002", 1002)
+    NfsAcl.create_user(acl.client, "user_3102", 3102)
 
     log.info("Run -P (skip symlinks)")
-    acl.set_acl_recursive("d1", "A::1002:wx", follow_symlinks=False)
+    acl.set_acl_recursive("d1", "A::3102:wx", follow_symlinks=False)
     acl_after_p = acl.get_acl("real/f_real")
     log.info("ACL on real/f_real after -P: %s", acl_after_p)
-    if any("1002" in entry for entry in acl_after_p):
+    if any("3102" in entry for entry in acl_after_p):
         log.error("Traversal -P: ACL was unexpectedly applied to target")
-        NfsAcl.delete_user(acl.client, "user_1002")
+        NfsAcl.delete_user(acl.client, "user_3102")
         return 1
 
-    log.info("Access verification: UID 1002 should NOT write to target after -P")
+    log.info("Access verification: UID 3102 should NOT write to target after -P")
     if not acl.verify_access(
-        "user_1002", "real/f_real", operation="write", expect_success=False
+        "user_3102", "real/f_real", operation="write", expect_success=False
     ):
-        log.error("UID 1002 can write to target after -P (should be denied)")
-        NfsAcl.delete_user(acl.client, "user_1002")
+        log.error("UID 3102 can write to target after -P (should be denied)")
+        NfsAcl.delete_user(acl.client, "user_3102")
         return 1
 
     log.info("Run -L (follow symlinks)")
-    acl.set_acl_recursive("d1", "A::1002:wx", follow_symlinks=True)
+    acl.set_acl_recursive("d1", "A::3102:wx", follow_symlinks=True)
     acl_after_l = acl.get_acl("real/f_real")
     log.info("ACL on real/f_real after -L: %s", acl_after_l)
-    if not any("1002" in entry for entry in acl_after_l):
+    if not any("3102" in entry for entry in acl_after_l):
         log.error("Traversal -L: ACL was NOT applied to target")
-        NfsAcl.delete_user(acl.client, "user_1002")
+        NfsAcl.delete_user(acl.client, "user_3102")
         return 1
 
-    log.info("Verify ACE present for UID 1002 after -L")
-    if not acl.verify_acl_contains("real/f_real", f"A::1002:{PERM_WX}"):
-        log.error("ACE for UID 1002 not found after -L recursive set")
-        NfsAcl.delete_user(acl.client, "user_1002")
+    log.info("Verify ACE present for UID 3102 after -L")
+    if not acl.verify_acl_contains("real/f_real", f"A::3102:{PERM_WX}"):
+        log.error("ACE for UID 3102 not found after -L recursive set")
+        NfsAcl.delete_user(acl.client, "user_3102")
         return 1
 
-    log.info("Access verification: UID 1002 should now write to target after -L")
+    log.info("Access verification: UID 3102 should now write to target after -L")
     if not acl.verify_access(
-        "user_1002", "real/f_real", operation="write", expect_success=True
+        "user_3102", "real/f_real", operation="write", expect_success=True
     ):
-        log.error("UID 1002 cannot write to target after -L (should be allowed)")
-        NfsAcl.delete_user(acl.client, "user_1002")
+        log.error("UID 3102 cannot write to target after -L (should be allowed)")
+        NfsAcl.delete_user(acl.client, "user_3102")
         return 1
 
     log.info("Clear difference between -P (skip) and -L (follow) confirmed")
-    NfsAcl.delete_user(acl.client, "user_1002")
+    NfsAcl.delete_user(acl.client, "user_3102")
     acl.cleanup_test_files("d1", "real")
     log.info("Traversal Difference: PASSED")
     return 0
