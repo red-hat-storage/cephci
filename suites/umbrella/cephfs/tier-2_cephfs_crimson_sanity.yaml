@@ -17,8 +17,10 @@
 #      - RHCS >= 10.0: crimson_cpu_num (+ optional crimson_bluestore_num_threads)
 #      - RHCS 9.x: crimson_seastar_num_threads + crimson_alien_op_num_threads
 #   2) apply OSD spec (osd_type=crimson, objectstore=bluestore, method=lvm)
-#   3) Verify OSD metadata (verify-crimson-osds)
-#   4) CephFS volume + MDS + FUSE client + sanity ops
+#   3) Configure CephFS client (ceph-common) — required before verify-crimson-osds
+#      verify-crimson-osds uses client_exec / `ceph osd metadata` on the client node
+#   4) Verify OSD metadata (verify-crimson-osds)
+#   5) CephFS volume + MDS + FUSE sanity ops
 #
 # Notes:
 #   - Crimson is Tech Preview; set-allow-crimson is irreversible
@@ -137,6 +139,28 @@ tests:
                 - ceph
                 - versions
 
+  # Client packages must be installed before verify-crimson-osds: that helper
+  # runs `ceph osd metadata` via client_exec on the CephFS client node (node7).
+  - test:
+      name: Configure CephFS client
+      desc: Configure client with ceph-common and ceph-fuse (required before verify-crimson-osds)
+      module: test_client.py
+      destroy-cluster: false
+      abort-on-fail: true
+      config:
+        command: add
+        id: client.1
+        node: node7
+        install_packages:
+          - ceph-common
+          - ceph-fuse
+        copy_admin_keyring: true
+        caps:
+          mon: "allow *"
+          osd: "allow *"
+          mds: "allow *"
+          mgr: "allow *"
+
   - test:
       name: Verify Crimson OSD metadata
       desc: Assert all OSDs report osd_type=crimson and osd_objectstore=bluestore
@@ -181,26 +205,6 @@ tests:
                 - cephfs
                 - max_mds
                 - "1"
-
-  - test:
-      name: Configure CephFS client
-      desc: Configure client with ceph-common and ceph-fuse
-      module: test_client.py
-      destroy-cluster: false
-      abort-on-fail: true
-      config:
-        command: add
-        id: client.1
-        node: node7
-        install_packages:
-          - ceph-common
-          - ceph-fuse
-        copy_admin_keyring: true
-        caps:
-          mon: "allow *"
-          osd: "allow *"
-          mds: "allow *"
-          mgr: "allow *"
 
   - test:
       name: Enable logging to file
