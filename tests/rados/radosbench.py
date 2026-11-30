@@ -1,6 +1,7 @@
 import random
 
 from utility.log import Log
+from utility.utils import get_rhbuild_major_version
 
 log = Log(__name__)
 
@@ -51,7 +52,7 @@ def run(**kw):
     )
 
     client.exec_command(cmd=pool_create)
-    if rhbuild and rhbuild.split(".")[0] >= "3":
+    if get_rhbuild_major_version(rhbuild) >= 3:
         client.exec_command(cmd=pool_enable_app)
     block = str(config.get("size", 4 << 20))
     time = str(config.get("time", 360))
@@ -59,8 +60,10 @@ def run(**kw):
     # Remove block=10 and time = 60 lines after #Bug-1848016 fix
     block = 10
     time = 60
-    rados_bench = "sudo rados --no-log-to-stderr  -b {block} -p {pool} bench {time} {op} \
+    rados_bench = (
+        "sudo rados --no-log-to-stderr  -b {block} -p {pool} bench {time} {op} \
      {cleanup}".format(
-        name=name, block=block, pool=pool_name, time=time, op=op, cleanup=cleanup
+            name=name, block=block, pool=pool_name, time=time, op=op, cleanup=cleanup
+        )
     )
     return client.exec_command(cmd=rados_bench, long_running=True)
