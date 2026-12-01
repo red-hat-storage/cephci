@@ -22,9 +22,9 @@ tests:
                 verbose: true
               args:
                 mon-ip: node1
-                rhcs-version: 8.1
+                rhcs-version: 9.2
                 release: released
-                platform: rhel-9
+                platform: rhel-10
 
   - test:
       name: Add host
@@ -147,7 +147,7 @@ tests:
         id: client.1                      # client Id (<type>.<Id>)
         nodes:                            # client node
           - node7:
-              release: 8.1
+              release: 9.2
               tag: released
         install_packages:
           - ceph-common

@@ -18,8 +18,8 @@ tests:
         base_cmd_args:
           verbose: true
         args:
-          rhcs-version: 8.1
-          platform: rhel-9
+          rhcs-version: 9.2
+          platform: rhel-10
           release: released
           mon-ip: node1
           orphan-initial-daemons: true
@@ -227,7 +227,7 @@ tests:
         id: client.1 # client Id (<type>.<Id>)
         nodes:                            # client node
           - node17:
-              release: 8.1
+              release: 9.2
               tag: released
         install_packages:
           - ceph-common
