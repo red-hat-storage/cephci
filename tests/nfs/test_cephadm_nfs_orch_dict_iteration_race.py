@@ -1,15 +1,15 @@
 """
 cephadm dict-iteration race under NFS orch churn.
 
-Polarion: (pending Gate B create — wire CEPH-* after S6)
+Polarion: CEPH-83633537 (nfs_rm_hammers), CEPH-83633538 (active_specs_churn)
 Refs: IBMCEPH-17450, IBMCEPH-16552, IBMCEPHQE-25477
       tracker #79135 / #78521, upstream PRs #70897 / #70411
 
 Modes (config.mode):
-  nfs_rm_hammers (TC-1 / 17450):
+  nfs_rm_hammers (CEPH-83633537 / 17450):
     Deploy multi-host NFS, hammer orch ls/ps/host ls, orch rm --force,
     scan mgr/cephadm logs for ``dictionary changed size during iteration``.
-  active_specs_churn (TC-2 / 16552):
+  active_specs_churn (CEPH-83633538 / 16552):
     Concurrent ephemeral NFS apply/rm + orch hammers to stress
     ``active_specs`` / orphan-remove path while scanning the same oracle.
 """

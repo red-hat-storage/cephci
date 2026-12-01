@@ -319,10 +319,11 @@ tests:
             port: 50000
             monitoring_port: 60000
 
-  # IBMCEPH-17450 / #79135 — polarion-id pending S6 create (Gate B)
+  # IBMCEPH-17450 / #79135 — CEPH-83633537
   - test:
       name: cephadm NFS orch-rm dict-iteration race
       desc: NFS orch rm --force under concurrent orch ls/ps/host ls (IBMCEPH-17450)
+      polarion-id: CEPH-83633537
       module: test_cephadm_nfs_orch_dict_iteration_race.py
       abort-on-fail: false
       config:
@@ -332,10 +333,11 @@ tests:
         enable_cluster_qos_port: true
         port_scan_start: 51000
 
-  # IBMCEPH-16552 / #78521 — polarion-id pending S6 create (Gate B)
+  # IBMCEPH-16552 / #78521 — CEPH-83633538
   - test:
       name: cephadm active_specs orch churn race
       desc: NFS apply/rm churn under orch hammers for active_specs race (IBMCEPH-16552)
+      polarion-id: CEPH-83633538
       module: test_cephadm_nfs_orch_dict_iteration_race.py
       abort-on-fail: false
       config:
