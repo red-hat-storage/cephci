@@ -409,14 +409,14 @@ tests:
       abort-on-fail: false
 
   - test:
-      name: MDS service add/removal
+      name: MDS service add-removal
       desc: MDS add/remove under client IO (FUSE-capable)
       module: mds_rm_add.py
       polarion-id: CEPH-11259
       abort-on-fail: false
 
   - test:
-      name: MON service add/removal
+      name: MON service add-removal
       desc: MON add/remove under client IO (FUSE-capable)
       module: mon_rm_add.py
       polarion-id: CEPH-11345
