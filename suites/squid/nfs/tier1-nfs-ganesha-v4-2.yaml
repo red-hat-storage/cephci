@@ -312,3 +312,16 @@ tests:
           spec:
             port: 62000
             monitoring_port: 62500
+
+  # IBMCEPH-16552 / #78521 — CEPH-83633538
+  - test:
+      name: cephadm active_specs orch churn race
+      desc: NFS apply/rm churn under orch hammers for active_specs race (IBMCEPH-16552)
+      polarion-id: CEPH-83633538
+      module: test_cephadm_nfs_orch_dict_iteration_race.py
+      abort-on-fail: false
+      config:
+        mode: active_specs_churn
+        iterations: 20
+        timeout: 300
+        port_scan_start: 53000
