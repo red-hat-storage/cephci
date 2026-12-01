@@ -37,7 +37,7 @@ globals:
       node4:
           role:
             - osd
-            - osd_encrypt_raw
+            - osd_raw
             - rgw
             - mds
             - node-exporter

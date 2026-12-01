@@ -33,7 +33,7 @@ globals:
       node3:
         role:
           - osd
-          - osd_encrypt_raw
+          - osd_raw
           - mon
           - mgr
           - mds
@@ -78,7 +78,7 @@ globals:
       node8:
         role:
           - osd
-          - osd_encrypt_raw
+          - osd_raw
           - node-exporter
           - crash
           - nfs
