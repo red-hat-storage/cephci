@@ -137,6 +137,9 @@ tests:
       name: Qos PerShare enablement on Cluster level with nfs with service restart
       module: qos.test_nfs_qos_on_cluster_level_enablement.py
       desc: Verify qos Pershare enablement on cluster level
+      # Known failure on 9.2 (tentacle regression-ci #159, 20.2.2-368):
+      # NFS service stuck <deleting> at cleanup - IBMCEPH-21923
+      # (ganesha.nfsd SIGSEGV in ceph_fsal_release during shutdown).
       polarion-id: CEPH-83611390
       abort-on-fail: false
       config:
@@ -154,6 +157,8 @@ tests:
       name: Qos PerClient enablement on Cluster level with nfs with service restart
       module: qos.test_nfs_qos_on_cluster_level_enablement.py
       desc: Verify qos PerClient enablement on cluster level
+      # Known failure on 9.2 (tentacle regression-ci #159, 20.2.2-368):
+      # NFS service stuck <deleting> at cleanup - IBMCEPH-21923.
       polarion-id: CEPH-83614246
       abort-on-fail: false
       config:
@@ -504,6 +509,10 @@ tests:
       name: QoS enablement PerShare_PerClient test with update
       module: qos.test_nfs_qos_update_on_export_level_pershare_perclient.py
       desc: Verify QoS PerShare_PerClient on export level; update QoS values and validate that updated QoS values for PerShare_PerClient are in play
+      # Known failure on 9.2 (tentacle regression-ci #159, 20.2.2-368):
+      # write 15.5 / read 16.3 MB/s vs 16.0 MB/s limit - limits marginally
+      # not enforced - IBMCEPH-17842 (distributed QoS bandwidth limits not
+      # enforced at the cluster level correctly).
       polarion-id: CEPH-83615834
       abort-on-fail: false
       config:
