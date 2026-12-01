@@ -73,29 +73,30 @@ tests:
                     data_devices:
                       size: "'1G:'"
 
-  - test:
-      name: Encrypted OSD deployment on RAW device
-      desc: Deploy encrypted OSDs on RAW devices
-      module: test_cephadm.py
-      polarion-id: CEPH-83573746
-      abort-on-fail: true
-      config:
-        steps:
-          - config:
-              command: apply_spec
-              service: orch
-              validate-spec-services: true
-              specs:
-                - service_type: osd
-                  service_id: osd_encrypted_raw
-                  placement:
-                    label: osd_encrypt_raw
-                  spec:
-                    method: raw
-                    encrypted: "true"
-                    tpm2: "true"
-                    data_devices:
-                      size: "'1G:'"
+# encrypted raw OSD unsupported due to lack of tpm2 devices in VMs
+#  - test:
+#      name: Encrypted OSD deployment on RAW device
+#      desc: Deploy encrypted OSDs on RAW devices
+#      module: test_cephadm.py
+#      polarion-id: CEPH-83573746
+#      abort-on-fail: true
+#      config:
+#        steps:
+#          - config:
+#              command: apply_spec
+#              service: orch
+#              validate-spec-services: true
+#              specs:
+#                - service_type: osd
+#                  service_id: osd_encrypted_raw
+#                  placement:
+#                    label: osd_encrypt_raw
+#                  spec:
+#                    method: raw
+#                    encrypted: "true"
+#                    tpm2: "true"
+#                    data_devices:
+#                      size: "'1G:'"
 
   - test:
       name: non-encrypted OSD deployment on LVM
