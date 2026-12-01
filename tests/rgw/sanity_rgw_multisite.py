@@ -56,6 +56,7 @@ from ceph.ceph_admin.helper import check_service_exists
 from utility import utils
 from utility.log import Log
 from utility.utils import (
+    authorize_cephuser_keys_across_clusters,
     configure_kafka_cluster_with_security,
     configure_kafka_security,
     copy_file_from_node_to_node,
@@ -160,6 +161,13 @@ def run(**kw):
         tertiary_rgw_node = tertiary_cluster.get_ceph_object("rgw").node
         tertiary_client_node = tertiary_cluster.get_ceph_object("client").node
         tertiary_cluster_exists = True
+
+    peer_clusters = [primary_cluster, secondary_cluster]
+    if archive_cluster_exists:
+        peer_clusters.append(archive_cluster)
+    if tertiary_cluster_exists:
+        peer_clusters.append(tertiary_cluster)
+    authorize_cephuser_keys_across_clusters(peer_clusters)
 
     test_folder = "rgw-ms-tests"
     test_folder_path = f"/home/cephuser/{test_folder}"
