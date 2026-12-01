@@ -7,7 +7,8 @@
 # master zone - pri
 # secondary zone - sec
 # archive zone - arc
-# global-conf: conf/tentacle/rgw/tier-3_archive_zone_colocate_data_zone_conf.yaml
+# global-conf: conf/tentacle/rgw/tier-3_archive_zone_colocate_data_zone_ec2+2.yaml
+# 4-node EC 2+2: pri RGW on node4 + archive RGW on node3; sec RGW+client on node4.
 
 ---
 
@@ -61,6 +62,31 @@ tests:
                   args:
                     all-available-devices: true
               - config:
+                  args:
+                    - "ceph osd erasure-code-profile set rgwec22_4 k=2 m=2"
+                    - "crush-failure-domain=host crush-device-class=hdd"
+                  command: shell
+              - config:
+                  args:
+                    - "ceph osd pool create primary.rgw.buckets.data 32 32"
+                    - "erasure rgwec22_4"
+                  command: shell
+              - config:
+                  args:
+                    - "ceph osd pool application enable"
+                    - "primary.rgw.buckets.data rgw"
+                  command: shell
+              - config:
+                  args:
+                    - "ceph osd pool create archive.rgw.buckets.data 32 32"
+                    - "erasure rgwec22_4"
+                  command: shell
+              - config:
+                  args:
+                    - "ceph osd pool application enable"
+                    - "archive.rgw.buckets.data rgw"
+                  command: shell
+              - config:
                   command: apply
                   service: rgw
                   pos_args:
@@ -113,6 +139,21 @@ tests:
                   service: osd
                   args:
                     all-available-devices: true
+              - config:
+                  args:
+                    - "ceph osd erasure-code-profile set rgwec22_4 k=2 m=2"
+                    - "crush-failure-domain=host crush-device-class=hdd"
+                  command: shell
+              - config:
+                  args:
+                    - "ceph osd pool create secondary.rgw.buckets.data 32 32"
+                    - "erasure rgwec22_4"
+                  command: shell
+              - config:
+                  args:
+                    - "ceph osd pool application enable"
+                    - "secondary.rgw.buckets.data rgw"
+                  command: shell
               - config:
                   command: apply
                   service: rgw
