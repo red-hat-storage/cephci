@@ -1443,6 +1443,81 @@ def get_run_status(results_list):
     return "PASSED"
 
 
+_CEPHUSER_PUBKEY = "/home/cephuser/.ssh/id_rsa.pub"
+_CEPHUSER_AUTHORIZED_KEYS = "/home/cephuser/.ssh/authorized_keys"
+# Node sets that already had cephuser public keys copied across clusters.
+_cephuser_keys_shared = set()
+
+
+def authorize_cephuser_keys_across_clusters(clusters) -> None:
+    """Authorize each site's cephuser key on the other sites.
+
+    ``Ceph.setup_ssh_keys()`` copies public keys only within one cluster.
+    Multisite scripts open a second SSH session from a client on one site to a
+    node on another site with ``/home/cephuser/.ssh/id_rsa``. That login fails
+    until the peer site's ``authorized_keys`` contains this site's public key.
+
+    Args:
+        clusters: Ceph cluster objects participating in the test.
+
+    """
+    nodes = []
+    seen = set()
+    for cluster in clusters:
+        if cluster is None:
+            continue
+        for node in cluster.get_nodes():
+            ip = str(node.ip_address)
+            if ip in seen:
+                continue
+            seen.add(ip)
+            nodes.append(node)
+    if len(nodes) < 2:
+        return
+
+    cache_key = tuple(sorted(seen))
+    if cache_key in _cephuser_keys_shared:
+        log.info("cephuser SSH keys already shared across %s", ", ".join(cache_key))
+        return
+
+    pubs = []
+    for node in nodes:
+        pub, _ = node.exec_command(cmd=f"cat {_CEPHUSER_PUBKEY}")
+        pub = pub.strip()
+        if not pub:
+            raise Exception(
+                f"cephuser public key missing at {_CEPHUSER_PUBKEY} "
+                f"on {node.hostname} [{node.ip_address}]"
+            )
+        pubs.append(pub)
+
+    for node in nodes:
+        existing, _ = node.exec_command(
+            cmd=f"cat {_CEPHUSER_AUTHORIZED_KEYS}", check_ec=False
+        )
+        existing_lines = {
+            line.strip() for line in (existing or "").splitlines() if line.strip()
+        }
+        missing = [pub for pub in pubs if pub not in existing_lines]
+        if not missing:
+            continue
+        payload = "\n".join(missing) + "\n"
+        if existing and not existing.endswith("\n"):
+            payload = "\n" + payload
+        log.info(
+            "Adding %d cephuser public key(s) on %s [%s]",
+            len(missing),
+            node.hostname,
+            node.ip_address,
+        )
+        keys_file = node.remote_file(file_name=_CEPHUSER_AUTHORIZED_KEYS, file_mode="a")
+        keys_file.write(payload)
+        keys_file.flush()
+        node.exec_command(cmd=f"chmod 600 {_CEPHUSER_AUTHORIZED_KEYS}")
+
+    _cephuser_keys_shared.add(cache_key)
+
+
 def setup_cluster_access(cluster, target) -> None:
     """
     Configures the target to communicate with the Ceph cluster.
