@@ -1,0 +1,62 @@
+---
+# Scale VPC in Tokyo. Region jp-tok, zones jp-tok-1, jp-tok-2, and jp-tok-3.
+# CephCI picks one datacenter per run and uses networks[datacenter] as the only NIC.
+#
+# Subnets already created, for zone N in {1,2,3} and rack M in {1,2,3}:
+#   sn-jp-tok-N-rack-M-ceph
+#   sn-jp-tok-N-rack-M-cluster
+#   sn-jp-tok-N-common
+# cluster and common are not attached. The provisioner creates one interface.
+#
+# Images (no per-node image-name; inventory selects them):
+#   rhel-9  conf/inventory/ibm-rhel-9.8.yaml   rhel-98-server-amd64-kvm
+#   rhel-10 conf/inventory/ibm-rhel-10.2.yaml  rhel-102-server-amd64-kvm
+# SSH key: ci-user-rsa-fips
+datacenters:
+  - jp-tok-1
+  - jp-tok-2
+  - jp-tok-3
+dns_zone_name: "qe.ceph.lab"
+networks:
+  jp-tok-1: sn-jp-tok-1-rack-1-ceph
+  jp-tok-2: sn-jp-tok-2-rack-1-ceph
+  jp-tok-3: sn-jp-tok-3-rack-1-ceph
+subnet_catalog:
+  jp-tok-1:
+    ceph:
+      - sn-jp-tok-1-rack-1-ceph
+      - sn-jp-tok-1-rack-2-ceph
+      - sn-jp-tok-1-rack-3-ceph
+    cluster:
+      - sn-jp-tok-1-rack-1-cluster
+      - sn-jp-tok-1-rack-2-cluster
+      - sn-jp-tok-1-rack-3-cluster
+    common:
+      - sn-jp-tok-1-common
+  jp-tok-2:
+    ceph:
+      - sn-jp-tok-2-rack-1-ceph
+      - sn-jp-tok-2-rack-2-ceph
+      - sn-jp-tok-2-rack-3-ceph
+    cluster:
+      - sn-jp-tok-2-rack-1-cluster
+      - sn-jp-tok-2-rack-2-cluster
+      - sn-jp-tok-2-rack-3-cluster
+    common:
+      - sn-jp-tok-2-common
+  jp-tok-3:
+    ceph:
+      - sn-jp-tok-3-rack-1-ceph
+      - sn-jp-tok-3-rack-2-ceph
+      - sn-jp-tok-3-rack-3-ceph
+    cluster:
+      - sn-jp-tok-3-rack-1-cluster
+      - sn-jp-tok-3-rack-2-cluster
+      - sn-jp-tok-3-rack-3-cluster
+    common:
+      - sn-jp-tok-3-common
+private_key: ci-user-rsa-fips
+profile: bx2-2x8
+security_group: "sg-scale-tokyo"
+service_url: "https://jp-tok.iaas.cloud.ibm.com/v1"
+vpc_name: "vpc-scale-tokyo"

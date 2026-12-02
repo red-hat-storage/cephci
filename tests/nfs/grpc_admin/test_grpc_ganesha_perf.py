@@ -56,6 +56,13 @@ def _mount_extra_clients(
     # setup_nfs_cluster creates exports as ``{export}_0`` (e.g. /export_0).
     export_path = nfs_export if nfs_export.endswith("_0") else f"{nfs_export}_0"
     for client in clients[1:]:
+        # Clear any stale/leftover mount from earlier suite modules (same
+        # hygiene as nfs_operations cleanup): lazy-umount and remove the dir
+        # before re-creating it, so mkdir/mount never hits ESTALE remains.
+        client.exec_command(
+            sudo=True, cmd=f"umount -l {quote(nfs_mount)}", check_ec=False
+        )
+        client.exec_command(sudo=True, cmd=f"rm -rf {quote(nfs_mount)}", check_ec=False)
         client.exec_command(sudo=True, cmd=f"mkdir -p {quote(nfs_mount)}")
         mount_cmd = (
             f"mount -t nfs -o vers={nfs_version},proto=tcp,port={nfs_port} "

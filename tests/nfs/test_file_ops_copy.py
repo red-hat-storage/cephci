@@ -115,7 +115,8 @@ def run(ceph_cluster, **kw):
         for operation in operations:
             operation.start()
 
-        # Wait for all operation to finish with timeout
+        # Lookup commands run with a 60s exec timeout (kwargs above); the
+        # join(timeout=300) below is the outer bound for the whole thread.
         for idx, operation in enumerate(operations):
             operation.join(timeout=300)
             if operation.is_alive():
