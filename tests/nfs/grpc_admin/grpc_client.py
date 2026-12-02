@@ -982,6 +982,31 @@ def show_cluster_members(client_node, target, plaintext=True, tls_paths=None):
     return True, [str(ip) for ip in ipaddrs], out
 
 
+def show_idmapper(client_node, target, plaintext=True, tls_paths=None):
+    """Call ShowIdMapper (cacheMgr.CacheMgrService/ShowIdMapperGroups); return (ok, entries, raw)."""
+    method = "cacheMgr.CacheMgrService/ShowIdMapperGroups"
+    ok, out, err = invoke_grpc_method(
+        client_node,
+        target,
+        method,
+        data="{}",
+        plaintext=plaintext,
+        tls_paths=tls_paths,
+    )
+    log.info("ShowIdMapper response: %s", out)
+    if not ok:
+        return False, [], out or err
+    payload = _as_dict(_parse_json(out))
+    if payload is None:
+        return False, [], out or err or "invalid ShowIdMapper JSON"
+    if _status_success_false(payload):
+        return False, [], out or err
+    entries = payload.get("entries") or []
+    if not isinstance(entries, list):
+        return False, [], out or err
+    return True, entries, out
+
+
 def set_cluster_members(client_node, target, ipaddrs, plaintext=True, tls_paths=None):
     """Call ClusterMembers.SetClusterMembers; return (ok, raw)."""
     method = "nfsService.ClusterMembers/SetClusterMembers"

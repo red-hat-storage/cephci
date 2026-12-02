@@ -99,7 +99,7 @@ def run(ceph_cluster, **kw):
         # Avoid world-readable defaults (EVERYONE@:r) that mask ACL denial checks
         acl.set_umask("0027")
 
-        NfsAcl.create_user(client, "u1001", 1001)
+        NfsAcl.create_user(client, "u3100", 3100)
         NfsAcl.create_user(client, "u1500", 1500)
         NfsAcl.create_user(client, "u4000", 4000)
         NfsAcl.create_user(client, "u5000", 5000)
@@ -145,7 +145,7 @@ def run(ceph_cluster, **kw):
         return 1
     finally:
         for c in clients:
-            NfsAcl.delete_user(c, "u1001")
+            NfsAcl.delete_user(c, "u3100")
             NfsAcl.delete_user(c, "u1500")
             NfsAcl.delete_user(c, "u4000")
             NfsAcl.delete_user(c, "u5000")
@@ -327,8 +327,8 @@ def _test_overwrite_behaviour(acl):
     count_before = len(acl.get_acl("f1"))
     log.info("ACE count before overwrite: %d", count_before)
 
-    acl.set_acl("f1", "A::1001:wx")
-    if not acl.verify_acl_contains("f1", f"A::1001:{PERM_WX}"):
+    acl.set_acl("f1", "A::3100:wx")
+    if not acl.verify_acl_contains("f1", f"A::3100:{PERM_WX}"):
         log.error("New ACE not found after overwrite")
         return 1
 
@@ -345,13 +345,13 @@ def _test_overwrite_behaviour(acl):
         return 1
 
     log.info(
-        "Access verification: u1001 (wx) should write, u1500 (no longer in ACL) should not read"
+        "Access verification: u3100 (wx) should write, u1500 (no longer in ACL) should not read"
     )
-    if not acl.verify_access("u1001", "f1", operation="write", expect_success=True):
-        log.error("u1001 denied write after overwrite to wx")
+    if not acl.verify_access("u3100", "f1", operation="write", expect_success=True):
+        log.error("u3100 denied write after overwrite to wx")
         return 1
-    if not acl.verify_access("u1001", "f1", operation="read", expect_success=False):
-        log.error("u1001 granted read despite only having wx")
+    if not acl.verify_access("u3100", "f1", operation="read", expect_success=False):
+        log.error("u3100 granted read despite only having wx")
         return 1
     if not acl.verify_access("u1500", "f1", operation="read", expect_success=False):
         log.error("u1500 granted read after ACL was overwritten (old ACL removed)")
