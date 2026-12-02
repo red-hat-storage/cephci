@@ -4,13 +4,15 @@ Utility to cleanup stale virtual machines from IBM environment
 
 import csv
 import logging
+import re
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from time import sleep
-from typing import Dict, List, Optional, Set, Union
+from typing import Dict, List, Optional, Set, Tuple, Union
 from urllib.parse import parse_qs, urlparse
 
+import requests
 import yaml
 from docopt import docopt
 
@@ -31,6 +33,7 @@ doc = """
 Utility to generate a CSV report of vm records from IBM cloud.
     Usage:
         ibm_vm_cleanup.py --creds <cred-file> [--output <csv-file>] [--delete] [--dry-run]
+                           [--jenkins-url <url>] [--jenkins-user <user>] [--jenkins-token <token>]
         ibm_vm_cleanup.py (-h | --help)
     Options:
         -h --help                Shows the command usage
@@ -38,6 +41,11 @@ Utility to generate a CSV report of vm records from IBM cloud.
         --output <file>          Output CSV file path (default: vm_report_<timestamp>.csv)
         --delete                 Delete listed VMs after generating report
         --dry-run                Preview deletion targets without executing actual delete operations
+        --jenkins-url <url>      Jenkins server URL. VMs owned by currently running
+                                 builds are protected from report/delete.
+        --jenkins-user <user>    Jenkins user for API access (optional when anonymous
+                                 read is enabled)
+        --jenkins-token <token>  Jenkins API token for API access
 """
 
 # Constants
@@ -46,6 +54,18 @@ VM_AGE_THRESHOLD_HOURS = 48
 RESOURCE_GROUP_NAME = "qe"
 DNS_ZONE_NAME = "qe.ceph.au.lab"
 DEFAULT_IBM_VPC_ENDPOINT = "https://eu-de.iaas.cloud.ibm.com/v1"
+JENKINS_API_TIMEOUT_SECONDS = 60
+# Every build running on any executor of the Jenkins controller, regardless of
+# folder depth. ``currentExecutable.url`` is the build URL.
+JENKINS_EXECUTORS_TREE_QUERY = (
+    "computer[executors[currentExecutable[url]],"
+    "oneOffExecutors[currentExecutable[url]]]"
+)
+# cephci log line emitted by compute/ibm_vpc.py when an IBM VPC VM is created.
+JENKINS_VM_NAME_RE = re.compile(r"Starting to create VM with name ([A-Za-z0-9_.-]+)")
+# cephci run.py CLI option echoed in the build log by the Jenkins ``sh`` step.
+# Its value is the per-build instance-name prefix embedded in every VM name.
+JENKINS_INSTANCES_NAME_RE = re.compile(r"--instances-name[= ]([A-Za-z0-9_.-]+)")
 
 _DEFAULT_EXCLUDE_VM_NAMES_YAML = (
     Path(__file__).resolve().parent / "config" / "ibm_vm_cleanup_exclude_names.yaml"
@@ -221,6 +241,105 @@ def get_vms_running_over_threshold_hours(instances: List[Dict]) -> List[Dict]:
         for inst in instances
         if get_instance_age_seconds(inst.get("created_at") or "") > threshold_sec
     ]
+
+
+def get_running_jenkins_build_urls(
+    jenkins_url: str, auth: Optional[Tuple[str, str]]
+) -> List[str]:
+    """
+    Return the URLs of every build currently running on the Jenkins server.
+    Uses the computer/executors API so folder-nested jobs are included.
+    Raises ``requests.RequestException`` on connection/HTTP failure.
+    """
+    api_url = jenkins_url.rstrip("/") + "/computer/api/json"
+    resp = requests.get(
+        api_url,
+        auth=auth,
+        params={"tree": JENKINS_EXECUTORS_TREE_QUERY},
+        timeout=JENKINS_API_TIMEOUT_SECONDS,
+    )
+    resp.raise_for_status()
+
+    build_urls: List[str] = []
+    for computer in resp.json().get("computer", []):
+        for executor_key in ("executors", "oneOffExecutors"):
+            for executor in computer.get(executor_key, []):
+                url = (executor.get("currentExecutable") or {}).get("url")
+                if url:
+                    build_urls.append(url)
+    return build_urls
+
+
+def collect_jenkins_protected_vm_names(
+    jenkins_url: str, auth: Optional[Tuple[str, str]]
+) -> Tuple[Set[str], Set[str]]:
+    """
+    Return ``(vm_names, instance_name_prefixes)`` owned by running Jenkins builds.
+
+    Streams each running build's console text and extracts:
+      - VM names from cephci's "Starting to create VM with name <name>" log line
+      - instance-name prefixes from the "--instances-name <value>" CLI echo
+
+    A 404 on a build's console (the build finished between listing and fetching)
+    is benign - the finished build's own post-run cleanup handles its VMs, and
+    any VMs it leaves behind are genuinely orphaned. Any other failure raises,
+    so the caller can refuse to delete without full knowledge of running builds.
+    """
+    vm_names: Set[str] = set()
+    instance_prefixes: Set[str] = set()
+
+    build_urls = get_running_jenkins_build_urls(jenkins_url, auth)
+    logger.info("Found %s running Jenkins build(s)", len(build_urls))
+
+    for build_url in build_urls:
+        console_url = build_url.rstrip("/") + "/consoleText"
+        try:
+            with requests.get(
+                console_url, auth=auth, stream=True, timeout=JENKINS_API_TIMEOUT_SECONDS
+            ) as resp:
+                if resp.status_code == 404:
+                    logger.info("Build %s finished; skipping", build_url)
+                    continue
+                resp.raise_for_status()
+                for line in resp.iter_lines(decode_unicode=True):
+                    if not line:
+                        continue
+                    match = JENKINS_VM_NAME_RE.search(line)
+                    if match:
+                        vm_names.add(match.group(1))
+                    match = JENKINS_INSTANCES_NAME_RE.search(line)
+                    if match:
+                        instance_prefixes.add(match.group(1))
+        except requests.HTTPError as exc:
+            logger.error("Failed to read console of %s: %s", build_url, exc)
+            raise
+
+    return vm_names, instance_prefixes
+
+
+def exclude_vms_in_use_by_jenkins(
+    instances: List[Dict], vm_names: Set[str], instance_prefixes: Set[str]
+) -> List[Dict]:
+    """
+    Return instances not owned by a running Jenkins build. An instance is in
+    use when its ``name`` matches a VM name seen in a running build's console,
+    or contains an instance-name prefix passed to cephci by that build (the
+    same substring semantics as ``cleanup_ibmc_ceph_nodes``).
+    """
+    if not vm_names and not instance_prefixes:
+        return instances
+
+    def in_use(instance: Dict) -> bool:
+        name = instance.get("name") or ""
+        if name in vm_names:
+            return True
+        return any(prefix in name for prefix in instance_prefixes)
+
+    kept = [inst for inst in instances if not in_use(inst)]
+    protected = len(instances) - len(kept)
+    if protected:
+        logger.info("Protected %s VM(s) in use by running Jenkins builds", protected)
+    return kept
 
 
 def get_vm_age(created_at: Optional[str]) -> str:
@@ -444,6 +563,35 @@ def run(args: Dict) -> int:
     output_file = args.get("--output")
     delete_enabled = bool(args.get("--delete"))
     dry_run = bool(args.get("--dry-run"))
+    jenkins_url = args.get("--jenkins-url")
+    jenkins_user = args.get("--jenkins-user")
+    jenkins_token = args.get("--jenkins-token")
+
+    protected_vm_names: Set[str] = set()
+    protected_prefixes: Set[str] = set()
+    if jenkins_url:
+        auth = (jenkins_user, jenkins_token) if jenkins_user and jenkins_token else None
+        try:
+            protected_vm_names, protected_prefixes = collect_jenkins_protected_vm_names(
+                jenkins_url, auth
+            )
+            logger.info(
+                "Jenkins in-use protection: %s VM name(s) and %s instance-name "
+                "prefix(es) from running builds",
+                len(protected_vm_names),
+                len(protected_prefixes),
+            )
+        except Exception:
+            logger.exception("Failed to determine VMs in use by running Jenkins builds")
+            if delete_enabled and not dry_run:
+                logger.error(
+                    "Refusing to delete: cannot verify that VMs are not in use "
+                    "by running Jenkins builds"
+                )
+                return 1
+            logger.warning(
+                "Continuing without Jenkins in-use protection (delete inactive)"
+            )
 
     if not output_file:
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -536,6 +684,10 @@ def run(args: Dict) -> int:
                         "Excluded %s VM(s) matching EXCLUDE_VM_NAMES",
                         excluded,
                     )
+
+            all_instances = exclude_vms_in_use_by_jenkins(
+                all_instances, protected_vm_names, protected_prefixes
+            )
 
             write_instances_to_csv(all_instances, output_file)
             logger.info("VM report written to %s", output_file)
