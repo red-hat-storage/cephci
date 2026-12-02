@@ -10,9 +10,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from time import sleep
 from typing import Dict, List, Optional, Set, Tuple, Union
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, urlparse, urlunparse
 
 import requests
+import urllib3
 import yaml
 from docopt import docopt
 
@@ -34,6 +35,7 @@ Utility to generate a CSV report of vm records from IBM cloud.
     Usage:
         ibm_vm_cleanup.py --creds <cred-file> [--output <csv-file>] [--delete] [--dry-run]
                            [--jenkins-url <url>] [--jenkins-user <user>] [--jenkins-token <token>]
+                           [--jenkins-insecure]
         ibm_vm_cleanup.py (-h | --help)
     Options:
         -h --help                Shows the command usage
@@ -46,6 +48,9 @@ Utility to generate a CSV report of vm records from IBM cloud.
         --jenkins-user <user>    Jenkins user for API access (optional when anonymous
                                  read is enabled)
         --jenkins-token <token>  Jenkins API token for API access
+        --jenkins-insecure       Skip TLS certificate verification when talking to
+                                 Jenkins (for servers with self-signed or internally
+                                 signed certificates)
 """
 
 # Constants
@@ -244,7 +249,7 @@ def get_vms_running_over_threshold_hours(instances: List[Dict]) -> List[Dict]:
 
 
 def get_running_jenkins_build_urls(
-    jenkins_url: str, auth: Optional[Tuple[str, str]]
+    jenkins_url: str, auth: Optional[Tuple[str, str]], verify: bool = True
 ) -> List[str]:
     """
     Return the URLs of every build currently running on the Jenkins server.
@@ -257,6 +262,7 @@ def get_running_jenkins_build_urls(
         auth=auth,
         params={"tree": JENKINS_EXECUTORS_TREE_QUERY},
         timeout=JENKINS_API_TIMEOUT_SECONDS,
+        verify=verify,
     )
     resp.raise_for_status()
 
@@ -270,8 +276,27 @@ def get_running_jenkins_build_urls(
     return build_urls
 
 
+def _console_url_for_build(jenkins_url: str, build_url: str) -> str:
+    """
+    Return the consoleText URL of ``build_url`` rebased onto ``jenkins_url``.
+
+    ``currentExecutable.url`` values are built from Jenkins's configured root
+    URL, which may not match the URL the caller reached the API through (a raw
+    IP, an internal hostname, a different port - any of which may serve an
+    unverifiable certificate). Rebase each build URL onto the caller's origin
+    so console fetches use the same scheme/host that already served the API
+    response.
+    """
+    build = urlparse(build_url)
+    path = build.path if build.scheme or build.netloc else build_url
+    base = urlparse(jenkins_url)
+    return urlunparse(
+        (base.scheme, base.netloc, path.rstrip("/") + "/consoleText", "", "", "")
+    )
+
+
 def collect_jenkins_protected_vm_names(
-    jenkins_url: str, auth: Optional[Tuple[str, str]]
+    jenkins_url: str, auth: Optional[Tuple[str, str]], verify: bool = True
 ) -> Tuple[Set[str], Set[str]]:
     """
     Return ``(vm_names, instance_name_prefixes)`` owned by running Jenkins builds.
@@ -279,6 +304,9 @@ def collect_jenkins_protected_vm_names(
     Streams each running build's console text and extracts:
       - VM names from cephci's "Starting to create VM with name <name>" log line
       - instance-name prefixes from the "--instances-name <value>" CLI echo
+
+    Build URLs reported by the Jenkins API are rebased onto ``jenkins_url``
+    (see ``_console_url_for_build``) before fetching their consoles.
 
     A 404 on a build's console (the build finished between listing and fetching)
     is benign - the finished build's own post-run cleanup handles its VMs, and
@@ -288,14 +316,18 @@ def collect_jenkins_protected_vm_names(
     vm_names: Set[str] = set()
     instance_prefixes: Set[str] = set()
 
-    build_urls = get_running_jenkins_build_urls(jenkins_url, auth)
+    build_urls = get_running_jenkins_build_urls(jenkins_url, auth, verify=verify)
     logger.info("Found %s running Jenkins build(s)", len(build_urls))
 
     for build_url in build_urls:
-        console_url = build_url.rstrip("/") + "/consoleText"
+        console_url = _console_url_for_build(jenkins_url, build_url)
         try:
             with requests.get(
-                console_url, auth=auth, stream=True, timeout=JENKINS_API_TIMEOUT_SECONDS
+                console_url,
+                auth=auth,
+                stream=True,
+                timeout=JENKINS_API_TIMEOUT_SECONDS,
+                verify=verify,
             ) as resp:
                 if resp.status_code == 404:
                     logger.info("Build %s finished; skipping", build_url)
@@ -566,14 +598,20 @@ def run(args: Dict) -> int:
     jenkins_url = args.get("--jenkins-url")
     jenkins_user = args.get("--jenkins-user")
     jenkins_token = args.get("--jenkins-token")
+    jenkins_verify = not bool(args.get("--jenkins-insecure"))
 
     protected_vm_names: Set[str] = set()
     protected_prefixes: Set[str] = set()
     if jenkins_url:
         auth = (jenkins_user, jenkins_token) if jenkins_user and jenkins_token else None
+        if not jenkins_verify:
+            urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+            logger.warning(
+                "Jenkins TLS certificate verification is disabled (--jenkins-insecure)"
+            )
         try:
             protected_vm_names, protected_prefixes = collect_jenkins_protected_vm_names(
-                jenkins_url, auth
+                jenkins_url, auth, verify=jenkins_verify
             )
             logger.info(
                 "Jenkins in-use protection: %s VM name(s) and %s instance-name "
