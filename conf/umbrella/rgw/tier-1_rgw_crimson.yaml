@@ -1,14 +1,14 @@
 # Conf for Crimson OSD + RGW deployment (Umbrella)
 #
-# Crimson CPU guidance:
-#   (OSDs_per_host * crimson_seastar_num_threads) < nproc
-# On typical 2-vCPU lab VMs with crimson_seastar_num_threads=1, use 1 OSD/host.
-# One larger volume per OSD host so the selected device has more space.
+# Crimson CPU guidance (docs.ceph.com crimson deploy):
+#   (OSDs_per_host * crimson_cpu_num) < nproc
+# On typical 2-vCPU lab VMs with crimson_cpu_num=1, use 1 OSD/host.
 #
 # Suites:
-#   - suites/umbrella/rgw/tier-1_rgw_crimson_bluestore.yaml
-#   - suites/umbrella/rgw/tier-1_rgw_crimson_seastore.yaml
-# Doc: https://docs.ceph.com/en/umbrella/crimson/crimson/
+#   - suites/umbrella/rgw/tier-1_rgw_crimson_bluestore.yaml      (BlueStore + LVM)
+#   - suites/umbrella/rgw/tier-1_rgw_crimson_bluestore_raw.yaml  (BlueStore + raw)
+#   - suites/umbrella/rgw/tier-1_rgw_crimson_seastore.yaml       (SeaStore + LVM)
+# Doc: https://docs.ceph.com/en/latest/crimson/crimson/#deploying-crimson-osds
 globals:
   - ceph-cluster:
       name: ceph

@@ -8208,25 +8208,39 @@ EOF"""
 
     def setup_crimson_pre_req(self, **kwargs) -> None:
         """
-        Setup Crimson pre-requisites for the cluster.
+        Setup Crimson pre-requisites before OSD deploy.
 
-        This method enables experimental Crimson features, allows Crimson OSD usage,
-        sets the default pool type to Crimson, and configures Crimson-specific thread settings.
+        Common flags (all RHCS versions):
+          - enable experimental crimson feature
+          - allow Crimson OSDs (osdmap flag)
+          - default pools created with the crimson flag
+
+        Version-specific OSD config (based on ``self.rhbuild`` major):
+          - RHCS >= 10.0 (Umbrella docs):
+              ``crimson_cpu_num`` (+ optional ``crimson_bluestore_num_threads``)
+          - RHCS 9.x (Tentacle / older option names):
+              ``crimson_seastar_num_threads`` + ``crimson_alien_op_num_threads``
+
+        Kwargs accept either naming style; the rhbuild major selects which
+        config keys are applied on the cluster.
 
         Args:
-            crimson_seastar_num_threads (int, optional): Number of threads for Crimson Seastar.
-            crimson_alien_op_num_threads (int, optional): Number of threads for Crimson alienized objectstore.
+            crimson_cpu_num (int, optional): RHCS 10+ Seastar reactors per OSD.
+            crimson_bluestore_num_threads (int, optional): RHCS 10+ BlueStore
+                alien threads (set only when provided).
+            crimson_seastar_num_threads (int, optional): RHCS 9.x Seastar threads
+                (also accepted as alias of crimson_cpu_num on 10+).
+            crimson_alien_op_num_threads (int, optional): RHCS 9.x alien threads
+                (also accepted as alias of crimson_bluestore_num_threads on 10+).
         """
-        crimson_seastar_num_threads = kwargs.get("crimson_seastar_num_threads", 1)
-        crimson_alien_op_num_threads = kwargs.get("crimson_alien_op_num_threads", 6)
+        major = utils.get_rhbuild_major_version(self.rhbuild)
+        use_new_crimson_opts = major >= 10
 
         log.info(
-            "Setting up Crimson pre-requisites for the cluster with the following parameters:"
-        )
-        log.info("Crimson Seastar number of threads: %s", crimson_seastar_num_threads)
-        log.info(
-            "Crimson Alien operation number of threads: %s",
-            crimson_alien_op_num_threads,
+            "Setting up Crimson pre-requisites (rhbuild=%s major=%s mode=%s)",
+            self.rhbuild,
+            major,
+            "10.x crimson_cpu_num" if use_new_crimson_opts else "9.x legacy threads",
         )
 
         exp_cmds = [
@@ -8234,11 +8248,154 @@ EOF"""
             "ceph osd set-allow-crimson --yes-i-really-mean-it",
             "ceph config set mon osd_pool_default_crimson true",
         ]
-        cfg_cmds = [
-            f"ceph config set osd crimson_seastar_num_threads {crimson_seastar_num_threads}",
-            f"ceph config set osd crimson_alien_op_num_threads {crimson_alien_op_num_threads}",
-        ]
+
+        if use_new_crimson_opts:
+            crimson_cpu_num = kwargs.get(
+                "crimson_cpu_num", kwargs.get("crimson_seastar_num_threads", 1)
+            )
+            crimson_bluestore_num_threads = kwargs.get(
+                "crimson_bluestore_num_threads",
+                kwargs.get("crimson_alien_op_num_threads"),
+            )
+            log.info("crimson_cpu_num: %s", crimson_cpu_num)
+            cfg_cmds = [
+                f"ceph config set osd crimson_cpu_num {crimson_cpu_num}",
+            ]
+            if crimson_bluestore_num_threads is not None:
+                log.info(
+                    "crimson_bluestore_num_threads: %s",
+                    crimson_bluestore_num_threads,
+                )
+                cfg_cmds.append(
+                    f"ceph config set osd crimson_bluestore_num_threads "
+                    f"{crimson_bluestore_num_threads}"
+                )
+        else:
+            # RHCS 9.x Tentacle option names (keep prior defaults).
+            crimson_seastar_num_threads = kwargs.get(
+                "crimson_seastar_num_threads", kwargs.get("crimson_cpu_num", 1)
+            )
+            crimson_alien_op_num_threads = kwargs.get(
+                "crimson_alien_op_num_threads",
+                kwargs.get("crimson_bluestore_num_threads", 6),
+            )
+            log.info("crimson_seastar_num_threads: %s", crimson_seastar_num_threads)
+            log.info("crimson_alien_op_num_threads: %s", crimson_alien_op_num_threads)
+            cfg_cmds = [
+                f"ceph config set osd crimson_seastar_num_threads "
+                f"{crimson_seastar_num_threads}",
+                f"ceph config set osd crimson_alien_op_num_threads "
+                f"{crimson_alien_op_num_threads}",
+            ]
+
         for cmd in exp_cmds + cfg_cmds:
             self.node.shell([cmd])
 
         log.info("Crimson pre-requisites setup completed.")
+
+    def _get_osd_objectstore_via_tell(self, osd_id) -> Optional[str]:
+        """
+        Fall back for Crimson SeaStore OSDs that omit metadata osd_objectstore.
+
+        Uses: ceph tell osd.<id> config get osd_objectstore
+
+        ``run_ceph_command`` always appends ``-f json`` and ``json.loads`` the
+        output. Depending on Ceph version, that may be a bare JSON string
+        (e.g. ``"seastore"``) or a dict with ``osd_objectstore`` / ``value``.
+        """
+        out = self.run_ceph_command(
+            cmd=f"ceph tell osd.{osd_id} config get osd_objectstore",
+            client_exec=True,
+        )
+        if isinstance(out, str) and out:
+            return out
+        if isinstance(out, dict):
+            return out.get("osd_objectstore") or out.get("value")
+        return None
+
+    def verify_crimson_osds(self, **kwargs) -> None:
+        """
+        Assert deployed OSDs report expected Crimson type/objectstore.
+
+        Validates each OSD:
+          - metadata osd_type matches expected_osd_type (default: crimson)
+          - objectstore matches expected_objectstore when provided
+            (metadata osd_objectstore, else `ceph tell osd.N config get`)
+
+        Args:
+            expected_osd_type (str, optional): Expected osd_type. Default crimson.
+            expected_objectstore (str, optional): Expected objectstore
+                (e.g. bluestore, seastore). If omitted, objectstore is not checked.
+            osd_ids (list, optional): OSD ids to check. Default: all OSDs.
+
+        Raises:
+            Exception: If no OSDs found or any OSD mismatches.
+        """
+        expected_osd_type = kwargs.get("expected_osd_type", "crimson")
+        expected_objectstore = kwargs.get("expected_objectstore")
+        osd_ids = kwargs.get("osd_ids")
+
+        metadata = self.get_daemon_metadata(daemon_type="osd")
+        if not metadata:
+            raise Exception("No OSD metadata returned; cannot verify Crimson OSDs")
+
+        if isinstance(metadata, dict):
+            metadata = [metadata]
+
+        if osd_ids is not None:
+            osd_ids = {str(i) for i in osd_ids}
+            metadata = [
+                m for m in metadata if str(m.get("id", m.get("osd", ""))) in osd_ids
+            ]
+            if not metadata:
+                raise Exception(f"No OSD metadata matched osd_ids={sorted(osd_ids)}")
+
+        log.info(
+            "Verifying Crimson OSDs: expected_osd_type=%s expected_objectstore=%s osd_count=%s",
+            expected_osd_type,
+            expected_objectstore,
+            len(metadata),
+        )
+
+        mismatches = []
+        for meta in metadata:
+            osd_id = meta.get("id", meta.get("osd", "unknown"))
+            actual_type = meta.get("osd_type")
+            actual_store = meta.get("osd_objectstore")
+            if expected_objectstore is not None and not actual_store:
+                actual_store = self._get_osd_objectstore_via_tell(osd_id)
+            log.info(
+                "OSD %s: osd_type=%s osd_objectstore=%s",
+                osd_id,
+                actual_type,
+                actual_store,
+            )
+            if actual_type != expected_osd_type:
+                mismatches.append(
+                    f"osd.{osd_id}: osd_type={actual_type!r} "
+                    f"expected {expected_osd_type!r}"
+                )
+            if (
+                expected_objectstore is not None
+                and actual_store != expected_objectstore
+            ):
+                mismatches.append(
+                    f"osd.{osd_id}: osd_objectstore={actual_store!r} "
+                    f"expected {expected_objectstore!r}"
+                )
+
+        if mismatches:
+            raise Exception(
+                "Crimson OSD verification failed:\n  - " + "\n  - ".join(mismatches)
+            )
+
+        log.info(
+            "Crimson OSD verified for %s OSD(s): osd_type=%s%s",
+            len(metadata),
+            expected_osd_type,
+            (
+                f" objectstore={expected_objectstore}"
+                if expected_objectstore is not None
+                else ""
+            ),
+        )
