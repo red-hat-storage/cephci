@@ -158,7 +158,15 @@
                 {% elif test.status == 'Not Executed' %}
                 <td style="color: grey">{{ test.status }}</td>
                 {% endif %}
-                <td>{{ test.comments }}</td>
+                <td>
+                    {% if test.comments %}
+                        {% for line in test.comments.splitlines() %}
+                            {% if line.strip() %}
+                                <p style="margin:0 0 4px 0;">{{ line | safe }}</p>
+                            {% endif %}
+                        {% endfor %}
+                    {% endif %}
+                </td>
             </tr>
         {% endfor %}
     </table>
