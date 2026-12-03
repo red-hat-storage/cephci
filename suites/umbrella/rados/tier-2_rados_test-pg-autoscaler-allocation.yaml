@@ -1,0 +1,554 @@
+# Suite: PG autoscaler fair-allocation / quantized budget tests
+# Target: Ceph 10.0 (Umbrella) with optimized allocation algorithm (PR #67551)
+# Conf: conf/umbrella/rados/4-node-ec-cluster-1-client.yaml (min 3-5 OSD hosts, 12+ OSDs)
+#
+# Each test case is independent. Replicated and EC coverage are separate suite entries.
+# Bulk freeze cases create a larger competing bulk pool so incorrect scaling is detectable.
+# Large PG merges may peer for a long time; that alone is not treated as failure when
+# the autoscaler recommendation itself is correct.
+
+tests:
+  - test:
+      name: setup install pre-requisistes
+      desc: Setup phase to deploy the required pre-requisites for running the tests.
+      module: install_prereq.py
+      abort-on-fail: true
+
+  - test:
+      name: cluster deployment
+      desc: Execute the cluster deployment workflow.
+      module: test_cephadm.py
+      polarion-id: CEPH-83573713
+      config:
+        verify_cluster_health: true
+        steps:
+          - config:
+              command: bootstrap
+              service: cephadm
+              args:
+                mon-ip: node1
+                orphan-initial-daemons: true
+          - config:
+              command: add_hosts
+              service: host
+              args:
+                attach_ip_address: true
+                labels: apply-all-labels
+          - config:
+              command: apply
+              service: mgr
+              args:
+                placement:
+                  label: mgr
+          - config:
+              command: apply
+              service: mon
+              args:
+                placement:
+                  label: mon
+          - config:
+              command: apply
+              service: osd
+              args:
+                all-available-devices: true
+          - config:
+              command: shell
+              args:
+                - ceph
+                - fs
+                - volume
+                - create
+                - cephfs
+          - config:
+              command: apply
+              service: mds
+              base_cmd_args:
+                verbose: true
+              pos_args:
+                - cephfs
+              args:
+                placement:
+                  nodes:
+                    - node2
+                    - node3
+                  limit: 2
+                  sep: " "
+      destroy-cluster: false
+      abort-on-fail: true
+
+  - test:
+      name: Configure client admin
+      desc: Configures client admin node on cluster
+      module: test_client.py
+      polarion-id:
+      config:
+        command: add
+        id: client.1
+        node: node6
+        install_packages:
+          - ceph-common
+          - ceph-base
+        copy_admin_keyring: true
+        caps:
+          mon: "allow *"
+          osd: "allow *"
+          mds: "allow *"
+          mgr: "allow *"
+
+  - test:
+      name: Enable logging to file
+      module: rados_prep.py
+      config:
+        log_to_file: true
+      desc: Change config options to enable logging to file
+
+  # ------------------------------------------------------------------
+  # Baseline
+  # ------------------------------------------------------------------
+  - test:
+      name: Baseline autoscaler environment validation
+      desc: Baseline validation of health, OSD footprint, mon_target_pg_per_osd, mon_pg_warn_max_per_osd, and default autoscale mode
+      module: test_pg_autoscaler_allocation.py
+      polarion-id:
+      config:
+        scenario: baseline_validation
+        min_osds: 12
+        expected_mon_target_pg_per_osd: 200
+        expected_mon_pg_warn_max_per_osd: 500
+
+  # ------------------------------------------------------------------
+  # TC-01 Fair Allocation with Equal Ratios
+  # ------------------------------------------------------------------
+  - test:
+      name: TC-01 Fair equal ratios - Replicated
+      desc: TC-01 replicated - sequentially create equal-ratio pools and verify identical power-of-two PG recommendations with zero creation-order bias
+      module: test_pg_autoscaler_allocation.py
+      polarion-id:
+      config:
+        scenario: fair_allocation_equal_ratios
+        pool_type: replicated
+        pool_prefix: fair_eq_rep
+        pool_count: 4
+        target_size_ratio: 0.25
+        pg_num_min: 16
+        pg_num_max: 512
+
+  - test:
+      name: TC-01 Fair equal ratios - EC
+      desc: TC-01 EC - sequentially create equal-ratio pools and verify identical power-of-two PG recommendations with zero creation-order bias
+      module: test_pg_autoscaler_allocation.py
+      polarion-id:
+      config:
+        scenario: fair_allocation_equal_ratios
+        pool_type: erasure
+        pool_prefix: fair_eq_ec
+        pool_count: 4
+        target_size_ratio: 0.25
+        pg_num_min: 16
+        pg_num_max: 512
+        ec_profile:
+          k: 2
+          m: 2
+          crush-failure-domain: osd
+
+  # ------------------------------------------------------------------
+  # TC-02 Proportional Allocation with Varying Ratios
+  # ------------------------------------------------------------------
+  - test:
+      name: TC-02 Proportional ratios - Replicated
+      desc: TC-02 replicated - varied ratios 0.5/0.25/0.25 produce quantized 2:1:1 PG recommendations minimizing rounding error
+      module: test_pg_autoscaler_allocation.py
+      polarion-id:
+      config:
+        scenario: proportional_allocation
+        pool_type: replicated
+        pool_prefix: prop_rep
+        ratios:
+          pool_A: 0.5
+          pool_B: 0.25
+          pool_C: 0.25
+        pg_num_min: 16
+        pg_num_max: 1024
+
+  - test:
+      name: TC-02 Proportional ratios - EC
+      desc: TC-02 EC - varied ratios 0.5/0.25/0.25 produce quantized 2:1:1 PG recommendations minimizing rounding error
+      module: test_pg_autoscaler_allocation.py
+      polarion-id:
+      config:
+        scenario: proportional_allocation
+        pool_type: erasure
+        pool_prefix: prop_ec
+        ratios:
+          pool_A: 0.5
+          pool_B: 0.25
+          pool_C: 0.25
+        pg_num_min: 16
+        pg_num_max: 1024
+        ec_profile:
+          k: 2
+          m: 2
+          crush-failure-domain: osd
+
+  # ------------------------------------------------------------------
+  # TC-03 PG Ceiling & Quantized Accounting
+  # ------------------------------------------------------------------
+  - test:
+      name: TC-03 Quantized budget ceiling - Replicated
+      desc: TC-03 replicated - total quantized PG recommendations stay within OSDs x mon_target_pg_per_osd budget
+      module: test_pg_autoscaler_allocation.py
+      polarion-id:
+      config:
+        scenario: quantized_budget_ceiling
+        pool_type: replicated
+        pool_prefix: ceil_rep
+        ratios:
+          q1: 0.3
+          q2: 0.2
+          q3: 0.15
+          q4: 0.1
+        pg_num_min: 16
+        pg_num_max: 2048
+
+  - test:
+      name: TC-03 Quantized budget ceiling - EC
+      desc: TC-03 EC - total quantized PG recommendations stay within OSDs x mon_target_pg_per_osd budget
+      module: test_pg_autoscaler_allocation.py
+      polarion-id:
+      config:
+        scenario: quantized_budget_ceiling
+        pool_type: erasure
+        pool_prefix: ceil_ec
+        ratios:
+          q1: 0.3
+          q2: 0.2
+          q3: 0.15
+          q4: 0.1
+        pg_num_min: 16
+        pg_num_max: 2048
+        ec_profile:
+          k: 2
+          m: 2
+          crush-failure-domain: osd
+
+  # ------------------------------------------------------------------
+  # TC-04 Pre-Deduction of Static Pools
+  # ------------------------------------------------------------------
+  - test:
+      name: TC-04 Static pool pre-deduction - Replicated
+      desc: TC-04 replicated - static mode=off pool PGs are pre-deducted from managed budget before dynamic allocation
+      module: test_pg_autoscaler_allocation.py
+      polarion-id:
+      config:
+        scenario: static_pool_prededuction
+        pool_type: replicated
+        static_pool: static_prededuct_rep
+        static_pg_num: 256
+        pool_prefix: dyn_rep
+        ratios:
+          d1: 0.4
+          d2: 0.3
+        pg_num_min: 16
+        pg_num_max: 1024
+
+  - test:
+      name: TC-04 Static pool pre-deduction - EC
+      desc: TC-04 EC - static mode=off pool PGs are pre-deducted from managed budget before dynamic allocation
+      module: test_pg_autoscaler_allocation.py
+      polarion-id:
+      config:
+        scenario: static_pool_prededuction
+        pool_type: erasure
+        static_pool: static_prededuct_ec
+        static_pg_num: 128
+        pool_prefix: dyn_ec
+        ratios:
+          d1: 0.4
+          d2: 0.3
+        pg_num_min: 16
+        pg_num_max: 1024
+        ec_profile:
+          k: 2
+          m: 2
+          crush-failure-domain: osd
+
+  # ------------------------------------------------------------------
+  # TC-05 Bulk Pool with Autoscale Off
+  # ------------------------------------------------------------------
+  - test:
+      name: TC-05 Bulk autoscale off freeze - Replicated
+      desc: TC-05 replicated - bulk=true + mode=off freezes pg_num; larger competing bulk pool detects incorrect scaling
+      module: test_pg_autoscaler_allocation.py
+      polarion-id:
+      config:
+        scenario: bulk_autoscale_off
+        pool_type: replicated
+        pool_a: bulk_off_rep_a
+        pool_b: bulk_off_rep_b
+        pg_num: 32
+        pg_num_max: 2048
+        write_config:
+          max_objs: 300
+          byte_size: 64KB
+          rados_write_duration: 60
+
+  - test:
+      name: TC-05 Bulk autoscale off freeze - EC
+      desc: TC-05 EC - bulk=true + mode=off freezes pg_num; larger competing bulk pool detects incorrect scaling
+      module: test_pg_autoscaler_allocation.py
+      polarion-id:
+      config:
+        scenario: bulk_autoscale_off
+        pool_type: erasure
+        pool_a: bulk_off_ec_a
+        pool_b: bulk_off_ec_b
+        pg_num: 32
+        pg_num_max: 2048
+        write_config:
+          max_objs: 300
+          byte_size: 64KB
+          rados_write_duration: 60
+        ec_profile:
+          k: 2
+          m: 2
+          crush-failure-domain: osd
+
+  # ------------------------------------------------------------------
+  # TC-06 Transitioning Autoscale Mode on Bulk Pool
+  # ------------------------------------------------------------------
+  - test:
+      name: TC-06 Bulk off-on-off transition - Replicated
+      desc: TC-06 replicated - bulk pool off->on scales to recommendation; on->off freezes pg_num immediately
+      module: test_pg_autoscaler_allocation.py
+      polarion-id:
+      config:
+        scenario: bulk_autoscale_transition
+        pool_type: replicated
+        pool_a: bulk_trans_rep_a
+        pool_b: bulk_trans_rep_b
+        pg_num: 32
+        pg_num_max: 2048
+        scale_timeout: 1800
+        write_config:
+          max_objs: 400
+          byte_size: 64KB
+          rados_write_duration: 60
+
+  - test:
+      name: TC-06 Bulk off-on-off transition - EC
+      desc: TC-06 EC - bulk pool off->on scales to recommendation; on->off freezes pg_num immediately
+      module: test_pg_autoscaler_allocation.py
+      polarion-id:
+      config:
+        scenario: bulk_autoscale_transition
+        pool_type: erasure
+        pool_a: bulk_trans_ec_a
+        pool_b: bulk_trans_ec_b
+        pg_num: 32
+        pg_num_max: 2048
+        scale_timeout: 1800
+        write_config:
+          max_objs: 400
+          byte_size: 64KB
+          rados_write_duration: 60
+        ec_profile:
+          k: 2
+          m: 2
+          crush-failure-domain: osd
+
+  # ------------------------------------------------------------------
+  # Four-pass algorithm coverage
+  # ------------------------------------------------------------------
+  - test:
+      name: Four-pass autoscaler algorithm - Replicated
+      desc: Four-pass algorithm on replica pools - static deduction, non-bulk capacity_ratio, bulk>even_ratio, remaining even share
+      module: test_pg_autoscaler_allocation.py
+      polarion-id:
+      config:
+        scenario: four_pass_algorithm
+        pool_type: replicated
+        pool_prefix: pass_rep
+        static_pg_num: 128
+        write_config:
+          max_objs: 250
+          byte_size: 64KB
+          rados_write_duration: 60
+
+  - test:
+      name: Four-pass autoscaler algorithm - EC
+      desc: Four-pass algorithm on EC pools - static deduction, non-bulk capacity_ratio, bulk>even_ratio, remaining even share
+      module: test_pg_autoscaler_allocation.py
+      polarion-id:
+      config:
+        scenario: four_pass_algorithm
+        pool_type: erasure
+        pool_prefix: pass_ec
+        static_pg_num: 64
+        write_config:
+          max_objs: 250
+          byte_size: 64KB
+          rados_write_duration: 60
+        ec_profile:
+          k: 2
+          m: 2
+          crush-failure-domain: osd
+
+  # ------------------------------------------------------------------
+  # Mixed replica + EC cluster of pools
+  # ------------------------------------------------------------------
+  - test:
+      name: Mixed replica and EC pool cluster allocation
+      desc: Mixed replica+EC pools of different sizes share one quantized managed PG budget fairly
+      module: test_pg_autoscaler_allocation.py
+      polarion-id:
+      config:
+        scenario: mixed_pool_cluster
+        write_config:
+          max_objs: 250
+          byte_size: 64KB
+          rados_write_duration: 60
+        ec_profile:
+          k: 2
+          m: 2
+          crush-failure-domain: osd
+        pools:
+          - name: mix_rep_large
+            type: replicated
+            ratio: 0.35
+            bulk: false
+          - name: mix_rep_small
+            type: replicated
+            ratio: 0.15
+            bulk: false
+          - name: mix_ec_med
+            type: erasure
+            ratio: 0.25
+            bulk: false
+          - name: mix_ec_bulk
+            type: erasure
+            ratio: 0.0
+            bulk: true
+
+  # ------------------------------------------------------------------
+  # Unmanaged cases (non-bulk and bulk)
+  # ------------------------------------------------------------------
+  - test:
+      name: Unmanaged non-bulk freeze - Replicated
+      desc: Unmanaged non-bulk replicated - mode=off keeps fixed pg_num with no splits/merges
+      module: test_pg_autoscaler_allocation.py
+      polarion-id:
+      config:
+        scenario: unmanaged_non_bulk
+        pool_type: replicated
+        pool_name: unmanaged_nonbulk_rep
+        pg_num: 64
+        write_config:
+          max_objs: 200
+          byte_size: 64KB
+          rados_write_duration: 45
+
+  - test:
+      name: Unmanaged non-bulk freeze - EC
+      desc: Unmanaged non-bulk EC - mode=off keeps fixed pg_num with no splits/merges
+      module: test_pg_autoscaler_allocation.py
+      polarion-id:
+      config:
+        scenario: unmanaged_non_bulk
+        pool_type: erasure
+        pool_name: unmanaged_nonbulk_ec
+        pg_num: 64
+        write_config:
+          max_objs: 200
+          byte_size: 64KB
+          rados_write_duration: 45
+        ec_profile:
+          k: 2
+          m: 2
+          crush-failure-domain: osd
+
+  - test:
+      name: Unmanaged bulk freeze - Replicated
+      desc: Unmanaged bulk replicated - mode=off+bulk freezes while larger managed bulk competitor scales
+      module: test_pg_autoscaler_allocation.py
+      polarion-id:
+      config:
+        scenario: unmanaged_bulk
+        pool_type: replicated
+        pool_a: unmanaged_bulk_rep_a
+        pool_b: unmanaged_bulk_rep_b
+        pg_num: 32
+        pg_num_max: 2048
+        write_config:
+          max_objs: 300
+          byte_size: 64KB
+          rados_write_duration: 60
+
+  - test:
+      name: Unmanaged bulk freeze - EC
+      desc: Unmanaged bulk EC - mode=off+bulk freezes while larger managed bulk competitor scales
+      module: test_pg_autoscaler_allocation.py
+      polarion-id:
+      config:
+        scenario: unmanaged_bulk
+        pool_type: erasure
+        pool_a: unmanaged_bulk_ec_a
+        pool_b: unmanaged_bulk_ec_b
+        pg_num: 32
+        pg_num_max: 2048
+        write_config:
+          max_objs: 300
+          byte_size: 64KB
+          rados_write_duration: 60
+        ec_profile:
+          k: 2
+          m: 2
+          crush-failure-domain: osd
+
+  # ------------------------------------------------------------------
+  # Dynamic ratio change under client I/O
+  # ------------------------------------------------------------------
+  - test:
+      name: Dynamic target_size_ratio under I/O - Replicated
+      desc: Dynamic ratio under I/O (replica) - update target_size_ratio under client load; peering during merges is not an automatic fail
+      module: test_pg_autoscaler_allocation.py
+      polarion-id:
+      config:
+        scenario: dynamic_ratio_under_io
+        pool_type: replicated
+        pools:
+          - dyn_io_rep_a
+          - dyn_io_rep_b
+          - dyn_io_rep_c
+        initial_ratios: [0.4, 0.3, 0.2]
+        updated_ratios: [0.2, 0.2, 0.5]
+        bg_io_duration: 90
+        clean_timeout: 1800
+        write_config:
+          max_objs: 200
+          byte_size: 32KB
+          rados_write_duration: 45
+
+  - test:
+      name: Dynamic target_size_ratio under I/O - EC
+      desc: Dynamic ratio under I/O (EC) - update target_size_ratio under client load; peering during merges is not an automatic fail
+      module: test_pg_autoscaler_allocation.py
+      polarion-id:
+      config:
+        scenario: dynamic_ratio_under_io
+        pool_type: erasure
+        pools:
+          - dyn_io_ec_a
+          - dyn_io_ec_b
+          - dyn_io_ec_c
+        initial_ratios: [0.4, 0.3, 0.2]
+        updated_ratios: [0.2, 0.2, 0.5]
+        bg_io_duration: 90
+        clean_timeout: 1800
+        write_config:
+          max_objs: 200
+          byte_size: 32KB
+          rados_write_duration: 45
+        ec_profile:
+          k: 2
+          m: 2
+          crush-failure-domain: osd
