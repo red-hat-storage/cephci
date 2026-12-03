@@ -8328,9 +8328,18 @@ EOF"""
         expected_osd_type = kwargs.get("expected_osd_type", "crimson")
         expected_objectstore = kwargs.get("expected_objectstore")
         osd_ids = kwargs.get("osd_ids")
+        cli = "ceph osd metadata"
 
         metadata = self.get_daemon_metadata(daemon_type="osd")
         if not metadata:
+            log.error(
+                "Crimson OSD verify: cli=%r output=<empty> "
+                "expected={osd_type=%r, objectstore=%r} assertions=FAIL "
+                "reason='No OSD metadata returned'",
+                cli,
+                expected_osd_type,
+                expected_objectstore,
+            )
             raise Exception("No OSD metadata returned; cannot verify Crimson OSDs")
 
         if isinstance(metadata, dict):
@@ -8342,54 +8351,71 @@ EOF"""
                 m for m in metadata if str(m.get("id", m.get("osd", ""))) in osd_ids
             ]
             if not metadata:
-                raise Exception(f"No OSD metadata matched osd_ids={sorted(osd_ids)}")
-
-        log.info(
-            "Verifying Crimson OSDs: expected_osd_type=%s expected_objectstore=%s osd_count=%s",
-            expected_osd_type,
-            expected_objectstore,
-            len(metadata),
-        )
+                log.error(
+                    "Crimson OSD verify: cli=%r output=<no match for osd_ids=%s> "
+                    "expected={osd_type=%r, objectstore=%r} assertions=FAIL",
+                    cli,
+                    sorted(osd_ids),
+                    expected_osd_type,
+                    expected_objectstore,
+                )
+                raise Exception(
+                    f"No OSD metadata matched osd_ids={sorted(osd_ids)}"
+                )
 
         mismatches = []
+        per_osd = []
+        clis_used = {cli}
         for meta in metadata:
             osd_id = meta.get("id", meta.get("osd", "unknown"))
             actual_type = meta.get("osd_type")
             actual_store = meta.get("osd_objectstore")
+            store_via = "metadata"
             if expected_objectstore is not None and not actual_store:
+                tell_cli = f"ceph tell osd.{osd_id} config get osd_objectstore"
+                clis_used.add(tell_cli)
                 actual_store = self._get_osd_objectstore_via_tell(osd_id)
-            log.info(
-                "OSD %s: osd_type=%s osd_objectstore=%s",
-                osd_id,
-                actual_type,
-                actual_store,
+                store_via = "tell"
+
+            type_ok = actual_type == expected_osd_type
+            store_ok = (
+                True
+                if expected_objectstore is None
+                else actual_store == expected_objectstore
             )
-            if actual_type != expected_osd_type:
+            osd_ok = type_ok and store_ok
+            if not type_ok:
                 mismatches.append(
                     f"osd.{osd_id}: osd_type={actual_type!r} "
                     f"expected {expected_osd_type!r}"
                 )
-            if (
-                expected_objectstore is not None
-                and actual_store != expected_objectstore
-            ):
+            if not store_ok:
                 mismatches.append(
                     f"osd.{osd_id}: osd_objectstore={actual_store!r} "
                     f"expected {expected_objectstore!r}"
                 )
+            per_osd.append(
+                f"osd.{osd_id}: osd_type={actual_type!r} "
+                f"osd_objectstore={actual_store!r}(via {store_via}) "
+                f"assert[osd_type={'PASS' if type_ok else 'FAIL'}, "
+                f"osd_objectstore={'SKIP' if expected_objectstore is None else ('PASS' if store_ok else 'FAIL')}] "
+                f"-> {'PASS' if osd_ok else 'FAIL'}"
+            )
 
+        result = "PASS" if not mismatches else "FAIL"
+        expected_bits = f"osd_type={expected_osd_type!r}"
+        if expected_objectstore is not None:
+            expected_bits += f", objectstore={expected_objectstore!r}"
+        verify_msg = (
+            f"Crimson OSD verify: cli={sorted(clis_used)!r} "
+            f"expected={{{expected_bits}}} "
+            f"osd_count={len(metadata)} "
+            f"output=[{'; '.join(per_osd)}] "
+            f"assertions={result}"
+        )
         if mismatches:
+            log.error("%s mismatches=%s", verify_msg, mismatches)
             raise Exception(
                 "Crimson OSD verification failed:\n  - " + "\n  - ".join(mismatches)
             )
-
-        log.info(
-            "Crimson OSD verified for %s OSD(s): osd_type=%s%s",
-            len(metadata),
-            expected_osd_type,
-            (
-                f" objectstore={expected_objectstore}"
-                if expected_objectstore is not None
-                else ""
-            ),
-        )
+        log.info(verify_msg)

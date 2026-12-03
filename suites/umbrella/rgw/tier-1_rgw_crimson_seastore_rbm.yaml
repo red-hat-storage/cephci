@@ -1,0 +1,464 @@
+# Crimson OSD (SeaStore RBM + LVM) + RGW deployment suite (Umbrella)
+#
+# Backend: SeaStore + LVM with RBM (Random Block Manager)
+# Doc: https://docs.ceph.com/en/latest/crimson/crimson/#deploying-crimson-osds
+# Dev: https://docs.ceph.com/en/latest/dev/crimson/seastore/
+# Note: Public cephadm docs only cover objectstore=seastore (default=segmented).
+#       RBM is selected via seastore_main_device_type=RANDOM_BLOCK_SSD before OSD
+#       deploy (same as qa/config/crimson_seastore_rbm.yaml). Not the default.
+#       Treat RGW-on-RBM results as best-effort for 10.0.
+#
+# Spec syntax (upstream / RHCS 10.x):
+#   osd_type: crimson
+#   objectstore: seastore
+#   method: lvm
+# Plus: ceph config set osd seastore_main_device_type RANDOM_BLOCK_SSD
+# Spec uses osd_type=crimson + objectstore=seastore (not objectstore=crimson).
+# SeaStore + raw is unsupported — do not set method: raw here.
+#
+# Deploy flow (after bootstrap + hosts):
+#   1) Crimson required flags + crimson_cpu_num
+#   2) Set seastore_main_device_type=RANDOM_BLOCK_SSD (RBM)
+#   3) apply OSD spec (osd_type=crimson, objectstore=seastore, method=lvm)
+#   4) Verify OSD up/in, seastore metadata, LVM backing
+#   5) RGW deploy + P0 functional overlay
+#      (S3+verify/MPU/versioning/reshard/curl/s3cmd/aws/
+#       STS+Keycloak/IAM-s3tests/Vault-SSE/
+#       quota/LC+storage-class)
+#
+# conf : conf/umbrella/rgw/tier-1_rgw_crimson.yaml
+#   - 1 OSD volume per OSD host
+#   - (OSDs_per_host * crimson_cpu_num) < nproc
+#
+# Runtime: --custom-config crimson=true
+#
+# Related:
+#   - tier-1_rgw_crimson_seastore.yaml (SeaStore segmented/default + LVM)
+#   - tier-1_rgw_crimson_bluestore.yaml (BlueStore + LVM)
+#   - tier-1_rgw_crimson_bluestore_raw.yaml (BlueStore + raw)
+
+tests:
+
+  - test:
+      name: setup install pre-requisites
+      desc: Setup phase to deploy the required pre-requisites for running the tests.
+      module: install_prereq.py
+      abort-on-fail: true
+
+  - test:
+      name: RHCS deploy cluster using cephadm
+      desc: Bootstrap, add hosts, and deploy mgr/mon (OSDs applied after Crimson prep).
+      module: test_cephadm.py
+      abort-on-fail: true
+      destroy-cluster: false
+      polarion-id: CEPH-83573713
+      config:
+        verify_cluster_health: true
+        steps:
+          - config:
+              command: bootstrap
+              service: cephadm
+              base_cmd_args:
+                verbose: true
+              args:
+                registry-url: registry.redhat.io
+                mon-ip: node1
+                initial-dashboard-password: admin@123
+                dashboard-password-noupdate: true
+                orphan-initial-daemons: true
+                skip-monitoring-stack: true
+          - config:
+              command: add_hosts
+              service: host
+              args:
+                attach_ip_address: true
+                labels: apply-all-labels
+          - config:
+              command: apply
+              service: mgr
+              args:
+                placement:
+                  label: mgr
+          - config:
+              command: apply
+              service: mon
+              args:
+                placement:
+                  label: mon
+
+  - test:
+      name: Setup Crimson pre-requisites
+      desc: Enable Crimson flags and set crimson_cpu_num before OSD deploy
+      module: rados_prep.py
+      abort-on-fail: true
+      config:
+        setup-crimson-pre-req: true
+        crimson_cpu_num: 1
+
+  - test:
+      name: Configure SeaStore RBM backend
+      desc: Set seastore_main_device_type=RANDOM_BLOCK_SSD before OSD deploy
+      module: test_cephadm.py
+      abort-on-fail: true
+      config:
+        steps:
+          - config:
+              command: shell
+              args:
+                - ceph
+                - config
+                - set
+                - osd
+                - seastore_main_device_type
+                - RANDOM_BLOCK_SSD
+
+  - test:
+      name: Deploy Crimson OSDs with SeaStore RBM LVM
+      desc: osd_type=crimson objectstore=seastore method=lvm backend=RBM
+      module: test_cephadm.py
+      polarion-id: CEPH-83573746
+      abort-on-fail: true
+      config:
+        steps:
+          - config:
+              command: shell
+              args:
+                - ceph
+                - orch
+                - device
+                - ls
+                - --refresh
+          - config:
+              command: apply_spec
+              service: orch
+              validate-spec-services: true
+              specs:
+                - service_type: osd
+                  service_id: crimson_seastore_rbm_lvm
+                  placement:
+                    label: osd
+                  spec:
+                    data_devices:
+                      all: "true"
+                    osd_type: crimson
+                    objectstore: seastore
+                    method: lvm
+          - config:
+              command: shell
+              args:
+                - ceph
+                - orch
+                - ps
+          - config:
+              command: shell
+              args:
+                - ceph
+                - osd
+                - stat
+          - config:
+              command: shell
+              args:
+                - ceph
+                - osd
+                - tree
+          - config:
+              command: shell
+              args:
+                - ceph-volume
+                - lvm
+                - list
+
+  - test:
+      name: Verify SeaStore RBM config
+      desc: Confirm seastore_main_device_type is RANDOM_BLOCK_SSD on OSDs
+      module: test_cephadm.py
+      abort-on-fail: true
+      config:
+        steps:
+          - config:
+              command: shell
+              args:
+                - ceph
+                - config
+                - get
+                - osd
+                - seastore_main_device_type
+
+  - test:
+      name: RGW Service deployment
+      desc: Deploy RGW service on nodes labeled rgw
+      module: test_cephadm.py
+      polarion-id: CEPH-83574728
+      abort-on-fail: true
+      config:
+        steps:
+          - config:
+              command: apply
+              service: rgw
+              pos_args:
+                - rgw.1
+              args:
+                placement:
+                  label: rgw
+                  nodes:
+                    - node3
+                    - node4
+                    - node5
+
+  - test:
+      name: Configure client
+      desc: Configure the RGW client system
+      module: test_client.py
+      polarion-id: CEPH-83573758
+      destroy-cluster: false
+      abort-on-fail: true
+      config:
+        command: add
+        id: client.1
+        node: node6
+        install_packages:
+          - ceph-common
+        copy_admin_keyring: true
+        git_clone: true
+        git_node_role: rgw
+
+  # verify-crimson-osds uses client_exec (ceph CLI on client node)
+  - test:
+      name: Verify Crimson OSD metadata
+      desc: Assert all OSDs report osd_type=crimson and osd_objectstore=seastore (RBM is SeaStore-internal)
+      module: rados_prep.py
+      abort-on-fail: true
+      config:
+        verify-crimson-osds: true
+        expected_osd_type: crimson
+        expected_objectstore: seastore
+
+  - test:
+      name: Configure HAproxy
+      desc: Configure HAproxy on the client node
+      module: haproxy.py
+      abort-on-fail: true
+      config:
+        haproxy_clients:
+          - node6
+        rgw_endpoints:
+          - node3:80
+          - node4:80
+          - node5:80
+
+  # --- P0 RGW functional overlay on Crimson SeaStore LVM ---
+  - test:
+      name: Test M buckets with N objects and verify download
+      desc: S3 core I/O with download/MD5 verify on Crimson SeaStore LVM OSDs
+      module: sanity_rgw.py
+      polarion-id: CEPH-9789
+      config:
+        script-name: test_Mbuckets_with_Nobjects.py
+        config-file-name: test_Mbuckets_with_Nobjects_download.yaml
+        run_io_verify: true
+        run-on-haproxy: true
+        git-url: https://github.com/anrao19/ceph-qe-scripts.git
+        branch: fix-remote-exec-crimson-stderr
+
+  - test:
+      name: Test multipart upload of M buckets with N objects
+      desc: MPU sanity on Crimson SeaStore LVM OSDs
+      module: sanity_rgw.py
+      polarion-id: CEPH-9801
+      config:
+        script-name: test_Mbuckets_with_Nobjects.py
+        config-file-name: test_Mbuckets_with_Nobjects_multipart.yaml
+
+  - test:
+      name: enable bucket versioning
+      desc: Basic versioning enable on Crimson RGW
+      polarion-id: CEPH-14261
+      module: sanity_rgw.py
+      config:
+        script-name: test_versioning_with_objects.py
+        config-file-name: test_versioning_objects_enable.yaml
+
+  - test:
+      name: overwrite objects after suspending versioning
+      desc: Versioning suspend and re-upload on Crimson RGW
+      polarion-id: CEPH-9199
+      module: sanity_rgw.py
+      config:
+        script-name: test_versioning_with_objects.py
+        config-file-name: test_versioning_objects_suspend_re-upload.yaml
+
+  - test:
+      name: Dynamic Resharding tests
+      desc: Dynamic bucket reshard on Crimson RGW
+      polarion-id: CEPH-83571740
+      module: sanity_rgw.py
+      config:
+        script-name: test_dynamic_bucket_resharding.py
+        config-file-name: test_dynamic_resharding.yaml
+
+  - test:
+      name: Test rgw through CURL
+      desc: S3 ops via curl on Crimson RGW
+      polarion-id: CEPH-83575572
+      module: sanity_rgw.py
+      config:
+        script-name: ../curl/test_rgw_using_curl.py
+        config-file-name: ../../curl/configs/test_rgw_using_curl.yaml
+
+  - test:
+      name: Test rgw multipart upload through curl
+      desc: Multipart upload via curl on Crimson RGW
+      polarion-id: CEPH-9801
+      module: sanity_rgw.py
+      config:
+        script-name: ../curl/test_rgw_using_curl.py
+        config-file-name: ../../curl/configs/test_rgw_curl_multipart_upload.yaml
+
+  - test:
+      name: S3CMD basic operations
+      desc: S3CMD baseline on Crimson RGW
+      polarion-id: CEPH-83573244
+      module: sanity_rgw.py
+      config:
+        script-name: ../s3cmd/test_s3cmd.py
+        config-file-name: ../../s3cmd/configs/test_s3cmd.yaml
+
+  - test:
+      name: AWS CLI bucket creation
+      desc: AWS CLI S3 core bucket ops on Crimson RGW
+      polarion-id: CEPH-10703
+      module: sanity_rgw.py
+      config:
+        script-name: ../aws/test_aws.py
+        config-file-name: ../../aws/configs/test_aws_buckets_creation.yaml
+
+  - test:
+      name: AWS CLI regular and versioned bucket creation
+      desc: AWS CLI regular + versioned buckets on Crimson RGW
+      polarion-id: CEPH-83575382
+      module: sanity_rgw.py
+      config:
+        script-name: ../aws/test_aws.py
+        config-file-name: ../../aws/configs/test_aws_regular_and_versioned_bucket_creation.yaml
+
+  - test:
+      name: STS assume role and perform IOs
+      desc: STS assume-role I/O on Crimson RGW
+      polarion-id: CEPH-83572938
+      module: sanity_rgw.py
+      config:
+        run-on-rgw: true
+        test-version: v2
+        script-name: test_sts_using_boto.py
+        config-file-name: test_sts_using_boto.yaml
+
+  - test:
+      name: STS assume role with web identity (Keycloak)
+      desc: STS ASWI via Keycloak on Crimson RGW
+      polarion-id: CEPH-83573497
+      module: sanity_rgw.py
+      config:
+        script-name: test_sts_aswi.py
+        config-file-name: test_sts_aswi.yaml
+        git_clone_configs_repo: true
+
+
+  - test:
+      abort-on-fail: false
+      name: Create RGW accounts for IAM s3tests
+      desc: Pre-create RGW accounts required by IAM s3tests (not a Crimson gap)
+      module: exec.py
+      polarion-id: CEPH-83591683
+      config:
+        cephadm: true
+        commands:
+          - "radosgw-admin account create --account-id RGW22222222222222222 --account-name Account2 --email account2@ceph.com"
+          - "radosgw-admin account create --account-id RGW11111111111111111 --account-name Account1 --email account1@ceph.com"
+          - "radosgw-admin user create --account-id RGW11111111111111111 --uid testacct1root --account-root --display-name 'Account1Root' --access-key AAAAAAAAAAAAAAAAAAaa --secret aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          - "radosgw-admin user create --account-id RGW22222222222222222 --uid testacct2root --account-root --display-name 'Account2Root' --access-key BBBBBBBBBBBBBBBBBBbb --secret bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+  - test:
+      abort-on-fail: false
+      name: execute s3tests suites test iam
+      desc: IAM s3tests on Crimson RGW
+      polarion-id: CEPH-83575225
+      module: test_s3.py
+      config:
+        branch: ceph-tentacle
+        execute_granular: true
+        path: test_iam
+        skip_setup: false
+
+  - test:
+      abort-on-fail: true
+      name: configure vault agent
+      desc: Deploy Vault agent for SSE on Crimson RGW
+      polarion-id: CEPH-83575226
+      module: install_vault.py
+      config:
+        install:
+          - agent
+        run-on-rgw: true
+
+  - test:
+      name: sse-s3 per bucket encryption test
+      desc: SSE-S3 per-bucket encryption via Vault on Crimson RGW
+      polarion-id: CEPH-83574615
+      module: sanity_rgw.py
+      config:
+        script-name: test_sse_s3_kms_with_vault.py
+        config-file-name: test_sse_s3_per_bucket_encryption_normal_object_upload.yaml
+
+  - test:
+      name: sse-kms per bucket encryption test
+      desc: SSE-KMS per-bucket encryption via Vault on Crimson RGW
+      polarion-id: CEPH-83574615
+      module: sanity_rgw.py
+      config:
+        script-name: test_sse_s3_kms_with_vault.py
+        config-file-name: test_sse_kms_per_bucket_encryption_normal_object_upload.yaml
+
+  - test:
+      name: test bucket quota max objects
+      desc: Bucket quota max objects on Crimson RGW
+      polarion-id: CEPH-83575330
+      module: sanity_rgw.py
+      config:
+        script-name: test_quota_management.py
+        config-file-name: test_quota_bucket_max_objects.yaml
+
+  - test:
+      name: Bucket Lifecycle expiration Prefix and tag
+      desc: LC expiration with prefix and tag filter on Crimson RGW
+      polarion-id: CEPH-11179
+      module: sanity_rgw.py
+      config:
+        script-name: test_bucket_lifecycle_object_expiration_transition.py
+        config-file-name: test_lc_rule_prefix_and_tag.yaml
+
+  - test:
+      name: Bucket Lifecycle transition to cold storage class
+      desc: LC transition into cold storage class on Crimson RGW
+      polarion-id: CEPH-83574044
+      module: sanity_rgw.py
+      config:
+        script-name: test_bucket_lifecycle_object_expiration_transition.py
+        config-file-name: test_lc_transition_with_lc_process.yaml
+
+  - test:
+      name: Test user creation with placement and storage class
+      desc: User default placement + storage class on Crimson RGW
+      polarion-id: CEPH-83575880
+      module: sanity_rgw.py
+      config:
+        script-name: user_create.py
+        config-file-name: test_user_with_placement_id_storage_class.yaml
+
+  - test:
+      name: Test user creation with placement and storage class cold
+      desc: User default placement + cold storage class on Crimson RGW
+      polarion-id: CEPH-83575880
+      module: sanity_rgw.py
+      config:
+        script-name: user_create.py
+        config-file-name: test_user_with_placement_id_storage_class_cold.yaml
