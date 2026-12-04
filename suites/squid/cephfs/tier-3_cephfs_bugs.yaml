@@ -326,4 +326,5 @@ tests:
       config:
         trim_interval: "3600000"
         chmod_wait_secs: 10
+        fail_loops: 3
       abort-on-fail: false
