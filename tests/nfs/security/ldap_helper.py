@@ -129,8 +129,27 @@ class LDAPSetup:
         )
         self.node.exec_command(sudo=True, cmd="firewall-cmd --reload", check_ec=False)
 
-        log.info("Waiting for LDAP server to initialize...")
-        time.sleep(15)
+        # LDAP server (container) needs a moment before it accepts binds; a
+        # fixed sleep races on slower nodes (3 CI repros: ldap_sasl_bind
+        # "Can't contact LDAP server (-1)" in umbrella-reg #5/#7/#8). Poll
+        # until the server answers a bind, bounded at ~120s.
+        end = time.time() + 120
+        while time.time() < end:
+            _, rc = self.node.exec_command(
+                sudo=True,
+                cmd=(
+                    f"ldapsearch -x -H ldap://{self.node.ip_address}:"
+                    f"{self.ldap_port} -b dc=ceph,dc=qe -D cn=admin,dc=ceph,dc=qe "
+                    f"-w admin 2>/dev/null | grep -q numEntries"
+                ),
+                check_ec=False,
+            )
+            if getattr(rc, "exit_status", 1) == 0:
+                break
+            log.info("LDAP server not answering binds yet; retrying...")
+            time.sleep(5)
+        else:
+            log.warning("LDAP server did not answer binds within 120s; continuing")
         self.restore_test_users()
 
     def _users_ldif_content(self):
