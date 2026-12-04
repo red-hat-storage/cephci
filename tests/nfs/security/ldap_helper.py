@@ -135,7 +135,7 @@ class LDAPSetup:
         # until the server answers a bind, bounded at ~120s.
         end = time.time() + 120
         while time.time() < end:
-            _, rc = self.node.exec_command(
+            _, _, rc, _ = self.node.exec_command(
                 sudo=True,
                 cmd=(
                     f"ldapsearch -x -H ldap://{self.node.ip_address}:"
@@ -143,8 +143,9 @@ class LDAPSetup:
                     f"-w admin 2>/dev/null | grep -q numEntries"
                 ),
                 check_ec=False,
+                verbose=True,
             )
-            if getattr(rc, "exit_status", 1) == 0:
+            if rc == 0:
                 break
             log.info("LDAP server not answering binds yet; retrying...")
             time.sleep(5)
