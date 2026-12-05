@@ -1,0 +1,310 @@
+# Suite to verify upmap-remapped.py workflows
+#===============================================================================================
+# Conf: conf/tentacle/rados/4-node-ec-cluster-1-client.yaml
+#
+# Each scenario below is independently selectable. Comment out any case you do
+# not want to run. Each test sets:
+#   config.scenario: <name>
+#
+# Scenarios:
+#   1. add_capacity      - Add new OSDs/hosts (uses node5 / osd-bak)
+#   2. remove_capacity   - Mark out / remove an existing OSD
+#   3. change_osd_weight - Adjust CRUSH weights across multiple OSDs
+#   4. modify_crush      - Modify CRUSH rule / tunables
+#   5. idempotency       - Script on healthy active+clean (no-op)
+#   6. active_io         - Continuous client I/O during workflow
+#   7. drain_host        - Drain host by lowering CRUSH weight (e.g. 0.01)
+#===============================================================================================
+# RHOS-d run duration: ~6-8 hrs (all scenarios); individual cases ~45-90 mins
+tests:
+  - test:
+      name: setup install pre-requisistes
+      desc: Setup phase to deploy the required pre-requisites for running the tests.
+      module: install_prereq.py
+      abort-on-fail: true
+
+  - test:
+      name: cluster deployment
+      desc: Execute the cluster deployment workflow.
+      module: test_cephadm.py
+      abort-on-fail: true
+      config:
+        verify_cluster_health: true
+        steps:
+          - config:
+              command: bootstrap
+              service: cephadm
+              base_cmd_args:
+                verbose: true
+              args:
+                mon-ip: node1
+                orphan-initial-daemons: true
+
+  - test:
+      name: Add host
+      desc: Add new host node with IP address
+      module: test_host.py
+      config:
+        command: add_hosts
+        service: host
+        args:
+          nodes:
+            - node1
+            - node2
+            - node3
+            - node4
+          attach_ip_address: true
+          labels: apply-all-labels
+      destroy-cluster: false
+      abort-on-fail: true
+
+  - test:
+      name: Mgr and Mon deployment
+      desc: Add Mgr and Mon daemons
+      module: test_cephadm.py
+      polarion-id: CEPH-83573746
+      abort-on-fail: true
+      config:
+        steps:
+          - config:
+              command: apply
+              service: mgr
+              args:
+                placement:
+                  label: mgr
+          - config:
+              command: apply
+              service: mon
+              args:
+                placement:
+                  label: mon
+
+  - test:
+      name: OSD deployment
+      desc: Add OSD services using spec file.
+      module: test_cephadm.py
+      polarion-id: CEPH-83573746
+      abort-on-fail: true
+      config:
+        steps:
+          - config:
+              command: apply_spec
+              service: orch
+              validate-spec-services: true
+              specs:
+                - service_type: osd
+                  service_id: osds
+                  encrypted: "true"
+                  placement:
+                    label: osd
+                  spec:
+                    data_devices:
+                      all: "true"
+
+  - test:
+      name: Configure client admin
+      desc: Configures client admin node on cluster
+      module: test_client.py
+      polarion-id:
+      abort-on-fail: true
+      config:
+        command: add
+        id: client.1
+        node: node6
+        install_packages:
+          - ceph-common
+          - python3
+        copy_admin_keyring: true
+        caps:
+          mon: "allow *"
+          osd: "allow *"
+          mds: "allow *"
+          mgr: "allow *"
+
+  - test:
+      name: Enable logging to file
+      module: rados_prep.py
+      config:
+        log_to_file: true
+      desc: Change config options to enable logging to file
+
+  # -------------------------------------------------------------------------
+  # Shared defaults used by scenarios (override per-case as needed):
+  #   even_slower_backfill: true
+  #   target_max_misplaced_ratio: 0.01
+  # Apply/verify loop (all remapping scenarios):
+  #   apply_loop_timeout: 1200      # max 20 minutes
+  #   backfill_confirm_wait: 120    # wait 2 min if backfilling seen
+  #   post_apply_wait: 30           # wait 30s after each apply
+  # -------------------------------------------------------------------------
+
+  # ========== 1. Add Capacity ==========
+  - test:
+      name: upmap-remapped - add capacity
+      desc: Add new OSDs/hosts then resolve remapped PGs with upmap-remapped.py
+      module: test_upmap_remapped_feature.py
+      polarion-id:
+      abort-on-fail: false
+      config:
+        scenario: add_capacity
+        pool_name: upmap_add_capacity_pool
+        delete_pool: true
+        add_nodes:
+          - node5
+        osd_label: osd-bak
+        pg_num: 64
+        byte_size: 4M
+        rados_write_duration: 120
+        max_objs: 500
+        target_max_misplaced_ratio: 0.01
+        remapped_wait_timeout: 300
+        clean_timeout: 3600
+        even_slower_backfill: true
+        apply_loop_timeout: 1200
+        backfill_confirm_wait: 120
+        post_apply_wait: 30
+
+  # ========== 2. Remove Capacity ==========
+  - test:
+      name: upmap-remapped - remove capacity
+      desc: Mark out an OSD then resolve remapped PGs with upmap-remapped.py
+      module: test_upmap_remapped_feature.py
+      polarion-id:
+      abort-on-fail: false
+      config:
+        scenario: remove_capacity
+        pool_name: upmap_remove_capacity_pool
+        delete_pool: true
+        pg_num: 64
+        byte_size: 4M
+        rados_write_duration: 120
+        max_objs: 500
+        target_max_misplaced_ratio: 0.01
+        long_backfill_seconds: 120
+        remapped_wait_timeout: 300
+        clean_timeout: 3600
+        even_slower_backfill: true
+        apply_loop_timeout: 1200
+        backfill_confirm_wait: 120
+        post_apply_wait: 30
+
+  # ========== 3. Change OSD Weight ==========
+  - test:
+      name: upmap-remapped - change OSD weight
+      desc: Reweight multiple OSDs then resolve remapped PGs with upmap-remapped.py
+      module: test_upmap_remapped_feature.py
+      polarion-id:
+      abort-on-fail: false
+      config:
+        scenario: change_osd_weight
+        pool_name: upmap_reweight_pool
+        delete_pool: true
+        reweight_value: 0.3
+        pg_num: 64
+        byte_size: 4M
+        rados_write_duration: 120
+        max_objs: 500
+        target_max_misplaced_ratio: 0.01
+        long_backfill_seconds: 120
+        remapped_wait_timeout: 300
+        clean_timeout: 3600
+        even_slower_backfill: true
+        apply_loop_timeout: 1200
+        backfill_confirm_wait: 120
+        post_apply_wait: 30
+
+  # ========== 4. Modify CRUSH Rules/Tunables ==========
+  - test:
+      name: upmap-remapped - modify crush rule
+      desc: Change pool crush rule then resolve remapped PGs with upmap-remapped.py
+      module: test_upmap_remapped_feature.py
+      polarion-id:
+      abort-on-fail: false
+      config:
+        scenario: modify_crush
+        pool_name: upmap_crush_pool
+        delete_pool: true
+        crush_rule_name: upmap_remapped_osd_rule
+        pg_num: 64
+        byte_size: 4M
+        rados_write_duration: 120
+        max_objs: 500
+        target_max_misplaced_ratio: 0.01
+        long_backfill_seconds: 120
+        remapped_wait_timeout: 300
+        clean_timeout: 3600
+        even_slower_backfill: true
+        apply_loop_timeout: 1200
+        backfill_confirm_wait: 120
+        post_apply_wait: 30
+
+  # ========== 5. Idempotency on Healthy Cluster ==========
+  - test:
+      name: upmap-remapped - idempotency on healthy cluster
+      desc: >
+        Running upmap-remapped.py when all PGs are active+clean produces no
+        upmap items and causes no cluster disruption
+      module: test_upmap_remapped_feature.py
+      polarion-id:
+      abort-on-fail: false
+      config:
+        scenario: idempotency
+        delete_pool: false
+
+  # ========== 6. Active Client I/O Integrity ==========
+  - test:
+      name: upmap-remapped - active client IO integrity
+      desc: >
+        Continuous read/write during upmap-remapped workflow with no I/O
+        errors or data corruption
+      module: test_upmap_remapped_feature.py
+      polarion-id:
+      abort-on-fail: false
+      config:
+        scenario: active_io
+        pool_name: upmap_active_io_pool
+        delete_pool: true
+        pg_num: 64
+        # Light baseline data — avoid filling OSDs
+        byte_size: 512
+        rados_write_duration: 20
+        max_objs: 20
+        # Background I/O: tiny objects, <=20 writes, ~80% reads
+        io_byte_size: 512
+        io_max_writes: 20
+        io_read_ratio: 0.8
+        target_max_misplaced_ratio: 0.01
+        long_backfill_seconds: 120
+        remapped_wait_timeout: 300
+        clean_timeout: 3600
+        even_slower_backfill: true
+        # Same apply/verify loop as modify_crush
+        apply_loop_timeout: 1200
+        backfill_confirm_wait: 120
+        post_apply_wait: 30
+
+  # ========== 7. Drain a Host ==========
+  - test:
+      name: upmap-remapped - drain host
+      desc: Drain a host by lowering CRUSH weight then resolve with upmap-remapped.py
+      module: test_upmap_remapped_feature.py
+      polarion-id:
+      abort-on-fail: false
+      config:
+        scenario: drain_host
+        pool_name: upmap_drain_host_pool
+        delete_pool: true
+        drain_weight: 0.01
+        # drain_host: <hostname>   # optional; auto-selects an OSD host if omitted
+        pg_num: 64
+        byte_size: 4M
+        rados_write_duration: 120
+        max_objs: 500
+        target_max_misplaced_ratio: 0.01
+        long_backfill_seconds: 120
+        remapped_wait_timeout: 300
+        clean_timeout: 3600
+        even_slower_backfill: true
+        apply_loop_timeout: 1200
+        backfill_confirm_wait: 120
+        post_apply_wait: 30
