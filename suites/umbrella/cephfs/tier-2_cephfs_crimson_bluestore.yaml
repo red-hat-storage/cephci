@@ -1,0 +1,451 @@
+#=======================================================================================================================
+# Suite: tier-2_cephfs_crimson_bluestore.yaml
+# Purpose: Crimson OSD (bluestore (non-native / alien)) + CephFS FUSE/libcephfs regression
+#          (IBMCEPH-16161 / IBMCEPH-17094)
+#
+# Backend: osd_type=crimson, objectstore=bluestore (non-native / alien)
+# Doc: https://docs.ceph.com/en/latest/crimson/crimson/#deploying-crimson-osds
+#
+# Conf: conf/umbrella/cephfs/tier-2_cephfs_crimson.yaml
+#   - 1 OSD volume / OSD host (Crimson CPU guidance), MDS labels
+#   - 4 CephFS clients: node7–node10 (ceph-common + ceph-fuse)
+#
+# Executor (required for FUSE-only):
+#   --custom-config cephfs_client_backends=fuse
+#   Optional belt-and-suspenders per-test: config.client_backends: [fuse]
+#
+# Related: the other Crimson CephFS suite (bluestore ↔ seastore)
+#
+# Notes:
+#   - Crimson is Tech Preview; set-allow-crimson is irreversible
+#   - RHCS >= 10.0: crimson_cpu_num (+ optional crimson_bluestore_num_threads)
+#   - Kernel / NFS / mirror / SMB omitted (epic out of scope)
+#   - Dual-mount tests are guarded via FsUtils.get_client_backends;
+#     default remains fuse,kernel so existing suites are unchanged
+#   - kernel_mount ETIMEDOUT against Crimson observed on magna cephfs/98
+#=======================================================================================================================
+tests:
+  - test:
+      name: setup install pre-requisistes
+      desc: Setup phase to deploy the required pre-requisites for running the tests.
+      module: install_prereq.py
+      abort-on-fail: true
+
+  - test:
+      name: cluster deployment
+      desc: Bootstrap Cephadm cluster (no OSDs yet — Crimson flags must be set before OSD deploy).
+      module: test_cephadm.py
+      abort-on-fail: true
+      config:
+        verify_cluster_health: true
+        steps:
+          - config:
+              command: bootstrap
+              service: cephadm
+              base_cmd_args:
+                verbose: true
+              args:
+                mon-ip: node1
+                orphan-initial-daemons: true
+                allow-fqdn-hostname: true
+                skip-monitoring-stack: true
+
+  - test:
+      name: Add host
+      desc: Add cluster hosts with labels
+      module: test_host.py
+      destroy-cluster: false
+      abort-on-fail: true
+      config:
+        command: add_hosts
+        service: host
+        args:
+          attach_ip_address: true
+          labels: apply-all-labels
+
+  - test:
+      name: Mgr and Mon deployment
+      desc: Deploy Mgr and Mon via placement labels
+      module: test_cephadm.py
+      polarion-id: CEPH-83573746
+      abort-on-fail: true
+      config:
+        steps:
+          - config:
+              command: apply
+              service: mgr
+              args:
+                placement:
+                  label: mgr
+          - config:
+              command: apply
+              service: mon
+              args:
+                placement:
+                  label: mon
+
+  - test:
+      name: Setup Crimson pre-requisites
+      desc: Enable Crimson flags and set crimson_cpu_num + BlueStore alien threads (RHCS 10.0+)
+      module: rados_prep.py
+      abort-on-fail: true
+      config:
+        setup-crimson-pre-req: true
+        crimson_cpu_num: 1
+        crimson_bluestore_num_threads: 6
+
+  - test:
+      name: Deploy Crimson OSDs with BlueStore LVM
+      desc: osd_type=crimson objectstore=bluestore method=lvm
+      module: test_cephadm.py
+      polarion-id: CEPH-83573746
+      abort-on-fail: true
+      config:
+        steps:
+          - config:
+              command: shell
+              args:
+                - ceph
+                - orch
+                - device
+                - ls
+                - --refresh
+          - config:
+              command: apply_spec
+              service: orch
+              validate-spec-services: true
+              specs:
+                - service_type: osd
+                  service_id: crimson_bluestore_lvm
+                  placement:
+                    label: osd
+                  spec:
+                    data_devices:
+                      all: "true"
+                    osd_type: crimson
+                    objectstore: bluestore
+                    method: lvm
+          - config:
+              command: shell
+              args:
+                - ceph
+                - orch
+                - ps
+          - config:
+              command: shell
+              args:
+                - ceph
+                - osd
+                - stat
+          - config:
+              command: shell
+              args:
+                - ceph
+                - versions
+
+  # Client packages must be installed before verify-crimson-osds: that helper
+  # runs `ceph osd metadata` via client_exec on a CephFS client node.
+  - test:
+      name: Configure CephFS client.1
+      desc: Configure node7 with ceph-common and ceph-fuse (required before verify-crimson-osds)
+      module: test_client.py
+      destroy-cluster: false
+      abort-on-fail: true
+      config:
+        command: add
+        id: client.1
+        node: node7
+        install_packages:
+          - ceph-common
+          - ceph-fuse
+        copy_admin_keyring: true
+        caps:
+          mon: "allow *"
+          osd: "allow *"
+          mds: "allow *"
+          mgr: "allow *"
+
+  - test:
+      name: Configure CephFS client.2
+      desc: Configure node8 with ceph-common and ceph-fuse
+      module: test_client.py
+      destroy-cluster: false
+      abort-on-fail: true
+      config:
+        command: add
+        id: client.2
+        node: node8
+        install_packages:
+          - ceph-common
+          - ceph-fuse
+        copy_admin_keyring: true
+        caps:
+          mon: "allow *"
+          osd: "allow *"
+          mds: "allow *"
+          mgr: "allow *"
+
+  - test:
+      name: Configure CephFS client.3
+      desc: Configure node9 with ceph-common and ceph-fuse
+      module: test_client.py
+      destroy-cluster: false
+      abort-on-fail: true
+      config:
+        command: add
+        id: client.3
+        node: node9
+        install_packages:
+          - ceph-common
+          - ceph-fuse
+        copy_admin_keyring: true
+        caps:
+          mon: "allow *"
+          osd: "allow *"
+          mds: "allow *"
+          mgr: "allow *"
+
+  - test:
+      name: Configure CephFS client.4
+      desc: Configure node10 with ceph-common and ceph-fuse
+      module: test_client.py
+      destroy-cluster: false
+      abort-on-fail: true
+      config:
+        command: add
+        id: client.4
+        node: node10
+        install_packages:
+          - ceph-common
+          - ceph-fuse
+        copy_admin_keyring: true
+        caps:
+          mon: "allow *"
+          osd: "allow *"
+          mds: "allow *"
+          mgr: "allow *"
+
+  - test:
+      name: Verify Crimson OSD metadata
+      desc: Assert all OSDs report osd_type=crimson and osd_objectstore=bluestore
+      module: rados_prep.py
+      abort-on-fail: true
+      config:
+        verify-crimson-osds: true
+        expected_osd_type: crimson
+        expected_objectstore: bluestore
+
+  - test:
+      name: MDS Service deployment with spec
+      desc: Create cephfs volume and deploy MDS
+      module: test_cephadm.py
+      polarion-id: CEPH-83574728
+      abort-on-fail: true
+      config:
+        steps:
+          - config:
+              command: shell
+              args:
+                - ceph
+                - fs
+                - volume
+                - create
+                - cephfs
+          - config:
+              command: apply_spec
+              service: orch
+              validate-spec-services: true
+              specs:
+                - service_type: mds
+                  service_id: cephfs
+                  placement:
+                    label: mds
+          - config:
+              command: shell
+              args:
+                - ceph
+                - fs
+                - set
+                - cephfs
+                - max_mds
+                - "1"
+
+  - test:
+      name: Enable logging to file
+      module: rados_prep.py
+      config:
+        log_to_file: true
+      desc: Enable daemon file logging for crash triage
+
+  # ---------------------------------------------------------------------------
+  # CephFS FUSE / libcephfs regression (Wave A + guarded Wave B)
+  # Executor MUST pass: --custom-config cephfs_client_backends=fuse
+  # Kernel / NFS / mirror / SMB excluded (epic out of scope)
+  # abort-on-fail: false for content so one failure does not abort the matrix
+  # ---------------------------------------------------------------------------
+
+  # --- Wave A (mountless / FUSE-oriented; no kernel_mount) ---
+  - test:
+      name: cephfs default values for mds
+      desc: Deploy/verify MDS default values using cephadm on Crimson
+      module: mds_default_values.py
+      polarion-id: CEPH-83574284
+      abort-on-fail: false
+
+  - test:
+      name: Increase and Decrease of MDS
+      desc: Increase and decrease MDS count under CephFS IO path on Crimson
+      module: mds_inc_dec.py
+      polarion-id: CEPH-83574286
+      abort-on-fail: false
+
+  - test:
+      name: Standby-replay MDS
+      desc: Standby-replay MDS validation on Crimson
+      module: stand_by_replay_mds.py
+      polarion-id: CEPH-83573269
+      abort-on-fail: false
+
+  - test:
+      name: cephfs_volume_management
+      desc: CephFS volume management sanity on Crimson
+      module: cephfs_volume_management.py
+      polarion-id: CEPH-83573446
+      abort-on-fail: false
+
+  - test:
+      name: cephfs_snapshot_management
+      desc: CephFS snapshot management sanity (FUSE) on Crimson
+      module: cephfs_snapshot_management.py
+      polarion-id: CEPH-83573259
+      abort-on-fail: false
+
+  - test:
+      name: multifs flag
+      desc: Tests the multifs flag functionality
+      module: multifs.multifs_flag.py
+      polarion-id: CEPH-83573878
+      abort-on-fail: false
+
+  - test:
+      name: multifs same pool
+      desc: Multiple filesystems sharing the same pool
+      module: multifs.multifs_same_pool.py
+      polarion-id: CEPH-83573873
+      abort-on-fail: false
+
+  - test:
+      name: multifs default values
+      desc: Creation of multiple file systems with different MDS daemons
+      module: multifs.multifs_default_values.py
+      polarion-id: CEPH-83573870
+      abort-on-fail: false
+
+  - test:
+      name: multifs fuse mounts
+      desc: Multifs reboot with fstab fuse mounts
+      module: multifs.multifs_fusemounts.py
+      polarion-id: CEPH-83573871
+      abort-on-fail: false
+
+  - test:
+      name: multifs multiplefs
+      desc: Creation of multiple file systems
+      module: multifs.multifs_multiplefs.py
+      polarion-id: CEPH-83573867
+      abort-on-fail: false
+
+  - test:
+      name: Validate MDS metadata
+      desc: Validate details of all MDS servers via ceph mds metadata
+      module: cephfs_bugs.validate_mds_metadata.py
+      polarion-id: CEPH-83583721
+      abort-on-fail: false
+
+  - test:
+      name: MDS cache oversized warning counter
+      desc: Validate mds_cache_oversized_warning_counter
+      module: cephfs_bugs.test_mds_cache_oversized_warning_counter.py
+      polarion-id: CEPH-83594160
+      abort-on-fail: false
+
+  - test:
+      name: vol mgmt test volume
+      desc: Volume management CLI — test volume operations
+      module: cephfs_vol_management.cephfs_vol_mgmt_test_volume.py
+      abort-on-fail: false
+
+  - test:
+      name: vol mgmt volume permissions
+      desc: Volume management CLI — volume permissions
+      module: cephfs_vol_management.cephfs_vol_mgmt_volume_permissions.py
+      abort-on-fail: false
+
+  - test:
+      name: vol mgmt non exist subvolume
+      desc: Volume management CLI — non-existent subvolume handling
+      module: cephfs_vol_management.cephfs_vol_mgmt_non_exist_subvolume.py
+      abort-on-fail: false
+
+  - test:
+      name: vol mgmt create with exist name
+      desc: Volume management CLI — create component with existing name
+      module: cephfs_vol_management.cephfs_vol_mgmt_create_vol_component_exist_name.py
+      abort-on-fail: false
+
+  # --- Wave B (dual-mount tests with cephfs_client_backends guards) ---
+  - test:
+      name: cephfs basics
+      desc: CephFS basic FUSE IO (kernel gated via cephfs_client_backends)
+      module: cephfs_basic_tests.py
+      polarion-id: CEPH-11293
+      abort-on-fail: false
+
+  - test:
+      name: cephfs_tier1_ops
+      desc: CephFS tier-1 ops on FUSE (kernel gated via cephfs_client_backends)
+      module: cephfs_tier1_ops.py
+      polarion-id: CEPH-83573447
+      abort-on-fail: false
+
+  - test:
+      name: MDS service add-removal
+      desc: MDS add/remove under client IO (FUSE-capable)
+      module: mds_rm_add.py
+      polarion-id: CEPH-11259
+      abort-on-fail: false
+
+  - test:
+      name: MON service add-removal
+      desc: MON add/remove under client IO (FUSE-capable)
+      module: mon_rm_add.py
+      polarion-id: CEPH-11345
+      abort-on-fail: false
+
+  - test:
+      name: Files quota
+      desc: quota.max_files validation on FUSE (kernel gated)
+      module: quota.quota_files.py
+      polarion-id: CEPH-83573399
+      abort-on-fail: false
+
+  - test:
+      name: Basic bash commands on mounts
+      desc: Basic bash cmds on FUSE mounts (kernel/NFS gated)
+      module: clients.fs_basic_bash_cmds.py
+      polarion-id: CEPH-11300
+      abort-on-fail: false
+
+  - test:
+      name: Smallfile IO multi-client
+      desc: Smallfile ops across clients (kernel remapped to FUSE when fuse-only)
+      module: clients.smallfiles_with_different_operations.py
+      polarion-id: CEPH-10625
+      abort-on-fail: false
+
+  - test:
+      name: Multiclient IO same directory
+      desc: Concurrent IO on same dir from multiple clients (FUSE-capable)
+      module: clients.multiclients_io_on_same_directory.py
+      polarion-id: CEPH-11224
+      abort-on-fail: false

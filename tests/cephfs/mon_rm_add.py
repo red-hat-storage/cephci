@@ -82,6 +82,11 @@ def mon_rm_add(fs_util, mons, client, fs_name="cephfs"):
 
 
 def run(ceph_cluster, get_fs_info=None, **kw):
+    kernel_mounted = False
+    fuse_mounted = False
+    client1 = None
+    kernel_mount_dir = None
+    fuse_mount_dir = None
     try:
         """
         CEPH-11345 - MON node/service add and removal test, with client IO
@@ -103,7 +108,9 @@ def run(ceph_cluster, get_fs_info=None, **kw):
         log.info("Running cephfs %s test case" % (tc))
 
         test_data = kw.get("test_data")
+        config = kw.get("config")
         fs_util = FsUtils(ceph_cluster, test_data=test_data)
+        backends = FsUtils.get_client_backends(test_data, config)
         erasure = (
             FsUtils.get_custom_config_value(test_data, "erasure")
             if test_data
@@ -124,35 +131,41 @@ def run(ceph_cluster, get_fs_info=None, **kw):
         fuse_mount_dir = f"/mnt/fuse_{mount_dir}"
         mon_node_ip = fs_util.get_mon_node_ips()
         mon_node_ip = ",".join(mon_node_ip)
-        fs_util.kernel_mount(
-            [client1],
-            kernel_mount_dir,
-            mon_node_ip,
-            new_client_hostname="admin",
-            extra_params=f",fs={fs_name}",
-        )
-        fs_util.fuse_mount(
-            [client1],
-            fuse_mount_dir,
-            new_client_hostname="admin",
-            extra_params=f" --client_fs {fs_name}",
-        )
+        if "kernel" in backends:
+            fs_util.kernel_mount(
+                [client1],
+                kernel_mount_dir,
+                mon_node_ip,
+                new_client_hostname="admin",
+                extra_params=f",fs={fs_name}",
+            )
+            kernel_mounted = True
+        if "fuse" in backends:
+            fs_util.fuse_mount(
+                [client1],
+                fuse_mount_dir,
+                new_client_hostname="admin",
+                extra_params=f" --client_fs {fs_name}",
+            )
+            fuse_mounted = True
         with parallel() as p:
             p.spawn(mon_rm_add, fs_util, mons, client1)
-            p.spawn(
-                start_io_time,
-                fs_util,
-                client1,
-                kernel_mount_dir + "/kernel_1",
-                timeout=0,
-            )
-            p.spawn(
-                start_io_time,
-                fs_util,
-                client1,
-                fuse_mount_dir + "/fuse_1",
-                timeout=0,
-            )
+            if kernel_mounted:
+                p.spawn(
+                    start_io_time,
+                    fs_util,
+                    client1,
+                    kernel_mount_dir + "/kernel_1",
+                    timeout=0,
+                )
+            if fuse_mounted:
+                p.spawn(
+                    start_io_time,
+                    fs_util,
+                    client1,
+                    fuse_mount_dir + "/fuse_1",
+                    timeout=0,
+                )
         return 0
 
     except Exception as e:
@@ -160,32 +173,34 @@ def run(ceph_cluster, get_fs_info=None, **kw):
         log.error(traceback.format_exc())
         return 1
     finally:
-        try:
-            client1.exec_command(sudo=True, cmd=f"rm -rf {kernel_mount_dir}/*")
-        except Exception as e:
-            log.warning(f"Failed to delete contents of {kernel_mount_dir}: {e}")
+        if kernel_mounted:
+            try:
+                client1.exec_command(sudo=True, cmd=f"rm -rf {kernel_mount_dir}/*")
+            except Exception as e:
+                log.warning(f"Failed to delete contents of {kernel_mount_dir}: {e}")
 
-        try:
-            client1.exec_command(sudo=True, cmd=f"umount {kernel_mount_dir}")
-        except Exception as e:
-            log.warning(f"Failed to unmount {kernel_mount_dir}: {e}")
+            try:
+                client1.exec_command(sudo=True, cmd=f"umount {kernel_mount_dir}")
+            except Exception as e:
+                log.warning(f"Failed to unmount {kernel_mount_dir}: {e}")
 
-        try:
-            client1.exec_command(sudo=True, cmd=f"rm -rf {kernel_mount_dir}/")
-        except Exception as e:
-            log.warning(f"Failed to remove {kernel_mount_dir}: {e}")
+            try:
+                client1.exec_command(sudo=True, cmd=f"rm -rf {kernel_mount_dir}/")
+            except Exception as e:
+                log.warning(f"Failed to remove {kernel_mount_dir}: {e}")
 
-        try:
-            client1.exec_command(sudo=True, cmd=f"rm -rf {fuse_mount_dir}/*")
-        except Exception as e:
-            log.warning(f"Failed to delete contents of {fuse_mount_dir}: {e}")
+        if fuse_mounted:
+            try:
+                client1.exec_command(sudo=True, cmd=f"rm -rf {fuse_mount_dir}/*")
+            except Exception as e:
+                log.warning(f"Failed to delete contents of {fuse_mount_dir}: {e}")
 
-        try:
-            client1.exec_command(sudo=True, cmd=f"umount -f {fuse_mount_dir}")
-        except Exception as e:
-            log.warning(f"Failed to unmount {fuse_mount_dir}: {e}")
+            try:
+                client1.exec_command(sudo=True, cmd=f"umount -f {fuse_mount_dir}")
+            except Exception as e:
+                log.warning(f"Failed to unmount {fuse_mount_dir}: {e}")
 
-        try:
-            client1.exec_command(sudo=True, cmd=f"rm -rf {fuse_mount_dir}/")
-        except Exception as e:
-            log.warning(f"Failed to remove {fuse_mount_dir}: {e}")
+            try:
+                client1.exec_command(sudo=True, cmd=f"rm -rf {fuse_mount_dir}/")
+            except Exception as e:
+                log.warning(f"Failed to remove {fuse_mount_dir}: {e}")

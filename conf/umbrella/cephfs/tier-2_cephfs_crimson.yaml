@@ -1,0 +1,75 @@
+# Conf for Crimson OSD + CephFS deployment (Umbrella)
+#
+# Crimson CPU guidance:
+#   (OSDs_per_host * crimson_cpu_num) < nproc
+# On typical lab VMs with crimson_cpu_num=1, use 1 OSD volume per OSD host.
+#
+# Suites:
+#   - suites/umbrella/cephfs/tier-2_cephfs_crimson_bluestore.yaml
+#   - suites/umbrella/cephfs/tier-2_cephfs_crimson_seastore.yaml
+# Doc: https://docs.ceph.com/en/latest/crimson/crimson/
+#
+# Layout:
+#   - installer/mon/mgr
+#   - 3 OSD hosts (1 vol each)
+#   - MDS on node4/5/6
+#   - 4 CephFS clients: node7–node10 (FUSE / libcephfs path)
+#   - Kernel / NFS / mirror omitted (epic out of scope)
+#
+# Executor: pass --custom-config cephfs_client_backends=fuse
+globals:
+  - ceph-cluster:
+      name: ceph
+
+      node1:
+        role:
+          - _admin
+          - mon
+          - mgr
+          - installer
+
+      node2:
+        role:
+          - mon
+          - mgr
+          - osd
+        no-of-volumes: 1
+        disk-size: 30
+
+      node3:
+        role:
+          - osd
+          - mon
+        no-of-volumes: 1
+        disk-size: 30
+
+      node4:
+        role:
+          - mds
+
+      node5:
+        role:
+          - osd
+          - mds
+        no-of-volumes: 1
+        disk-size: 30
+
+      node6:
+        role:
+          - mds
+
+      node7:
+        role:
+          - client
+
+      node8:
+        role:
+          - client
+
+      node9:
+        role:
+          - client
+
+      node10:
+        role:
+          - client

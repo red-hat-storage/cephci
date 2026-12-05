@@ -38,15 +38,22 @@ def run(ceph_cluster, **kw):
     6. Create a directory inside fuse mount and set file attribute and verify
     7. Create a directory inside kernel mount and set file attribute and verify
     """
+    root_folder_fuse_mount = None
+    root_folder_kernel_mount = None
+    fuse_mounting_dir_1 = None
+    kernel_mounting_dir_1 = None
+    subvolume_list = []
+    subvolumegroup_list = []
     try:
         test_data = kw.get("test_data")
+        config = kw.get("config")
         fs_util = FsUtils(ceph_cluster, test_data=test_data)
+        backends = FsUtils.get_client_backends(test_data, config)
         erasure = (
             FsUtils.get_custom_config_value(test_data, "erasure")
             if test_data
             else False
         )
-        config = kw.get("config")
         clients = ceph_cluster.get_ceph_objects("client")
         build = config.get("build", config.get("rhbuild"))
         fs_util.prepare_clients(clients, build)
@@ -68,55 +75,57 @@ def run(ceph_cluster, **kw):
             fs_util.create_fs(client1, default_fs)
 
         log.info("Cheking the file quota on root directory")
-        root_folder_fuse_mount = f"/mnt/cephfs_fuse{mounting_dir}_2/"
-        fs_util.fuse_mount(
-            [clients[0]],
-            root_folder_fuse_mount,
-            extra_params=f" --client_fs {default_fs}",
-        )
-
-        clients[0].exec_command(
-            sudo=True,
-            cmd=f"rm -rf {root_folder_fuse_mount}*;mkdir {root_folder_fuse_mount}test_fuse;",
-            timeout=900,
-        )
-        fs_util.set_quota_attrs(
-            clients[0], 20, 10000000, f"{root_folder_fuse_mount}test_fuse"
-        )
-        quota_attrs = fs_util.get_quota_attrs(
-            clients[0], f"{root_folder_fuse_mount}test_fuse"
-        )
-        fs_util.file_quota_test(
-            clients[0], f"{root_folder_fuse_mount}test_fuse", quota_attrs
-        )
-        log.info("Setting Back the file quota to 0 on root directory ")
-        fs_util.set_quota_attrs(
-            clients[0], "0", 10000000, f"{root_folder_fuse_mount}test_fuse"
-        )
-
-        root_folder_kernel_mount = f"/mnt/cephfs_kernel{mounting_dir}_2/"
         mon_node_ips = fs_util.get_mon_node_ips()
-        fs_util.kernel_mount(
-            [clients[0]], root_folder_kernel_mount, ",".join(mon_node_ips)
-        )
-        clients[0].exec_command(
-            sudo=True,
-            cmd=f"rm -rf {root_folder_kernel_mount}*;mkdir {root_folder_kernel_mount}test_kernel",
-            timeout=600,
-        )
-        fs_util.set_quota_attrs(
-            clients[0], 20, 10000000, f"{root_folder_kernel_mount}test_kernel"
-        )
-        quota_attrs = fs_util.get_quota_attrs(
-            clients[0], f"{root_folder_kernel_mount}test_kernel"
-        )
-        fs_util.file_quota_test(
-            clients[0], f"{root_folder_kernel_mount}test_kernel", quota_attrs
-        )
-        log.info("Setting Back the file quota to 0 on root directory ")
-        fs_util.set_quota_attrs(
-            clients[0], "0", 10000000, f"{root_folder_kernel_mount}test_kernel"
-        )
+        if "fuse" in backends:
+            root_folder_fuse_mount = f"/mnt/cephfs_fuse{mounting_dir}_2/"
+            fs_util.fuse_mount(
+                [clients[0]],
+                root_folder_fuse_mount,
+                extra_params=f" --client_fs {default_fs}",
+            )
+
+            clients[0].exec_command(
+                sudo=True,
+                cmd=f"rm -rf {root_folder_fuse_mount}*;mkdir {root_folder_fuse_mount}test_fuse;",
+                timeout=900,
+            )
+            fs_util.set_quota_attrs(
+                clients[0], 20, 10000000, f"{root_folder_fuse_mount}test_fuse"
+            )
+            quota_attrs = fs_util.get_quota_attrs(
+                clients[0], f"{root_folder_fuse_mount}test_fuse"
+            )
+            fs_util.file_quota_test(
+                clients[0], f"{root_folder_fuse_mount}test_fuse", quota_attrs
+            )
+            log.info("Setting Back the file quota to 0 on root directory ")
+            fs_util.set_quota_attrs(
+                clients[0], "0", 10000000, f"{root_folder_fuse_mount}test_fuse"
+            )
+
+        if "kernel" in backends:
+            root_folder_kernel_mount = f"/mnt/cephfs_kernel{mounting_dir}_2/"
+            fs_util.kernel_mount(
+                [clients[0]], root_folder_kernel_mount, ",".join(mon_node_ips)
+            )
+            clients[0].exec_command(
+                sudo=True,
+                cmd=f"rm -rf {root_folder_kernel_mount}*;mkdir {root_folder_kernel_mount}test_kernel",
+                timeout=600,
+            )
+            fs_util.set_quota_attrs(
+                clients[0], 20, 10000000, f"{root_folder_kernel_mount}test_kernel"
+            )
+            quota_attrs = fs_util.get_quota_attrs(
+                clients[0], f"{root_folder_kernel_mount}test_kernel"
+            )
+            fs_util.file_quota_test(
+                clients[0], f"{root_folder_kernel_mount}test_kernel", quota_attrs
+            )
+            log.info("Setting Back the file quota to 0 on root directory ")
+            fs_util.set_quota_attrs(
+                clients[0], "0", 10000000, f"{root_folder_kernel_mount}test_kernel"
+            )
 
         subvolumegroup_list = [
             {"vol_name": default_fs, "group_name": "subvolgroup_quota_file_limit_1"},
@@ -140,67 +149,69 @@ def run(ceph_cluster, **kw):
         for subvolume in subvolume_list:
             fs_util.create_subvolume(clients[0], **subvolume)
 
-        kernel_mounting_dir_1 = f"/mnt/cephfs_kernel{mounting_dir}_1/"
-        log.info("Get the path of sub volume")
-        subvol_path, rc = clients[0].exec_command(
-            sudo=True,
-            cmd=f"ceph fs subvolume getpath {default_fs} subvol_file_kernel subvolgroup_quota_file_limit_1",
-        )
-        fs_util.kernel_mount(
-            [clients[0]],
-            kernel_mounting_dir_1,
-            ",".join(mon_node_ips),
-            sub_dir=f"{subvol_path.strip()}",
-            extra_params=f",fs={default_fs}",
-        )
+        if "kernel" in backends:
+            kernel_mounting_dir_1 = f"/mnt/cephfs_kernel{mounting_dir}_1/"
+            log.info("Get the path of sub volume")
+            subvol_path, rc = clients[0].exec_command(
+                sudo=True,
+                cmd=f"ceph fs subvolume getpath {default_fs} subvol_file_kernel subvolgroup_quota_file_limit_1",
+            )
+            fs_util.kernel_mount(
+                [clients[0]],
+                kernel_mounting_dir_1,
+                ",".join(mon_node_ips),
+                sub_dir=f"{subvol_path.strip()}",
+                extra_params=f",fs={default_fs}",
+            )
+            fs_util.set_quota_attrs(clients[0], 200, 10000000, kernel_mounting_dir_1)
+            quota_attrs = fs_util.get_quota_attrs(clients[0], kernel_mounting_dir_1)
+            fs_util.file_quota_test(clients[0], kernel_mounting_dir_1, quota_attrs)
+            fs_util.set_quota_attrs(clients[0], 100, 10000000, kernel_mounting_dir_1)
+            quota_attrs = fs_util.get_quota_attrs(clients[0], kernel_mounting_dir_1)
+            fs_util.file_quota_test(clients[0], kernel_mounting_dir_1, quota_attrs)
+            clients[0].exec_command(
+                sudo=True,
+                cmd=f"cd {kernel_mounting_dir_1};rm -rf *;mkdir test;",
+                timeout=600,
+            )
+            fs_util.set_quota_attrs(
+                clients[0], 30, 10000000, f"{kernel_mounting_dir_1}/test"
+            )
+            quota_attrs = fs_util.get_quota_attrs(
+                clients[0], f"{kernel_mounting_dir_1}/test"
+            )
+            fs_util.file_quota_test(
+                clients[0], f"{kernel_mounting_dir_1}/test", quota_attrs
+            )
 
-        subvol_path, rc = clients[0].exec_command(
-            sudo=True,
-            cmd=f"ceph fs subvolume getpath {default_fs} subvol_file_fuse subvolgroup_quota_file_limit_1",
-        )
-        fuse_mounting_dir_1 = f"/mnt/cephfs_fuse{mounting_dir}_1/"
-
-        fs_util.fuse_mount(
-            [clients[0]],
-            fuse_mounting_dir_1,
-            extra_params=f" -r {subvol_path.strip()} --client_fs {default_fs}",
-        )
-
-        fs_util.set_quota_attrs(clients[0], 200, 10000000, kernel_mounting_dir_1)
-        quota_attrs = fs_util.get_quota_attrs(clients[0], kernel_mounting_dir_1)
-        fs_util.file_quota_test(clients[0], kernel_mounting_dir_1, quota_attrs)
-
-        fs_util.set_quota_attrs(clients[0], 100, 10000000, fuse_mounting_dir_1)
-        quota_attrs = fs_util.get_quota_attrs(clients[0], fuse_mounting_dir_1)
-        fs_util.file_quota_test(clients[0], fuse_mounting_dir_1, quota_attrs)
-
-        fs_util.set_quota_attrs(clients[0], 100, 10000000, kernel_mounting_dir_1)
-        quota_attrs = fs_util.get_quota_attrs(clients[0], kernel_mounting_dir_1)
-        fs_util.file_quota_test(clients[0], kernel_mounting_dir_1, quota_attrs)
-
-        clients[0].exec_command(
-            sudo=True,
-            cmd=f"cd {fuse_mounting_dir_1};rm -rf *;mkdir test;",
-            timeout=600,
-        )
-        fs_util.set_quota_attrs(clients[0], 30, 10000000, f"{fuse_mounting_dir_1}/test")
-        quota_attrs = fs_util.get_quota_attrs(clients[0], f"{fuse_mounting_dir_1}/test")
-        fs_util.file_quota_test(clients[0], f"{fuse_mounting_dir_1}/test", quota_attrs)
-
-        clients[0].exec_command(
-            sudo=True,
-            cmd=f"cd {kernel_mounting_dir_1};rm -rf *;mkdir test;",
-            timeout=600,
-        )
-        fs_util.set_quota_attrs(
-            clients[0], 30, 10000000, f"{kernel_mounting_dir_1}/test"
-        )
-        quota_attrs = fs_util.get_quota_attrs(
-            clients[0], f"{kernel_mounting_dir_1}/test"
-        )
-        fs_util.file_quota_test(
-            clients[0], f"{kernel_mounting_dir_1}/test", quota_attrs
-        )
+        if "fuse" in backends:
+            subvol_path, rc = clients[0].exec_command(
+                sudo=True,
+                cmd=f"ceph fs subvolume getpath {default_fs} subvol_file_fuse subvolgroup_quota_file_limit_1",
+            )
+            fuse_mounting_dir_1 = f"/mnt/cephfs_fuse{mounting_dir}_1/"
+            fs_util.fuse_mount(
+                [clients[0]],
+                fuse_mounting_dir_1,
+                extra_params=f" -r {subvol_path.strip()} --client_fs {default_fs}",
+            )
+            fs_util.set_quota_attrs(clients[0], 100, 10000000, fuse_mounting_dir_1)
+            quota_attrs = fs_util.get_quota_attrs(clients[0], fuse_mounting_dir_1)
+            fs_util.file_quota_test(clients[0], fuse_mounting_dir_1, quota_attrs)
+            clients[0].exec_command(
+                sudo=True,
+                cmd=f"cd {fuse_mounting_dir_1};rm -rf *;mkdir test;",
+                timeout=600,
+            )
+            fs_util.set_quota_attrs(
+                clients[0], 30, 10000000, f"{fuse_mounting_dir_1}/test"
+            )
+            quota_attrs = fs_util.get_quota_attrs(
+                clients[0], f"{fuse_mounting_dir_1}/test"
+            )
+            fs_util.file_quota_test(
+                clients[0], f"{fuse_mounting_dir_1}/test", quota_attrs
+            )
 
         return 0
     except Exception as e:
@@ -211,13 +222,14 @@ def run(ceph_cluster, **kw):
     finally:
         log.info("Clean Up in progess")
         try:
-            # Unmount and cleanup all mount directories
             for mount_dir in [
                 root_folder_fuse_mount,
                 root_folder_kernel_mount,
                 fuse_mounting_dir_1,
                 kernel_mounting_dir_1,
             ]:
+                if not mount_dir:
+                    continue
                 try:
                     log.info(f"Unmounting and removing mount directory: {mount_dir}")
                     clients[0].exec_command(sudo=True, cmd=f"umount -l {mount_dir}")
@@ -226,7 +238,7 @@ def run(ceph_cluster, **kw):
                     log.error(
                         f"Error during unmounting/removing {mount_dir}: {umount_err}"
                     )
-            if "5" in build:
+            if "5" in build and root_folder_fuse_mount:
                 fs_util.set_quota_attrs(clients[0], "0", "0", root_folder_fuse_mount)
             for subvolume in subvolume_list:
                 fs_util.remove_subvolume(client1, **subvolume)
