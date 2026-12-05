@@ -1,0 +1,57 @@
+# Example inventory emitted by `create` (runs/<run-id>/inventory.yaml).
+#
+# This file is an output, not an input: it is written by
+#
+#   python -m v2.provision --profile example --sut v2/examples/sut-ceph.yaml create
+#
+# and consumed by `delete` and by downstream deploy/test phases. Shown here
+# so consumers know its shape. Values are illustrative.
+
+run-id: k3x9qmzr
+provider: cloud-ibm
+profile: example
+sut: v2/examples/sut-ceph.yaml
+created-at: "2026-11-28T10:15:03+00:00"
+ssh:
+  user: cephuser
+  private-key: ~/.ssh/id_rsa
+nodes:
+  - name: k3x9qmzr-ceph-osds-00
+    id: 0787-xxxxxxxx-xxxx-xxxx
+    group: osds
+    cluster: ceph            # cluster/parent name, when the section uses one
+    roles:
+      - osd
+    zone: eu-de-1
+    hostname: k3x9qmzr-ceph-osds-00.qe.ceph.lab
+    ip: 10.10.10.5
+    public_ip: 52.118.x.x    # when applicable; null otherwise
+    image: rhel-102-server-amd64-kvm
+    networks:
+      - sn-example-eu-de-1
+    volumes:
+      - id: r014-xxxxxxxx-xxxx-xxxx
+        name: k3x9qmzr-ceph-osds-00-data-0
+        size: 30Gi
+        type: data           # boot | data
+  - name: k3x9qmzr-default-00
+    id: 0787-yyyyyyyy-yyyy-yyyy
+    group: default
+    cluster: null
+    roles:
+      - ceph-client
+    zone: eu-de-2
+    hostname: k3x9qmzr-default-00.qe.ceph.lab
+    ip: 10.10.10.20
+    public_ip: null
+    image: rhel-102-server-amd64-kvm
+    networks:
+      - sn-example-eu-de-2
+    volumes: []
+dns:
+  - record: k3x9qmzr-ceph-osds-00.qe.ceph.lab
+    type: A
+    zone: qe.ceph.lab
+  - record: k3x9qmzr-default-00.qe.ceph.lab
+    type: A
+    zone: qe.ceph.lab
