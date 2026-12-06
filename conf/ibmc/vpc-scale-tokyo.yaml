@@ -5,7 +5,9 @@
 # a `location` matching one of the zones above get datacenter affinity:
 # they are placed in that zone and their NIC subnet is picked from
 # subnet_catalog[zone]["ceph"], rotating round-robin across the racks so
-# large fleets spread across the zone's subnets.
+# large fleets spread across the zone's subnets. Locations may be given as
+# canonical labels (zone-1/2/3, resolved via zone_aliases below) so the
+# cluster conf stays environment-agnostic.
 #
 # Subnets already created, for zone N in {1,2,3} and rack M in {1,2,3}:
 #   sn-jp-tok-N-rack-M-ceph
@@ -21,6 +23,12 @@ datacenters:
   - jp-tok-1
   - jp-tok-2
   - jp-tok-3
+# Canonical zone labels for environment-agnostic cluster confs: a node's
+# `location: {ibmc: zone-N}` resolves to the datacenter mapped here.
+zone_aliases:
+  zone-1: jp-tok-1
+  zone-2: jp-tok-2
+  zone-3: jp-tok-3
 dns_zone_name: "qe.ceph.lab"
 networks:
   jp-tok-1: sn-jp-tok-1-rack-1-ceph

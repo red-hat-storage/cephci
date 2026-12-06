@@ -398,32 +398,41 @@ def create_ibmc_ceph_nodes(
                 node_params = params.copy()
                 node_params["role"] = RolesContainer(node_dict.get("role"))
                 node_params["id"] = node_dict.get("id") or node
-                node_params["location"] = node_dict.get("location")
+                node_location = node_dict.get("location")
+                if isinstance(node_location, dict):
+                    # environment-agnostic conf: per-cloud location mapping,
+                    # e.g. `location: {ibmc: zone-1, openstack: dc-a}`
+                    node_location = node_location.get("ibmc")
+                node_params["location"] = node_location
 
-                # Datacenter affinity: a node with a `location` matching a
-                # datacenter of the target VPC is placed in that zone, on one
-                # of the zone's subnets (round-robin across the subnet_catalog
-                # racks to spread the fleet). Nodes without a `location` keep
-                # the historical single-zone placement of the run.
-                if node_params["location"]:
-                    node_location = node_params["location"]
+                # Datacenter affinity: a node with a `location` is placed in
+                # the datacenter it resolves to -- either a datacenter name
+                # directly, or a canonical zone label (``zone-N``) mapped by
+                # the VPC conf's `zone_aliases` so cluster confs stay
+                # environment-agnostic. The node lands on one of the zone's
+                # subnets (round-robin across the subnet_catalog racks to
+                # spread the fleet). Nodes without a `location` keep the
+                # historical single-zone placement of the run.
+                if node_location:
                     available = platform.get("available_datacenters") or []
-                    if node_location not in available:
+                    aliases = platform.get("zone_aliases") or {}
+                    datacenter = aliases.get(node_location, node_location)
+                    if datacenter not in available:
                         raise NodeError(
-                            f"{node} has location '{node_location}' which is not a"
-                            f" datacenter of the target VPC"
+                            f"{node} has location '{node_location}' which does"
+                            f" not resolve to a datacenter of the target VPC"
                             f" ({', '.join(available)})."
                         )
-                    subnets = get_ibmc_datacenter_subnets(platform, node_location)
+                    subnets = get_ibmc_datacenter_subnets(platform, datacenter)
                     if not subnets:
                         raise NodeError(
-                            f"No subnet found for datacenter '{node_location}'"
+                            f"No subnet found for datacenter '{datacenter}'"
                             f" while placing {node}."
                         )
-                    node_params["zone_id_model_name"] = node_location
+                    node_params["zone_id_model_name"] = datacenter
                     node_params["network_name"] = subnets[node_count % len(subnets)]
                     log.info(
-                        f"{node}: datacenter affinity to {node_location}"
+                        f"{node}: datacenter affinity to {datacenter}"
                         f" on subnet {node_params['network_name']}"
                     )
 

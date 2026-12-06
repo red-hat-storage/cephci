@@ -24,6 +24,11 @@ PLATFORM = {
     "datacenters": "jp-tok-1",
     "networks": "sn-jp-tok-1-rack-1-ceph",
     "available_datacenters": ["jp-tok-1", "jp-tok-2", "jp-tok-3"],
+    "zone_aliases": {
+        "zone-1": "jp-tok-1",
+        "zone-2": "jp-tok-2",
+        "zone-3": "jp-tok-3",
+    },
     "networks_by_datacenter": {
         "jp-tok-1": "sn-jp-tok-1-rack-1-ceph",
         "jp-tok-2": "sn-jp-tok-2-rack-1-ceph",
@@ -108,6 +113,12 @@ class TestProcessIbmcCustomConfig:
         }
         # the catalog passes through untouched
         assert len(platform["subnet_catalog"]["jp-tok-3"]["ceph"]) == 3
+        # canonical zone labels resolve to the VPC's datacenters
+        assert platform["zone_aliases"] == {
+            "zone-1": "jp-tok-1",
+            "zone-2": "jp-tok-2",
+            "zone-3": "jp-tok-3",
+        }
 
 
 class TestGetIbmcDatacenterSubnets:
@@ -198,6 +209,49 @@ class TestCreateIbmcCephNodesAffinity:
                 {
                     "node1": {"role": ["mon"], "location": "jp-tok-1"},
                     "node2": {"role": ["osd"], "location": "jp-tok-9"},
+                }
+            )
+
+    def test_per_cloud_location_resolves_via_zone_aliases(self):
+        """`location: {ibmc: zone-N}` places per the VPC's zone_aliases."""
+        ceph_nodes = _create_nodes(
+            {
+                "node1": {"role": ["mon"]},  # no location -> default zone
+                "node2": {"role": ["osd"], "location": {"ibmc": "zone-2"}},
+                "node3": {"role": ["client"], "location": {"ibmc": "zone-3"}},
+            }
+        )
+
+        # the canonical label is kept as node metadata (tests can query it
+        # environment-agnostically) while placement uses the mapped datacenter
+        assert ceph_nodes["node2"]["location"] == "zone-2"
+        assert ceph_nodes["node2"]["zone_id_model_name"] == "jp-tok-2"
+        assert ceph_nodes["node2"]["network_name"] == "sn-jp-tok-2-rack-2-ceph"
+        assert ceph_nodes["node3"]["location"] == "zone-3"
+        assert ceph_nodes["node3"]["zone_id_model_name"] == "jp-tok-3"
+        assert ceph_nodes["node3"]["network_name"] == "sn-jp-tok-3-rack-3-ceph"
+
+    def test_per_cloud_location_without_ibmc_key(self):
+        """A location mapping for other clouds only must not place on ibmc."""
+        ceph_nodes = _create_nodes(
+            {
+                "node1": {"role": ["mon"], "location": {"openstack": "dc-a"}},
+                "node2": {"role": ["client"]},
+            }
+        )
+        # no ibmc placement information: default zone, no location metadata
+        for node in ("node1", "node2"):
+            assert ceph_nodes[node]["zone_id_model_name"] == "jp-tok-1"
+            assert ceph_nodes[node]["network_name"] == "sn-jp-tok-1-rack-1-ceph"
+        assert ceph_nodes["node1"]["location"] is None
+
+    def test_unknown_zone_alias_fails_fast(self):
+        """An alias the VPC conf does not define must not silently default."""
+        with pytest.raises(NodeError, match="zone-9"):
+            _create_nodes(
+                {
+                    "node1": {"role": ["mon"], "location": {"ibmc": "zone-1"}},
+                    "node2": {"role": ["osd"], "location": {"ibmc": "zone-9"}},
                 }
             )
 

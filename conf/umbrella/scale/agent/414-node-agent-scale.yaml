@@ -1,39 +1,44 @@
 # ==================================================================================
-# cephadm agent scale layout v4 — IBM Cloud (ibmc), VPC vpc-scale-tokyo.
+# cephadm agent scale layout — 414 nodes (historically "v4").
 #
-# Per-zone shape (zones jp-tok-1/2/3), 100 OSD hosts per zone:
+# Environment-agnostic: zones are referenced by canonical labels (zone-1/2/3)
+# which the ibmc VPC conf resolves to real datacenters via `zone_aliases`
+# (vpc-scale-tokyo: zone-1 -> jp-tok-1, zone-2 -> jp-tok-2, zone-3 -> jp-tok-3).
+# Deploy against any ibmc VPC with --custom-config ibmc_vpc=<name>; that VPC
+# conf must define zone_aliases and subnet_catalog entries for zone-1/2/3.
 #
-#   role      per zone   total   node range per zone
-#   mon-mgr       1         3    see below (node1 also bootstrap/_admin + monitoring)
+# Per-zone shape, 100 OSD hosts per zone:
+#
+#   role      per zone   total
+#   mon-mgr       1         3    node1 (zone-1) also bootstrap/_admin + monitoring
 #   osd        100      300    8 data volumes each -> 2400 OSDs
 #   mds-nfs      12        36    mds + nfs colocated
 #   rgw          15        45
 #   clients      10        30
 #
-# Zone blocks (location: drives VM placement per zone; also exposes the
-# grouping to tests via get_nodes_in_location):
-#   jp-tok-1: node1 mon-mgr | node2-node101 osd | node102-node113 mds-nfs | node114-node128 rgw | node129-node138 client
-#   jp-tok-2: node139 mon-mgr | node140-node239 osd | node240-node251 mds-nfs | node252-node266 rgw | node267-node276 client
-#   jp-tok-3: node277 mon-mgr | node278-node377 osd | node378-node389 mds-nfs | node390-node404 rgw | node405-node414 client
+# Zone blocks (location: {ibmc: zone-N} drives VM placement; also exposes
+# the grouping to tests via get_nodes_in_location):
+#   zone-1: node1 mon-mgr | node2-node101 osd | node102-node113 mds-nfs | node114-node128 rgw | node129-node138 client
+#   zone-2: node139 mon-mgr | node140-node239 osd | node240-node251 mds-nfs | node252-node266 rgw | node267-node276 client
+#   zone-3: node277 mon-mgr | node278-node377 osd | node378-node389 mds-nfs | node390-node404 rgw | node405-node414 client
 #
 # Totals: 414 nodes, 2400 OSD data volumes (15 GiB) + 414 boot volumes.
 # All-bx2-2x8 (as deployed): 828 vCPU; with mon-mgr/mds-nfs as cx2-4x16: 906 vCPU.
 #
-# Quota check (region jp-tok limits: 1600 vCPU, 6000 block volumes):
+# Quota check for vpc-scale-tokyo (region jp-tok: 1600 vCPU, 6000 volumes):
 #   vCPU : 828 (all bx2-2x8) / 906 (39x cx2-4x16) of 1600
 #   volumes: 2400 data + 414 boot = 2814 of 6000
 #
-# VPC: conf/ibmc/vpc-scale-tokyo.yaml (--custom-config ibmc_vpc=vpc-scale-tokyo)
 # Guest image comes from --inventory (ibm-rhel-9.8.yaml / ibm-rhel-10.2.yaml);
 # per-node image-name is omitted so it cannot override the inventory image.
 #
-# Suite (to be added): suites/umbrella/scale/agent/tier3-cephadm-agent-scale-v4.yaml
+# Suite (to be added): suites/umbrella/scale/agent/tier3-cephadm-agent-scale-414.yaml
 #
 # PLACEMENT (cephci ibmc provisioner, ceph/utils.py create_ibmc_ceph_nodes):
-#   - Datacenter affinity: every node here carries a `location` matching a
-#     VPC datacenter, so VMs are placed in their zone and attached to a
-#     subnet from subnet_catalog[zone]["ceph"], rotating round-robin across
-#     the zone's racks. Nodes without a `location` (none here) would use the
+#   - Datacenter affinity: every node here carries a `location` (canonical
+#     zone label), so VMs are placed in their zone and attached to a subnet
+#     from subnet_catalog[zone]["ceph"], rotating round-robin across the
+#     zone's racks. Nodes without a `location` (none here) would use the
 #     run's randomly picked datacenter, as before.
 #   - ONE vm profile per run (VPC conf `profile: bx2-2x8` or --custom-config
 #     ibmc_profile=...): the mon-mgr/mds-nfs nodes cannot be sized cx2-4x16
@@ -50,7 +55,7 @@ globals:
   - ceph-cluster:
       name: ceph
 
-      # ---- jp-tok-1: mon-mgr + 100 osd + 12 mds-nfs + 15 rgw + 10 clients ----
+      # ---- zone-1: mon-mgr + 100 osd + 12 mds-nfs + 15 rgw + 10 clients ----
       node1:
         role:
           - _admin
@@ -62,13 +67,15 @@ globals:
           - grafana
           - prometheus
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
       node2:
         role:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
         no-of-volumes: 8
         disk-size: 15
       node3:
@@ -76,7 +83,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
         no-of-volumes: 8
         disk-size: 15
       node4:
@@ -84,7 +92,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
         no-of-volumes: 8
         disk-size: 15
       node5:
@@ -92,7 +101,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
         no-of-volumes: 8
         disk-size: 15
       node6:
@@ -100,7 +110,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
         no-of-volumes: 8
         disk-size: 15
       node7:
@@ -108,7 +119,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
         no-of-volumes: 8
         disk-size: 15
       node8:
@@ -116,7 +128,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
         no-of-volumes: 8
         disk-size: 15
       node9:
@@ -124,7 +137,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
         no-of-volumes: 8
         disk-size: 15
       node10:
@@ -132,7 +146,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
         no-of-volumes: 8
         disk-size: 15
       node11:
@@ -140,7 +155,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
         no-of-volumes: 8
         disk-size: 15
       node12:
@@ -148,7 +164,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
         no-of-volumes: 8
         disk-size: 15
       node13:
@@ -156,7 +173,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
         no-of-volumes: 8
         disk-size: 15
       node14:
@@ -164,7 +182,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
         no-of-volumes: 8
         disk-size: 15
       node15:
@@ -172,7 +191,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
         no-of-volumes: 8
         disk-size: 15
       node16:
@@ -180,7 +200,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
         no-of-volumes: 8
         disk-size: 15
       node17:
@@ -188,7 +209,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
         no-of-volumes: 8
         disk-size: 15
       node18:
@@ -196,7 +218,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
         no-of-volumes: 8
         disk-size: 15
       node19:
@@ -204,7 +227,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
         no-of-volumes: 8
         disk-size: 15
       node20:
@@ -212,7 +236,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
         no-of-volumes: 8
         disk-size: 15
       node21:
@@ -220,7 +245,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
         no-of-volumes: 8
         disk-size: 15
       node22:
@@ -228,7 +254,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
         no-of-volumes: 8
         disk-size: 15
       node23:
@@ -236,7 +263,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
         no-of-volumes: 8
         disk-size: 15
       node24:
@@ -244,7 +272,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
         no-of-volumes: 8
         disk-size: 15
       node25:
@@ -252,7 +281,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
         no-of-volumes: 8
         disk-size: 15
       node26:
@@ -260,7 +290,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
         no-of-volumes: 8
         disk-size: 15
       node27:
@@ -268,7 +299,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
         no-of-volumes: 8
         disk-size: 15
       node28:
@@ -276,7 +308,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
         no-of-volumes: 8
         disk-size: 15
       node29:
@@ -284,7 +317,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
         no-of-volumes: 8
         disk-size: 15
       node30:
@@ -292,7 +326,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
         no-of-volumes: 8
         disk-size: 15
       node31:
@@ -300,7 +335,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
         no-of-volumes: 8
         disk-size: 15
       node32:
@@ -308,7 +344,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
         no-of-volumes: 8
         disk-size: 15
       node33:
@@ -316,7 +353,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
         no-of-volumes: 8
         disk-size: 15
       node34:
@@ -324,7 +362,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
         no-of-volumes: 8
         disk-size: 15
       node35:
@@ -332,7 +371,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
         no-of-volumes: 8
         disk-size: 15
       node36:
@@ -340,7 +380,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
         no-of-volumes: 8
         disk-size: 15
       node37:
@@ -348,7 +389,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
         no-of-volumes: 8
         disk-size: 15
       node38:
@@ -356,7 +398,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
         no-of-volumes: 8
         disk-size: 15
       node39:
@@ -364,7 +407,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
         no-of-volumes: 8
         disk-size: 15
       node40:
@@ -372,7 +416,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
         no-of-volumes: 8
         disk-size: 15
       node41:
@@ -380,7 +425,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
         no-of-volumes: 8
         disk-size: 15
       node42:
@@ -388,7 +434,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
         no-of-volumes: 8
         disk-size: 15
       node43:
@@ -396,7 +443,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
         no-of-volumes: 8
         disk-size: 15
       node44:
@@ -404,7 +452,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
         no-of-volumes: 8
         disk-size: 15
       node45:
@@ -412,7 +461,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
         no-of-volumes: 8
         disk-size: 15
       node46:
@@ -420,7 +470,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
         no-of-volumes: 8
         disk-size: 15
       node47:
@@ -428,7 +479,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
         no-of-volumes: 8
         disk-size: 15
       node48:
@@ -436,7 +488,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
         no-of-volumes: 8
         disk-size: 15
       node49:
@@ -444,7 +497,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
         no-of-volumes: 8
         disk-size: 15
       node50:
@@ -452,7 +506,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
         no-of-volumes: 8
         disk-size: 15
       node51:
@@ -460,7 +515,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
         no-of-volumes: 8
         disk-size: 15
       node52:
@@ -468,7 +524,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
         no-of-volumes: 8
         disk-size: 15
       node53:
@@ -476,7 +533,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
         no-of-volumes: 8
         disk-size: 15
       node54:
@@ -484,7 +542,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
         no-of-volumes: 8
         disk-size: 15
       node55:
@@ -492,7 +551,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
         no-of-volumes: 8
         disk-size: 15
       node56:
@@ -500,7 +560,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
         no-of-volumes: 8
         disk-size: 15
       node57:
@@ -508,7 +569,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
         no-of-volumes: 8
         disk-size: 15
       node58:
@@ -516,7 +578,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
         no-of-volumes: 8
         disk-size: 15
       node59:
@@ -524,7 +587,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
         no-of-volumes: 8
         disk-size: 15
       node60:
@@ -532,7 +596,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
         no-of-volumes: 8
         disk-size: 15
       node61:
@@ -540,7 +605,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
         no-of-volumes: 8
         disk-size: 15
       node62:
@@ -548,7 +614,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
         no-of-volumes: 8
         disk-size: 15
       node63:
@@ -556,7 +623,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
         no-of-volumes: 8
         disk-size: 15
       node64:
@@ -564,7 +632,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
         no-of-volumes: 8
         disk-size: 15
       node65:
@@ -572,7 +641,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
         no-of-volumes: 8
         disk-size: 15
       node66:
@@ -580,7 +650,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
         no-of-volumes: 8
         disk-size: 15
       node67:
@@ -588,7 +659,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
         no-of-volumes: 8
         disk-size: 15
       node68:
@@ -596,7 +668,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
         no-of-volumes: 8
         disk-size: 15
       node69:
@@ -604,7 +677,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
         no-of-volumes: 8
         disk-size: 15
       node70:
@@ -612,7 +686,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
         no-of-volumes: 8
         disk-size: 15
       node71:
@@ -620,7 +695,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
         no-of-volumes: 8
         disk-size: 15
       node72:
@@ -628,7 +704,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
         no-of-volumes: 8
         disk-size: 15
       node73:
@@ -636,7 +713,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
         no-of-volumes: 8
         disk-size: 15
       node74:
@@ -644,7 +722,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
         no-of-volumes: 8
         disk-size: 15
       node75:
@@ -652,7 +731,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
         no-of-volumes: 8
         disk-size: 15
       node76:
@@ -660,7 +740,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
         no-of-volumes: 8
         disk-size: 15
       node77:
@@ -668,7 +749,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
         no-of-volumes: 8
         disk-size: 15
       node78:
@@ -676,7 +758,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
         no-of-volumes: 8
         disk-size: 15
       node79:
@@ -684,7 +767,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
         no-of-volumes: 8
         disk-size: 15
       node80:
@@ -692,7 +776,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
         no-of-volumes: 8
         disk-size: 15
       node81:
@@ -700,7 +785,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
         no-of-volumes: 8
         disk-size: 15
       node82:
@@ -708,7 +794,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
         no-of-volumes: 8
         disk-size: 15
       node83:
@@ -716,7 +803,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
         no-of-volumes: 8
         disk-size: 15
       node84:
@@ -724,7 +812,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
         no-of-volumes: 8
         disk-size: 15
       node85:
@@ -732,7 +821,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
         no-of-volumes: 8
         disk-size: 15
       node86:
@@ -740,7 +830,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
         no-of-volumes: 8
         disk-size: 15
       node87:
@@ -748,7 +839,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
         no-of-volumes: 8
         disk-size: 15
       node88:
@@ -756,7 +848,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
         no-of-volumes: 8
         disk-size: 15
       node89:
@@ -764,7 +857,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
         no-of-volumes: 8
         disk-size: 15
       node90:
@@ -772,7 +866,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
         no-of-volumes: 8
         disk-size: 15
       node91:
@@ -780,7 +875,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
         no-of-volumes: 8
         disk-size: 15
       node92:
@@ -788,7 +884,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
         no-of-volumes: 8
         disk-size: 15
       node93:
@@ -796,7 +893,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
         no-of-volumes: 8
         disk-size: 15
       node94:
@@ -804,7 +902,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
         no-of-volumes: 8
         disk-size: 15
       node95:
@@ -812,7 +911,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
         no-of-volumes: 8
         disk-size: 15
       node96:
@@ -820,7 +920,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
         no-of-volumes: 8
         disk-size: 15
       node97:
@@ -828,7 +929,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
         no-of-volumes: 8
         disk-size: 15
       node98:
@@ -836,7 +938,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
         no-of-volumes: 8
         disk-size: 15
       node99:
@@ -844,7 +947,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
         no-of-volumes: 8
         disk-size: 15
       node100:
@@ -852,7 +956,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
         no-of-volumes: 8
         disk-size: 15
       node101:
@@ -860,7 +965,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
         no-of-volumes: 8
         disk-size: 15
       node102:
@@ -869,229 +975,268 @@ globals:
           - nfs
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
       node103:
         role:
           - mds
           - nfs
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
       node104:
         role:
           - mds
           - nfs
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
       node105:
         role:
           - mds
           - nfs
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
       node106:
         role:
           - mds
           - nfs
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
       node107:
         role:
           - mds
           - nfs
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
       node108:
         role:
           - mds
           - nfs
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
       node109:
         role:
           - mds
           - nfs
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
       node110:
         role:
           - mds
           - nfs
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
       node111:
         role:
           - mds
           - nfs
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
       node112:
         role:
           - mds
           - nfs
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
       node113:
         role:
           - mds
           - nfs
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
       node114:
         role:
           - rgw
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
       node115:
         role:
           - rgw
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
       node116:
         role:
           - rgw
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
       node117:
         role:
           - rgw
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
       node118:
         role:
           - rgw
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
       node119:
         role:
           - rgw
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
       node120:
         role:
           - rgw
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
       node121:
         role:
           - rgw
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
       node122:
         role:
           - rgw
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
       node123:
         role:
           - rgw
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
       node124:
         role:
           - rgw
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
       node125:
         role:
           - rgw
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
       node126:
         role:
           - rgw
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
       node127:
         role:
           - rgw
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
       node128:
         role:
           - rgw
           - node-exporter
           - crash
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
       node129:
         role:
           - client
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
       node130:
         role:
           - client
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
       node131:
         role:
           - client
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
       node132:
         role:
           - client
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
       node133:
         role:
           - client
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
       node134:
         role:
           - client
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
       node135:
         role:
           - client
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
       node136:
         role:
           - client
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
       node137:
         role:
           - client
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
       node138:
         role:
           - client
-        location: jp-tok-1
+        location:
+          ibmc: zone-1
 
-      # ---- jp-tok-2: mon-mgr + 100 osd + 12 mds-nfs + 15 rgw + 10 clients ----
+      # ---- zone-2: mon-mgr + 100 osd + 12 mds-nfs + 15 rgw + 10 clients ----
       node139:
         role:
           - mon
           - mgr
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
       node140:
         role:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
         no-of-volumes: 8
         disk-size: 15
       node141:
@@ -1099,7 +1244,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
         no-of-volumes: 8
         disk-size: 15
       node142:
@@ -1107,7 +1253,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
         no-of-volumes: 8
         disk-size: 15
       node143:
@@ -1115,7 +1262,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
         no-of-volumes: 8
         disk-size: 15
       node144:
@@ -1123,7 +1271,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
         no-of-volumes: 8
         disk-size: 15
       node145:
@@ -1131,7 +1280,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
         no-of-volumes: 8
         disk-size: 15
       node146:
@@ -1139,7 +1289,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
         no-of-volumes: 8
         disk-size: 15
       node147:
@@ -1147,7 +1298,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
         no-of-volumes: 8
         disk-size: 15
       node148:
@@ -1155,7 +1307,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
         no-of-volumes: 8
         disk-size: 15
       node149:
@@ -1163,7 +1316,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
         no-of-volumes: 8
         disk-size: 15
       node150:
@@ -1171,7 +1325,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
         no-of-volumes: 8
         disk-size: 15
       node151:
@@ -1179,7 +1334,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
         no-of-volumes: 8
         disk-size: 15
       node152:
@@ -1187,7 +1343,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
         no-of-volumes: 8
         disk-size: 15
       node153:
@@ -1195,7 +1352,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
         no-of-volumes: 8
         disk-size: 15
       node154:
@@ -1203,7 +1361,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
         no-of-volumes: 8
         disk-size: 15
       node155:
@@ -1211,7 +1370,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
         no-of-volumes: 8
         disk-size: 15
       node156:
@@ -1219,7 +1379,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
         no-of-volumes: 8
         disk-size: 15
       node157:
@@ -1227,7 +1388,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
         no-of-volumes: 8
         disk-size: 15
       node158:
@@ -1235,7 +1397,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
         no-of-volumes: 8
         disk-size: 15
       node159:
@@ -1243,7 +1406,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
         no-of-volumes: 8
         disk-size: 15
       node160:
@@ -1251,7 +1415,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
         no-of-volumes: 8
         disk-size: 15
       node161:
@@ -1259,7 +1424,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
         no-of-volumes: 8
         disk-size: 15
       node162:
@@ -1267,7 +1433,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
         no-of-volumes: 8
         disk-size: 15
       node163:
@@ -1275,7 +1442,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
         no-of-volumes: 8
         disk-size: 15
       node164:
@@ -1283,7 +1451,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
         no-of-volumes: 8
         disk-size: 15
       node165:
@@ -1291,7 +1460,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
         no-of-volumes: 8
         disk-size: 15
       node166:
@@ -1299,7 +1469,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
         no-of-volumes: 8
         disk-size: 15
       node167:
@@ -1307,7 +1478,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
         no-of-volumes: 8
         disk-size: 15
       node168:
@@ -1315,7 +1487,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
         no-of-volumes: 8
         disk-size: 15
       node169:
@@ -1323,7 +1496,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
         no-of-volumes: 8
         disk-size: 15
       node170:
@@ -1331,7 +1505,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
         no-of-volumes: 8
         disk-size: 15
       node171:
@@ -1339,7 +1514,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
         no-of-volumes: 8
         disk-size: 15
       node172:
@@ -1347,7 +1523,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
         no-of-volumes: 8
         disk-size: 15
       node173:
@@ -1355,7 +1532,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
         no-of-volumes: 8
         disk-size: 15
       node174:
@@ -1363,7 +1541,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
         no-of-volumes: 8
         disk-size: 15
       node175:
@@ -1371,7 +1550,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
         no-of-volumes: 8
         disk-size: 15
       node176:
@@ -1379,7 +1559,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
         no-of-volumes: 8
         disk-size: 15
       node177:
@@ -1387,7 +1568,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
         no-of-volumes: 8
         disk-size: 15
       node178:
@@ -1395,7 +1577,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
         no-of-volumes: 8
         disk-size: 15
       node179:
@@ -1403,7 +1586,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
         no-of-volumes: 8
         disk-size: 15
       node180:
@@ -1411,7 +1595,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
         no-of-volumes: 8
         disk-size: 15
       node181:
@@ -1419,7 +1604,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
         no-of-volumes: 8
         disk-size: 15
       node182:
@@ -1427,7 +1613,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
         no-of-volumes: 8
         disk-size: 15
       node183:
@@ -1435,7 +1622,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
         no-of-volumes: 8
         disk-size: 15
       node184:
@@ -1443,7 +1631,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
         no-of-volumes: 8
         disk-size: 15
       node185:
@@ -1451,7 +1640,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
         no-of-volumes: 8
         disk-size: 15
       node186:
@@ -1459,7 +1649,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
         no-of-volumes: 8
         disk-size: 15
       node187:
@@ -1467,7 +1658,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
         no-of-volumes: 8
         disk-size: 15
       node188:
@@ -1475,7 +1667,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
         no-of-volumes: 8
         disk-size: 15
       node189:
@@ -1483,7 +1676,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
         no-of-volumes: 8
         disk-size: 15
       node190:
@@ -1491,7 +1685,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
         no-of-volumes: 8
         disk-size: 15
       node191:
@@ -1499,7 +1694,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
         no-of-volumes: 8
         disk-size: 15
       node192:
@@ -1507,7 +1703,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
         no-of-volumes: 8
         disk-size: 15
       node193:
@@ -1515,7 +1712,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
         no-of-volumes: 8
         disk-size: 15
       node194:
@@ -1523,7 +1721,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
         no-of-volumes: 8
         disk-size: 15
       node195:
@@ -1531,7 +1730,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
         no-of-volumes: 8
         disk-size: 15
       node196:
@@ -1539,7 +1739,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
         no-of-volumes: 8
         disk-size: 15
       node197:
@@ -1547,7 +1748,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
         no-of-volumes: 8
         disk-size: 15
       node198:
@@ -1555,7 +1757,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
         no-of-volumes: 8
         disk-size: 15
       node199:
@@ -1563,7 +1766,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
         no-of-volumes: 8
         disk-size: 15
       node200:
@@ -1571,7 +1775,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
         no-of-volumes: 8
         disk-size: 15
       node201:
@@ -1579,7 +1784,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
         no-of-volumes: 8
         disk-size: 15
       node202:
@@ -1587,7 +1793,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
         no-of-volumes: 8
         disk-size: 15
       node203:
@@ -1595,7 +1802,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
         no-of-volumes: 8
         disk-size: 15
       node204:
@@ -1603,7 +1811,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
         no-of-volumes: 8
         disk-size: 15
       node205:
@@ -1611,7 +1820,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
         no-of-volumes: 8
         disk-size: 15
       node206:
@@ -1619,7 +1829,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
         no-of-volumes: 8
         disk-size: 15
       node207:
@@ -1627,7 +1838,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
         no-of-volumes: 8
         disk-size: 15
       node208:
@@ -1635,7 +1847,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
         no-of-volumes: 8
         disk-size: 15
       node209:
@@ -1643,7 +1856,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
         no-of-volumes: 8
         disk-size: 15
       node210:
@@ -1651,7 +1865,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
         no-of-volumes: 8
         disk-size: 15
       node211:
@@ -1659,7 +1874,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
         no-of-volumes: 8
         disk-size: 15
       node212:
@@ -1667,7 +1883,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
         no-of-volumes: 8
         disk-size: 15
       node213:
@@ -1675,7 +1892,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
         no-of-volumes: 8
         disk-size: 15
       node214:
@@ -1683,7 +1901,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
         no-of-volumes: 8
         disk-size: 15
       node215:
@@ -1691,7 +1910,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
         no-of-volumes: 8
         disk-size: 15
       node216:
@@ -1699,7 +1919,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
         no-of-volumes: 8
         disk-size: 15
       node217:
@@ -1707,7 +1928,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
         no-of-volumes: 8
         disk-size: 15
       node218:
@@ -1715,7 +1937,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
         no-of-volumes: 8
         disk-size: 15
       node219:
@@ -1723,7 +1946,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
         no-of-volumes: 8
         disk-size: 15
       node220:
@@ -1731,7 +1955,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
         no-of-volumes: 8
         disk-size: 15
       node221:
@@ -1739,7 +1964,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
         no-of-volumes: 8
         disk-size: 15
       node222:
@@ -1747,7 +1973,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
         no-of-volumes: 8
         disk-size: 15
       node223:
@@ -1755,7 +1982,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
         no-of-volumes: 8
         disk-size: 15
       node224:
@@ -1763,7 +1991,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
         no-of-volumes: 8
         disk-size: 15
       node225:
@@ -1771,7 +2000,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
         no-of-volumes: 8
         disk-size: 15
       node226:
@@ -1779,7 +2009,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
         no-of-volumes: 8
         disk-size: 15
       node227:
@@ -1787,7 +2018,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
         no-of-volumes: 8
         disk-size: 15
       node228:
@@ -1795,7 +2027,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
         no-of-volumes: 8
         disk-size: 15
       node229:
@@ -1803,7 +2036,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
         no-of-volumes: 8
         disk-size: 15
       node230:
@@ -1811,7 +2045,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
         no-of-volumes: 8
         disk-size: 15
       node231:
@@ -1819,7 +2054,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
         no-of-volumes: 8
         disk-size: 15
       node232:
@@ -1827,7 +2063,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
         no-of-volumes: 8
         disk-size: 15
       node233:
@@ -1835,7 +2072,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
         no-of-volumes: 8
         disk-size: 15
       node234:
@@ -1843,7 +2081,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
         no-of-volumes: 8
         disk-size: 15
       node235:
@@ -1851,7 +2090,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
         no-of-volumes: 8
         disk-size: 15
       node236:
@@ -1859,7 +2099,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
         no-of-volumes: 8
         disk-size: 15
       node237:
@@ -1867,7 +2108,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
         no-of-volumes: 8
         disk-size: 15
       node238:
@@ -1875,7 +2117,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
         no-of-volumes: 8
         disk-size: 15
       node239:
@@ -1883,7 +2126,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
         no-of-volumes: 8
         disk-size: 15
       node240:
@@ -1892,229 +2136,268 @@ globals:
           - nfs
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
       node241:
         role:
           - mds
           - nfs
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
       node242:
         role:
           - mds
           - nfs
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
       node243:
         role:
           - mds
           - nfs
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
       node244:
         role:
           - mds
           - nfs
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
       node245:
         role:
           - mds
           - nfs
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
       node246:
         role:
           - mds
           - nfs
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
       node247:
         role:
           - mds
           - nfs
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
       node248:
         role:
           - mds
           - nfs
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
       node249:
         role:
           - mds
           - nfs
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
       node250:
         role:
           - mds
           - nfs
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
       node251:
         role:
           - mds
           - nfs
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
       node252:
         role:
           - rgw
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
       node253:
         role:
           - rgw
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
       node254:
         role:
           - rgw
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
       node255:
         role:
           - rgw
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
       node256:
         role:
           - rgw
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
       node257:
         role:
           - rgw
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
       node258:
         role:
           - rgw
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
       node259:
         role:
           - rgw
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
       node260:
         role:
           - rgw
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
       node261:
         role:
           - rgw
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
       node262:
         role:
           - rgw
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
       node263:
         role:
           - rgw
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
       node264:
         role:
           - rgw
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
       node265:
         role:
           - rgw
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
       node266:
         role:
           - rgw
           - node-exporter
           - crash
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
       node267:
         role:
           - client
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
       node268:
         role:
           - client
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
       node269:
         role:
           - client
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
       node270:
         role:
           - client
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
       node271:
         role:
           - client
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
       node272:
         role:
           - client
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
       node273:
         role:
           - client
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
       node274:
         role:
           - client
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
       node275:
         role:
           - client
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
       node276:
         role:
           - client
-        location: jp-tok-2
+        location:
+          ibmc: zone-2
 
-      # ---- jp-tok-3: mon-mgr + 100 osd + 12 mds-nfs + 15 rgw + 10 clients ----
+      # ---- zone-3: mon-mgr + 100 osd + 12 mds-nfs + 15 rgw + 10 clients ----
       node277:
         role:
           - mon
           - mgr
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
       node278:
         role:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
         no-of-volumes: 8
         disk-size: 15
       node279:
@@ -2122,7 +2405,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
         no-of-volumes: 8
         disk-size: 15
       node280:
@@ -2130,7 +2414,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
         no-of-volumes: 8
         disk-size: 15
       node281:
@@ -2138,7 +2423,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
         no-of-volumes: 8
         disk-size: 15
       node282:
@@ -2146,7 +2432,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
         no-of-volumes: 8
         disk-size: 15
       node283:
@@ -2154,7 +2441,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
         no-of-volumes: 8
         disk-size: 15
       node284:
@@ -2162,7 +2450,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
         no-of-volumes: 8
         disk-size: 15
       node285:
@@ -2170,7 +2459,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
         no-of-volumes: 8
         disk-size: 15
       node286:
@@ -2178,7 +2468,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
         no-of-volumes: 8
         disk-size: 15
       node287:
@@ -2186,7 +2477,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
         no-of-volumes: 8
         disk-size: 15
       node288:
@@ -2194,7 +2486,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
         no-of-volumes: 8
         disk-size: 15
       node289:
@@ -2202,7 +2495,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
         no-of-volumes: 8
         disk-size: 15
       node290:
@@ -2210,7 +2504,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
         no-of-volumes: 8
         disk-size: 15
       node291:
@@ -2218,7 +2513,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
         no-of-volumes: 8
         disk-size: 15
       node292:
@@ -2226,7 +2522,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
         no-of-volumes: 8
         disk-size: 15
       node293:
@@ -2234,7 +2531,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
         no-of-volumes: 8
         disk-size: 15
       node294:
@@ -2242,7 +2540,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
         no-of-volumes: 8
         disk-size: 15
       node295:
@@ -2250,7 +2549,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
         no-of-volumes: 8
         disk-size: 15
       node296:
@@ -2258,7 +2558,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
         no-of-volumes: 8
         disk-size: 15
       node297:
@@ -2266,7 +2567,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
         no-of-volumes: 8
         disk-size: 15
       node298:
@@ -2274,7 +2576,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
         no-of-volumes: 8
         disk-size: 15
       node299:
@@ -2282,7 +2585,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
         no-of-volumes: 8
         disk-size: 15
       node300:
@@ -2290,7 +2594,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
         no-of-volumes: 8
         disk-size: 15
       node301:
@@ -2298,7 +2603,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
         no-of-volumes: 8
         disk-size: 15
       node302:
@@ -2306,7 +2612,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
         no-of-volumes: 8
         disk-size: 15
       node303:
@@ -2314,7 +2621,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
         no-of-volumes: 8
         disk-size: 15
       node304:
@@ -2322,7 +2630,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
         no-of-volumes: 8
         disk-size: 15
       node305:
@@ -2330,7 +2639,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
         no-of-volumes: 8
         disk-size: 15
       node306:
@@ -2338,7 +2648,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
         no-of-volumes: 8
         disk-size: 15
       node307:
@@ -2346,7 +2657,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
         no-of-volumes: 8
         disk-size: 15
       node308:
@@ -2354,7 +2666,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
         no-of-volumes: 8
         disk-size: 15
       node309:
@@ -2362,7 +2675,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
         no-of-volumes: 8
         disk-size: 15
       node310:
@@ -2370,7 +2684,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
         no-of-volumes: 8
         disk-size: 15
       node311:
@@ -2378,7 +2693,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
         no-of-volumes: 8
         disk-size: 15
       node312:
@@ -2386,7 +2702,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
         no-of-volumes: 8
         disk-size: 15
       node313:
@@ -2394,7 +2711,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
         no-of-volumes: 8
         disk-size: 15
       node314:
@@ -2402,7 +2720,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
         no-of-volumes: 8
         disk-size: 15
       node315:
@@ -2410,7 +2729,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
         no-of-volumes: 8
         disk-size: 15
       node316:
@@ -2418,7 +2738,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
         no-of-volumes: 8
         disk-size: 15
       node317:
@@ -2426,7 +2747,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
         no-of-volumes: 8
         disk-size: 15
       node318:
@@ -2434,7 +2756,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
         no-of-volumes: 8
         disk-size: 15
       node319:
@@ -2442,7 +2765,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
         no-of-volumes: 8
         disk-size: 15
       node320:
@@ -2450,7 +2774,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
         no-of-volumes: 8
         disk-size: 15
       node321:
@@ -2458,7 +2783,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
         no-of-volumes: 8
         disk-size: 15
       node322:
@@ -2466,7 +2792,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
         no-of-volumes: 8
         disk-size: 15
       node323:
@@ -2474,7 +2801,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
         no-of-volumes: 8
         disk-size: 15
       node324:
@@ -2482,7 +2810,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
         no-of-volumes: 8
         disk-size: 15
       node325:
@@ -2490,7 +2819,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
         no-of-volumes: 8
         disk-size: 15
       node326:
@@ -2498,7 +2828,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
         no-of-volumes: 8
         disk-size: 15
       node327:
@@ -2506,7 +2837,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
         no-of-volumes: 8
         disk-size: 15
       node328:
@@ -2514,7 +2846,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
         no-of-volumes: 8
         disk-size: 15
       node329:
@@ -2522,7 +2855,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
         no-of-volumes: 8
         disk-size: 15
       node330:
@@ -2530,7 +2864,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
         no-of-volumes: 8
         disk-size: 15
       node331:
@@ -2538,7 +2873,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
         no-of-volumes: 8
         disk-size: 15
       node332:
@@ -2546,7 +2882,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
         no-of-volumes: 8
         disk-size: 15
       node333:
@@ -2554,7 +2891,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
         no-of-volumes: 8
         disk-size: 15
       node334:
@@ -2562,7 +2900,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
         no-of-volumes: 8
         disk-size: 15
       node335:
@@ -2570,7 +2909,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
         no-of-volumes: 8
         disk-size: 15
       node336:
@@ -2578,7 +2918,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
         no-of-volumes: 8
         disk-size: 15
       node337:
@@ -2586,7 +2927,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
         no-of-volumes: 8
         disk-size: 15
       node338:
@@ -2594,7 +2936,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
         no-of-volumes: 8
         disk-size: 15
       node339:
@@ -2602,7 +2945,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
         no-of-volumes: 8
         disk-size: 15
       node340:
@@ -2610,7 +2954,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
         no-of-volumes: 8
         disk-size: 15
       node341:
@@ -2618,7 +2963,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
         no-of-volumes: 8
         disk-size: 15
       node342:
@@ -2626,7 +2972,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
         no-of-volumes: 8
         disk-size: 15
       node343:
@@ -2634,7 +2981,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
         no-of-volumes: 8
         disk-size: 15
       node344:
@@ -2642,7 +2990,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
         no-of-volumes: 8
         disk-size: 15
       node345:
@@ -2650,7 +2999,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
         no-of-volumes: 8
         disk-size: 15
       node346:
@@ -2658,7 +3008,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
         no-of-volumes: 8
         disk-size: 15
       node347:
@@ -2666,7 +3017,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
         no-of-volumes: 8
         disk-size: 15
       node348:
@@ -2674,7 +3026,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
         no-of-volumes: 8
         disk-size: 15
       node349:
@@ -2682,7 +3035,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
         no-of-volumes: 8
         disk-size: 15
       node350:
@@ -2690,7 +3044,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
         no-of-volumes: 8
         disk-size: 15
       node351:
@@ -2698,7 +3053,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
         no-of-volumes: 8
         disk-size: 15
       node352:
@@ -2706,7 +3062,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
         no-of-volumes: 8
         disk-size: 15
       node353:
@@ -2714,7 +3071,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
         no-of-volumes: 8
         disk-size: 15
       node354:
@@ -2722,7 +3080,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
         no-of-volumes: 8
         disk-size: 15
       node355:
@@ -2730,7 +3089,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
         no-of-volumes: 8
         disk-size: 15
       node356:
@@ -2738,7 +3098,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
         no-of-volumes: 8
         disk-size: 15
       node357:
@@ -2746,7 +3107,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
         no-of-volumes: 8
         disk-size: 15
       node358:
@@ -2754,7 +3116,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
         no-of-volumes: 8
         disk-size: 15
       node359:
@@ -2762,7 +3125,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
         no-of-volumes: 8
         disk-size: 15
       node360:
@@ -2770,7 +3134,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
         no-of-volumes: 8
         disk-size: 15
       node361:
@@ -2778,7 +3143,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
         no-of-volumes: 8
         disk-size: 15
       node362:
@@ -2786,7 +3152,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
         no-of-volumes: 8
         disk-size: 15
       node363:
@@ -2794,7 +3161,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
         no-of-volumes: 8
         disk-size: 15
       node364:
@@ -2802,7 +3170,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
         no-of-volumes: 8
         disk-size: 15
       node365:
@@ -2810,7 +3179,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
         no-of-volumes: 8
         disk-size: 15
       node366:
@@ -2818,7 +3188,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
         no-of-volumes: 8
         disk-size: 15
       node367:
@@ -2826,7 +3197,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
         no-of-volumes: 8
         disk-size: 15
       node368:
@@ -2834,7 +3206,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
         no-of-volumes: 8
         disk-size: 15
       node369:
@@ -2842,7 +3215,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
         no-of-volumes: 8
         disk-size: 15
       node370:
@@ -2850,7 +3224,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
         no-of-volumes: 8
         disk-size: 15
       node371:
@@ -2858,7 +3233,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
         no-of-volumes: 8
         disk-size: 15
       node372:
@@ -2866,7 +3242,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
         no-of-volumes: 8
         disk-size: 15
       node373:
@@ -2874,7 +3251,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
         no-of-volumes: 8
         disk-size: 15
       node374:
@@ -2882,7 +3260,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
         no-of-volumes: 8
         disk-size: 15
       node375:
@@ -2890,7 +3269,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
         no-of-volumes: 8
         disk-size: 15
       node376:
@@ -2898,7 +3278,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
         no-of-volumes: 8
         disk-size: 15
       node377:
@@ -2906,7 +3287,8 @@ globals:
           - osd
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
         no-of-volumes: 8
         disk-size: 15
       node378:
@@ -2915,211 +3297,248 @@ globals:
           - nfs
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
       node379:
         role:
           - mds
           - nfs
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
       node380:
         role:
           - mds
           - nfs
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
       node381:
         role:
           - mds
           - nfs
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
       node382:
         role:
           - mds
           - nfs
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
       node383:
         role:
           - mds
           - nfs
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
       node384:
         role:
           - mds
           - nfs
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
       node385:
         role:
           - mds
           - nfs
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
       node386:
         role:
           - mds
           - nfs
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
       node387:
         role:
           - mds
           - nfs
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
       node388:
         role:
           - mds
           - nfs
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
       node389:
         role:
           - mds
           - nfs
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
       node390:
         role:
           - rgw
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
       node391:
         role:
           - rgw
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
       node392:
         role:
           - rgw
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
       node393:
         role:
           - rgw
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
       node394:
         role:
           - rgw
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
       node395:
         role:
           - rgw
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
       node396:
         role:
           - rgw
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
       node397:
         role:
           - rgw
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
       node398:
         role:
           - rgw
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
       node399:
         role:
           - rgw
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
       node400:
         role:
           - rgw
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
       node401:
         role:
           - rgw
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
       node402:
         role:
           - rgw
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
       node403:
         role:
           - rgw
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
       node404:
         role:
           - rgw
           - node-exporter
           - crash
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
       node405:
         role:
           - client
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
       node406:
         role:
           - client
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
       node407:
         role:
           - client
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
       node408:
         role:
           - client
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
       node409:
         role:
           - client
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
       node410:
         role:
           - client
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
       node411:
         role:
           - client
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
       node412:
         role:
           - client
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
       node413:
         role:
           - client
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
       node414:
         role:
           - client
-        location: jp-tok-3
+        location:
+          ibmc: zone-3
