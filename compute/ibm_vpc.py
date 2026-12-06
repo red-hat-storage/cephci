@@ -34,6 +34,11 @@ LOG = Log(__name__)
 # Tuple of exceptions that should trigger retry for DNS operations
 DNS_RETRY_EXCEPTIONS = (ApiException, ConnectionError, ReadTimeout, RequestException)
 
+# HTTP status code IBM Cloud returns when the API rate limit is hit, and how
+# many attempts (with backoff) a rate-limited call gets before giving up.
+RATE_LIMIT_STATUS = 429
+RATE_LIMIT_TRIES = 5
+
 
 class ResourceRecordIterator:
     """Iterator for paginated DNS resource records."""
@@ -236,6 +241,50 @@ def get_dns_service(
     dnssvc.set_http_config(http_config)
 
     return dnssvc
+
+
+def retry_on_rate_limit(fn, *args, **kwargs):
+    """Invoke an IBM SDK call, backing off when the API rate limit is hit.
+
+    IBM Cloud signals rate limiting with HTTP 429 and asks the caller to
+    retry after a cooldown via the Retry-After header. Absorbing the
+    cooldown per call lets provisioning run at a high spawn rate without
+    failing the run on rate limit errors.
+
+    Args:
+        fn:     the SDK call to invoke
+        args:   positional arguments forwarded to the call
+        kwargs: keyword arguments forwarded to the call
+
+    Returns:
+        The response of the SDK call.
+
+    Raises:
+        ApiException    when the call fails with a non-rate-limit error or
+                        stays rate limited after the retries.
+    """
+    backoff = 5
+    for attempt in range(1, RATE_LIMIT_TRIES + 1):
+        try:
+            return fn(*args, **kwargs)
+        except ApiException as e:
+            if e.code != RATE_LIMIT_STATUS or attempt == RATE_LIMIT_TRIES:
+                raise
+
+            delay = backoff
+            headers = getattr(getattr(e, "http_response", None), "headers", None)
+            if headers:
+                try:
+                    delay = min(int(headers.get("Retry-After")), 60)
+                except (TypeError, ValueError):
+                    pass
+
+            LOG.warning(
+                f"Rate limited on {getattr(fn, '__name__', 'API call')}"
+                f" (attempt {attempt}), retrying in {delay}s"
+            )
+            sleep(delay)
+            backoff = min(backoff * 2, 60)
 
 
 def get_resource_id(resource_name: str, response: Dict) -> str:
@@ -479,8 +528,8 @@ class CephVMNodeIBM:
             vpc_name            Name of VPC
             profile             Node profile. EX: "bx2-2x8"
             group_access        group security policy
-            zone_name           Name of zone
-            zone_id_model_name  Name of zone identity model
+            zone_name           Name of the DNS zone
+            zone_id_model_name  Name of the VPC zone (datacenter) for placement
             resource_group_id   The UUID of the resource group.
             dns_svc_id          The UUID of the DNS Service hosted in IBM Cloud
             size_of_disks       size of disk
@@ -488,19 +537,32 @@ class CephVMNodeIBM:
             userdata            user related data
 
         """
-        LOG.info(f"Starting to create VM with name {node_name}")
+        LOG.info(
+            f"Starting to create VM with name {node_name}"
+            f" in zone {zone_id_model_name}"
+        )
         try:
             # Construct a dict representation of a VPCIdentityById model
-            vpcs = self.service.list_vpcs()
+            vpcs = retry_on_rate_limit(self.service.list_vpcs)
             vpc_id = get_resource_id(vpc_name, vpcs.get_result())
             vpc_identity_model = dict({"id": vpc_id})
 
-            subnets = self.service.list_subnets()
+            subnets = retry_on_rate_limit(self.service.list_subnets)
             subnet = get_resource_details(network_name, subnets.get_result())
             subnet_identity_model = dict({"id": subnet["id"]})
             self._subnet = subnet["ipv4_cidr_block"]
 
-            security_group = self.service.list_security_groups()
+            # The primary interface must use a subnet from the instance's zone.
+            # Fail fast with a clear error instead of an opaque API failure
+            # when the requested placement and the network disagree.
+            subnet_zone = (subnet.get("zone") or {}).get("name")
+            if subnet_zone and subnet_zone != zone_id_model_name:
+                raise NodeError(
+                    f"Subnet {network_name} belongs to zone {subnet_zone} but"
+                    f" {node_name} is placed in {zone_id_model_name}."
+                )
+
+            security_group = retry_on_rate_limit(self.service.list_security_groups)
             security_group_id = get_resource_id(
                 group_access, security_group.get_result()
             )
@@ -516,12 +578,12 @@ class CephVMNodeIBM:
             )
 
             # Construct a dict representation of a ImageIdentityById model
-            images = self.service.list_images(name=image_name)
+            images = retry_on_rate_limit(self.service.list_images, name=image_name)
             image_id = get_resource_id(image_name, images.get_result())
             image_identity_model = dict({"id": image_id})
 
             # Construct a dict representation of a KeyIdentityById model
-            keys = self.service.list_keys()
+            keys = retry_on_rate_limit(self.service.list_keys)
             key_id = get_resource_id(private_key, keys.get_result())
 
             key_identity_model = dict({"id": key_id})
@@ -604,12 +666,14 @@ class CephVMNodeIBM:
 
             # Set up parameter values
             instance_prototype = instance_prototype_model
-            response = self.service.create_instance(instance_prototype)
+            response = retry_on_rate_limit(
+                self.service.create_instance, instance_prototype
+            )
 
             instance_id = response.get_result()["id"]
             self._wait_until_vm_state(instance_id, target_state="running")
 
-            response = self.service.get_instance(instance_id)
+            response = retry_on_rate_limit(self.service.get_instance, instance_id)
             self.node = response.get_result()
 
             # DNS record creation phase
@@ -649,7 +713,7 @@ class CephVMNodeIBM:
             LOG.warning(f"Encountered an error in removing DNS records of {node_name}")
 
         LOG.info(f"Preparing to remove {node_name}")
-        resp = self.service.delete_instance(node_id)
+        resp = retry_on_rate_limit(self.service.delete_instance, node_id)
 
         if resp.get_status_code() != 204:
             LOG.debug(f"{node_name} cannot be found.")
@@ -660,7 +724,7 @@ class CephVMNodeIBM:
         while end_time > datetime.now():
             sleep(5)
             try:
-                resp = self.service.get_instance(node_id)
+                resp = retry_on_rate_limit(self.service.get_instance, node_id)
                 if resp.get_status_code == 404:
                     LOG.info(f"Successfully removed {node_name}")
                     return
@@ -752,7 +816,7 @@ class CephVMNodeIBM:
         node_details = None
         while end_time > datetime.now():
             sleep(5)
-            resp = self.service.get_instance(instance_id)
+            resp = retry_on_rate_limit(self.service.get_instance, instance_id)
             if resp.get_status_code() != 200:
                 LOG.debug("Encountered an error getting the instance.")
                 sleep(5)
@@ -1160,7 +1224,7 @@ class CephVMNodeIBM:
         if not self.node:
             return
 
-        zones = self.dns_service.list_dnszones(dns_svc_id)
+        zones = retry_on_rate_limit(self.dns_service.list_dnszones, dns_svc_id)
         zone_id = get_dns_zone_id(zone_name, zones.get_result())
         zone_instance_id = get_dns_zone_instance_id(zone_name, zones.get_result())
 
@@ -1173,14 +1237,16 @@ class CephVMNodeIBM:
                     LOG.info(
                         f"Deleting PTR record {record['linked_ptr_record']['name']}"
                     )
-                    self.dns_service.delete_resource_record(
+                    retry_on_rate_limit(
+                        self.dns_service.delete_resource_record,
                         instance_id=dns_svc_id,
                         dnszone_id=zone_id,
                         record_id=record["linked_ptr_record"]["id"],
                     )
 
                 LOG.info(f"Deleting Address record {record['name']}")
-                self.dns_service.delete_resource_record(
+                retry_on_rate_limit(
+                    self.dns_service.delete_resource_record,
                     instance_id=dns_svc_id,
                     dnszone_id=zone_id,
                     record_id=record["id"],
