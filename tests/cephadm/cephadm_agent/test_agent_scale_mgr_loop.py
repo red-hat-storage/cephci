@@ -1,16 +1,20 @@
 """
 TC5 — Repeated mgr failover + agent retarget under IO.
+
+Each round also times `cephadm check-host` on the new active mgr host.
 """
 
 from __future__ import annotations
 
 from typing import Any, Dict, List
 
-from cephadm_agent.helpers import log, shell
+from cephadm_agent.helpers import get_node_for_host, log, shell
 from cephadm_agent.utils.scale_helpers import (
+    get_active_mgr_hostname,
     get_active_mgr_ip,
     get_active_mgr_name,
     running_agent_hostnames,
+    time_check_host_on_nodes,
     wait_for_agents_retarget,
     wait_for_mgr_active_change,
 )
@@ -49,18 +53,34 @@ def execute_tc5(ceph_cluster, installer, scale: Dict[str, Any], timings: List):
         )
         ret.name = "tc5_retarget_{0}".format(i)
         timings.append(ret)
+
+        # time `cephadm check-host` on the new active mgr host each round
+        check_hosts = []
+        new_host = get_active_mgr_hostname(installer)
+        if new_host:
+            node = get_node_for_host(ceph_cluster, new_host)
+            if node is not None:
+                check_hosts = time_check_host_on_nodes(
+                    [node], timings, "tc5_check_host_{0}".format(i)
+                )
         rounds.append(
             {
                 "round": i,
                 "failover_sec": fo.seconds,
                 "retarget_sec": ret.seconds,
+                "check_host": check_hosts,
                 "old": fo.meta.get("old"),
                 "new": fo.meta.get("new"),
             }
         )
         log.info(
-            "TC5 round {0}: FO={1}s retarget={2}s {3} -> {4}".format(
-                i, fo.seconds, ret.seconds, fo.meta.get("old"), fo.meta.get("new")
+            "TC5 round {0}: FO={1}s retarget={2}s check-host={3}s {4} -> {5}".format(
+                i,
+                fo.seconds,
+                ret.seconds,
+                round(check_hosts[0]["seconds"], 2) if check_hosts else -1,
+                fo.meta.get("old"),
+                fo.meta.get("new"),
             )
         )
 

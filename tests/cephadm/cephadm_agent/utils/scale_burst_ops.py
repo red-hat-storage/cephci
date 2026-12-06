@@ -1,0 +1,1100 @@
+"""
+Shared ops for the cephadm-agent single-burst scale suites (249/414 nodes).
+
+Suite layout (see suites/<release>/scale/agent/tier3-cephadm-agent-scale-*.yaml
+and conf/<release>/scale/agent/<N>-node-agent-scale.yaml):
+
+  TC-B1 test_agent_scale_burst_deploy.py    - one-shot burst host add + agents
+                                              + mon/mgr/osd/monitoring
+  TC-B2 test_agent_scale_burst_services.py  - mds (half active / half
+                                              standby-replay), rgw (fastEC 2+2
+                                              data pool), 5 zone-pinned NFS
+                                              clusters
+  TC-B3 test_agent_scale_burst_fill.py      - clients (half RGW / half NFS)
+                                              fill the cluster to ~10% stored
+                                              (~20% raw), then every client
+                                              runs 70% read / 30% write
+  TC-B4 test_agent_scale_burst_steady.py    - soak under the 70/30 client IO
+                                              with the mgr-RSS and
+                                              orchestration-timing monitors,
+                                              then stop IO and report
+
+Case logic lives in the TC modules; zone/role topology helpers, the
+orchestration timer, the client-worker deployment and the per-case harness
+live here so a new TC is a thin module + suite entry (same convention as
+scale_regression_ops.py).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+from cephadm_agent.helpers import log, setup_run
+from cephadm_agent.utils.collate_scale_timings import (
+    TIMINGS_AGGREGATE_NAME,
+    load_run_timings,
+    publish_timings_to_share,
+    write_case_timings,
+    write_html_report,
+)
+from cephadm_agent.utils.scale_helpers import (
+    BackgroundMonitor,
+    TimingRecord,
+    online_hostnames,
+    osd_up_count,
+    running_agent_hostnames,
+    utc_now,
+    wait_for_agents_running,
+    wait_for_hosts_online,
+    wait_for_osds_up,
+)
+
+ExecuteFn = Callable[
+    [Any, Any, Dict[str, Any], List[TimingRecord], Any, Any, Any], Dict[str, Any]
+]
+
+WORKER_DIR = "/tmp/agent_burst"
+WORKER_SCRIPT = "client_io_worker.py"
+
+
+# ---------------------------------------------------------------------------
+# config
+# ---------------------------------------------------------------------------
+
+
+def merge_burst_cfg(config: Dict[str, Any]) -> Dict[str, Any]:
+    """Merge suite config.scale over burst-suite defaults."""
+    scale = dict(config.get("scale") or {})
+    defaults = {
+        # topology (matches conf/<release>/scale/agent/<N>-node-agent-scale.yaml;
+        # role/zone details are derived from the cluster conf itself)
+        "expected_hosts": 249,
+        "expected_osds": 1080,
+        "zones": ["zone-1", "zone-2", "zone-3"],
+        "mon_count": 3,
+        "mgr_count": 3,
+        "mds_count": 36,
+        "mds_max_active": 18,
+        "rgw_count": 45,
+        "nfs_clusters": 5,
+        # service names / pool names
+        "fs_name": "burstfs",
+        "osd_service_id": "burst-all-devices",
+        "rgw_service_id": "burst",
+        "rgw_realm": "burst",
+        "rgw_zonegroup": "burst",
+        "rgw_zone": "burst",
+        "rgw_port": 8080,
+        "rgw_user_id": "burst-scale",
+        "rgw_transport": "s3",  # s3 | rados (fallback when boto3 unavailable)
+        "ec_profile": "fastec-2-2",
+        "ec_k": 2,
+        "ec_m": 2,
+        "rgw_data_pool": "burst-rgw-data",
+        "rgw_index_pool": "burst-rgw-index",
+        "rgw_non_ec_pool": "burst-rgw-non-ec",
+        "nfs_service_prefix": "burst-nfs-",
+        "nfs_base_port": 2049,
+        "nfs_monitoring_base_port": 19000,
+        "nfs_subvol_group": "burstnfs",
+        # mgr failover / agent status (TC-B5)
+        "mgr_failover_timeout": 300,
+        "agent_status_timeout": 900,
+        "retarget_timeout": 3600,
+        "retarget_sample_limit": 12,  # zone-spread sample; 0 = all agents
+        "agent_down_clear_timeout": 1800,
+        "check_host_per_zone": 1,  # osd hosts per zone to time check-host on
+        # timeouts (seconds)
+        "host_timeout": 7200,
+        "agent_timeout": 7200,
+        "osd_timeout": 21600,
+        "service_timeout": 7200,
+        "mds_state_timeout": 3600,
+        "orch_cmd_timeout": 14400,  # one orch apply can run host checks long
+        "cmd_timeout": 1800,
+        # monitors
+        "health_poll_sec": 30,
+        "mgr_rss_poll_sec": 30,
+        "orch_status_poll_sec": 30,
+        "agent_stats_poll_sec": 60,
+        "fail_on_agent_down": True,
+        "max_mgr_rss_growth_kb": 0,  # 0 = report only
+        # mgr RSS spike -> py-spy capture on the active mgr host
+        # (dump + `record --gil`); 0 threshold disables
+        "mgr_rss_spike_threshold_pct": 20.0,
+        "mgr_rss_spike_min_samples": 5,
+        "mgr_rss_spike_cooldown_sec": 900,
+        "mgr_rss_spike_max_captures": 3,
+        "pyspy_record_duration": 60,
+        # `ceph cephadm agent-stats` gates (deltas over the case; 0 = report only)
+        "agent_stats_max_bad_metadata": 0,
+        "agent_stats_max_handler_errors": 0,
+        # fill + steady IO
+        "fill_target_raw_percent": 20.0,  # 10% stored ~ 20% raw at EC 2+2
+        "fill_timeout": 86400,
+        "fill_poll_sec": 60,
+        "object_size": 4194304,
+        "read_ratio": 0.7,
+        "read_ratio_tolerance": 0.10,
+        "soak_duration": 3600,
+        "soak_check_interval": 300,
+        "client_max_errors": 100,
+        "orch_probe_under_io": True,
+        # optional already-mounted share for timing artifacts
+        "timing_share": "",
+    }
+    defaults.update(scale)
+    return defaults
+
+
+# ---------------------------------------------------------------------------
+# shell helpers (with explicit timeouts; the default exec timeout is 600s,
+# far too small for a 2400-OSD or 413-host orchestration)
+# ---------------------------------------------------------------------------
+
+
+def shell_t(installer, cmd: str, timeout: float) -> Tuple[str, str]:
+    """Run `cephadm shell -- <cmd>` with an explicit timeout."""
+    return installer.exec_command(
+        sudo=True, cmd="cephadm shell -- {0}".format(cmd), timeout=timeout
+    )
+
+
+def write_remote_file(node, remote_path: str, content: str) -> None:
+    """Write a file on a node via a quoted heredoc (real newlines required)."""
+    node.exec_command(
+        sudo=True,
+        cmd="mkdir -p {0} && cat > {1} <<'CEPHCI_EOF'\n{2}CEPHCI_EOF".format(
+            os.path.dirname(remote_path), remote_path, content
+        ),
+    )
+
+
+def push_worker_script(node) -> str:
+    """Copy client_io_worker.py from the repo to the client node."""
+    local = os.path.join(os.path.dirname(os.path.abspath(__file__)), WORKER_SCRIPT)
+    with open(local, "r", encoding="utf-8") as fh:
+        content = fh.read()
+    remote = "{0}/{1}".format(WORKER_DIR, WORKER_SCRIPT)
+    write_remote_file(node, remote, content)
+    return remote
+
+
+# ---------------------------------------------------------------------------
+# topology helpers (roles + zone locations from the cluster conf)
+# ---------------------------------------------------------------------------
+
+
+def node_roles(node) -> List[str]:
+    return list(getattr(node.role, "role_list", []) or [])
+
+
+def zone_of(node) -> str:
+    """Canonical zone label of a node ('' when the conf carries no location)."""
+    vm = getattr(node, "vm_node", None)
+    return str(getattr(vm, "location", "") or "")
+
+
+def nodes_with_role(ceph_cluster, role: str) -> List:
+    return [n for n in ceph_cluster.get_nodes() if role in node_roles(n)]
+
+
+def clients(ceph_cluster) -> List:
+    return sorted(
+        ceph_cluster.get_nodes(role="client"), key=lambda n: n.hostname
+    )
+
+
+def cluster_nodes(ceph_cluster) -> List:
+    """All non-client nodes (bootstrap host included)."""
+    return [
+        n for n in ceph_cluster.get_nodes() if set(node_roles(n)) != {"client"}
+    ]
+
+
+def host_labels_for(node) -> List[str]:
+    """ceph orch host labels derived from the conf roles (+ zone label)."""
+    roles = set(node_roles(node))
+    labels = []
+    for role in ("osd", "mds", "nfs", "rgw", "mon", "mgr"):
+        if role in roles:
+            labels.append(role)
+    zone = zone_of(node)
+    if zone:
+        labels.append(zone)
+    return labels
+
+
+def build_burst_host_spec(nodes: List) -> str:
+    """One multi-doc host spec adding every node in a single orch apply."""
+    lines = []
+    for node in nodes:
+        lines.append("---")
+        lines.append("service_type: host")
+        lines.append("hostname: {0}".format(node.hostname))
+        lines.append("addr: {0}".format(node.ip_address))
+        labels = host_labels_for(node)
+        if labels:
+            lines.append("labels:")
+            for label in labels:
+                lines.append("  - {0}".format(label))
+    return "\n".join(lines) + "\n"
+
+
+def get_node_for_host(ceph_cluster, hostname: str):
+    for node in ceph_cluster.get_nodes():
+        if node.hostname == hostname or getattr(node, "shortname", "") == hostname:
+            return node
+    return None
+
+
+def retarget_sample_hosts(ceph_cluster, installer, scale: Dict[str, Any]) -> List[str]:
+    """
+    Zone-spread sample of running agent hostnames for retarget checks.
+
+    At 249/414 hosts checking every agent.json is slow; the default sample
+    spreads retarget_sample_limit across the conf's zones (0 = all agents).
+    """
+    agents = sorted(running_agent_hostnames(installer))
+    limit = int(scale.get("retarget_sample_limit") or 0)
+    zones = scale["zones"]
+    if limit <= 0 or limit >= len(agents):
+        return agents
+    zone_of_agent = {}
+    for hostname in agents:
+        node = get_node_for_host(ceph_cluster, hostname)
+        zone_of_agent[hostname] = zone_of(node) if node is not None else ""
+    per_zone = max(1, limit // max(1, len(zones)))
+    sample: List[str] = []
+    for zone in zones:
+        zone_agents = [h for h in agents if zone_of_agent[h] == zone]
+        sample.extend(zone_agents[:per_zone])
+    for hostname in agents:  # top up (unzoned agents / short zones)
+        if len(sample) >= limit:
+            break
+        if hostname not in sample:
+            sample.append(hostname)
+    return sample[:limit]
+
+
+# ---------------------------------------------------------------------------
+# orchestration timing
+# ---------------------------------------------------------------------------
+
+
+class OrchestrationTimer:
+    """
+    Records the wall time of every orchestration operation.
+
+    Every `ceph orch ...` command the suite issues goes through timed_orch()
+    and is stored as a TimingRecord. A poller thread additionally samples
+    `ceph orch status` so orchestrator availability/pause gaps between the
+    explicit ops are visible in the artifacts.
+    """
+
+    def __init__(self, installer, interval: float = 30.0, cmd_timeout: float = 14400):
+        self.installer = installer
+        self.interval = interval
+        self.cmd_timeout = cmd_timeout
+        self.ops: List[TimingRecord] = []
+        self.status_samples: List[Dict[str, Any]] = []
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+
+    def start(self) -> None:
+        if self._thread and self._thread.is_alive():
+            return
+        self._stop.clear()
+        self._thread = threading.Thread(
+            target=self._poll_loop, name="burst-orch-timer", daemon=True
+        )
+        self._thread.start()
+        log.info(
+            "OrchestrationTimer started (status poll every {0}s)".format(self.interval)
+        )
+
+    def stop(self, timeout: float = 30.0) -> None:
+        self._stop.set()
+        if self._thread:
+            self._thread.join(timeout=timeout)
+        log.info(
+            "OrchestrationTimer stopped: {0} timed ops, {1} status samples".format(
+                len(self.ops), len(self.status_samples)
+            )
+        )
+
+    def timed_orch(self, cmd: str, name: Optional[str] = None,
+                   timeout: Optional[float] = None) -> Tuple[str, str]:
+        """Run one cephadm-shell command and record its duration."""
+        label = name or cmd[:80]
+        rec = TimingRecord(name=label, started_at=utc_now())
+        t0 = time.time()
+        out, err = shell_t(
+            self.installer, cmd, timeout or self.cmd_timeout
+        )
+        rec.finish(t0, command=cmd)
+        with self._lock:
+            self.ops.append(rec)
+        return out, err
+
+    def ops_summary(self) -> Dict[str, Any]:
+        with self._lock:
+            ops = list(self.ops)
+        durations = [op.seconds for op in ops]
+        if not durations:
+            return {"ops": 0}
+        slowest = sorted(ops, key=lambda op: op.seconds, reverse=True)[:10]
+        return {
+            "ops": len(ops),
+            "total_sec": round(sum(durations), 2),
+            "avg_sec": round(sum(durations) / len(durations), 2),
+            "max_sec": round(max(durations), 2),
+            "slowest": [
+                {"name": op.name, "seconds": op.seconds, "command": op.meta.get("command", "")}
+                for op in slowest
+            ],
+        }
+
+    def _poll_loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                out, _ = shell_t(self.installer, "ceph orch status -f json", 120)
+                status = json.loads(out) if out.strip() else {}
+                status["ts"] = utc_now()
+                with self._lock:
+                    self.status_samples.append(status)
+            except Exception as exc:
+                log.warning("orch status poll failed: {0}".format(exc))
+            self._stop.wait(self.interval)
+
+
+# ---------------------------------------------------------------------------
+# `ceph cephadm agent-stats` sampling (agent-mode diagnostics, PR366 #72189)
+# ---------------------------------------------------------------------------
+
+
+def _agent_stats_scope_skipped(stats: Dict[str, Any], scope: str) -> int:
+    """Sum of `skipped` counters across store categories of one scope."""
+    total = 0
+    for category in (stats.get("persistence", {}).get(scope) or {}).values():
+        try:
+            total += int(category.get("skipped", 0))
+        except (AttributeError, TypeError, ValueError):
+            continue
+    return total
+
+
+def summarize_agent_stats(first: Dict[str, Any], last: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    First/last delta summary of two `ceph cephadm agent-stats -f json` snaps.
+
+    Pure function (unit-tested): reports processed / unique hosts / stale
+    drops / bad metadata / handler errors, pacing in force, request latency,
+    http-pool queueing, ack + config-push fan-out and persistence skip counts.
+    """
+    if not first or not last:
+        return {"available": False}
+    reports = last.get("reports") or {}
+    first_reports = first.get("reports") or {}
+    latency = last.get("request_latency") or {}
+    pool = last.get("http_pool") or {}
+    fanout = last.get("ack_fanout") or {}
+
+    def delta(key):
+        return int(reports.get(key, 0) or 0) - int(first_reports.get(key, 0) or 0)
+
+    return {
+        "available": True,
+        "mgr": last.get("mgr"),
+        "since": last.get("since"),
+        "pacing": last.get("pacing"),
+        "reports_total": reports.get("total"),
+        "reports_delta": delta("total"),
+        "unique_hosts": reports.get("unique_hosts"),
+        "bad_metadata": reports.get("bad_metadata"),
+        "bad_metadata_delta": delta("bad_metadata"),
+        "handler_errors": reports.get("handler_errors"),
+        "handler_errors_delta": delta("handler_errors"),
+        "stale_dropped": reports.get("stale_dropped"),
+        "stale_dropped_delta": delta("stale_dropped"),
+        "stale_drop_max_age_s": reports.get("stale_drop_max_age_s"),
+        "clock_skew_samples": reports.get("clock_skew_samples"),
+        "request_latency_count": latency.get("count"),
+        "request_latency_avg_ms": latency.get("avg_ms"),
+        "request_latency_p99_bucket_upper_ms": latency.get("p99_bucket_upper_ms"),
+        "http_pool_queue_current": pool.get("queue_current"),
+        "http_pool_queue_max_observed": pool.get("queue_max_observed"),
+        "http_pool_idle_min": pool.get("idle_min"),
+        "ack_fanout_events": fanout.get("events"),
+        "ack_fanout_max_hosts": fanout.get("max_hosts"),
+        "config_push_events": fanout.get("config_push_events"),
+        "config_push_hosts_total": fanout.get("config_push_hosts_total"),
+        "persistence_skipped_agent_request": _agent_stats_scope_skipped(
+            last, "agent_request"
+        ),
+        "persistence_skipped_background": _agent_stats_scope_skipped(
+            last, "background"
+        ),
+    }
+
+
+class AgentStatsSampler:
+    """
+    Thread sampling `ceph cephadm agent-stats -f json`.
+
+    The counters are cumulative since mgr start (or the last
+    `agent-stats reset`), so the summary reports first->last deltas per case.
+    Tolerates builds without the CLI (available=False) instead of failing.
+    """
+
+    def __init__(self, installer, interval: float = 60.0, cmd_timeout: float = 300.0):
+        self.installer = installer
+        self.interval = interval
+        self.cmd_timeout = cmd_timeout
+        self.samples: List[Dict[str, Any]] = []
+        self.poll_failures = 0
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+
+    def start(self) -> None:
+        if self._thread and self._thread.is_alive():
+            return
+        self._stop.clear()
+        self._thread = threading.Thread(
+            target=self._poll_loop, name="burst-agent-stats", daemon=True
+        )
+        self._thread.start()
+        log.info(
+            "AgentStatsSampler started (poll every {0}s)".format(self.interval)
+        )
+
+    def stop(self, timeout: float = 30.0) -> None:
+        self._stop.set()
+        if self._thread:
+            self._thread.join(timeout=timeout)
+        log.info(
+            "AgentStatsSampler stopped: {0} samples, {1} failed polls".format(
+                len(self.samples), self.poll_failures
+            )
+        )
+
+    def snapshot_once(self) -> Dict[str, Any]:
+        """One-shot poll (used by TCs at key moments); also cached here."""
+        out, _ = shell_t(
+            self.installer, "ceph cephadm agent-stats -f json", self.cmd_timeout
+        )
+        stats = json.loads(out) if out.strip() else {}
+        with self._lock:
+            self.samples.append(stats)
+        return stats
+
+    def first(self) -> Dict[str, Any]:
+        with self._lock:
+            return dict(self.samples[0]) if self.samples else {}
+
+    def last(self) -> Dict[str, Any]:
+        with self._lock:
+            return dict(self.samples[-1]) if self.samples else {}
+
+    def summary(self) -> Dict[str, Any]:
+        with self._lock:
+            have_samples = bool(self.samples)
+        if not have_samples:
+            return {"available": False, "poll_failures": self.poll_failures}
+        summary = summarize_agent_stats(self.first(), self.last())
+        summary["samples"] = len(self.samples)
+        summary["poll_failures"] = self.poll_failures
+        return summary
+
+    def _poll_loop(self) -> None:
+        warned = False
+        while not self._stop.is_set():
+            try:
+                self.snapshot_once()
+                warned = False
+            except Exception as exc:
+                self.poll_failures += 1
+                if not warned:
+                    log.warning(
+                        "ceph cephadm agent-stats unavailable ({0}); "
+                        "continuing without agent-stats".format(exc)
+                    )
+                    warned = True
+            self._stop.wait(self.interval)
+
+
+# ---------------------------------------------------------------------------
+# cluster state helpers
+# ---------------------------------------------------------------------------
+
+
+def service_running_count(installer, service_name: str, orch: OrchestrationTimer) -> int:
+    out, _ = orch.timed_orch("ceph orch ls -f json", name="orch_ls_{0}".format(service_name))
+    for svc in json.loads(out) if out.strip() else []:
+        if svc.get("service_name") == service_name:
+            return int((svc.get("status") or {}).get("running", 0))
+    return 0
+
+
+def wait_for_service(
+    installer,
+    orch: OrchestrationTimer,
+    service_name: str,
+    expected: int,
+    timeout: float,
+    interval: float = 30.0,
+) -> TimingRecord:
+    rec = TimingRecord(
+        name="service_running_{0}".format(service_name), started_at=utc_now()
+    )
+    t0 = time.time()
+    last = -1
+    while time.time() - t0 < timeout:
+        last = service_running_count(installer, service_name, orch)
+        log.info("service {0}: {1}/{2} running".format(service_name, last, expected))
+        if last >= expected:
+            return rec.finish(t0, service=service_name, running=last, expected=expected)
+        time.sleep(interval)
+    raise AssertionError(
+        "Timed out waiting for {0} daemons of {1} (last={2})".format(
+            expected, service_name, last
+        )
+    )
+
+
+def running_daemons(
+    installer, daemon_type: str, orch: OrchestrationTimer
+) -> List[Dict[str, Any]]:
+    out, _ = orch.timed_orch(
+        "ceph orch ps --daemon-type {0} -f json".format(daemon_type),
+        name="orch_ps_{0}".format(daemon_type),
+        timeout=600,
+    )
+    daemons = json.loads(out) if out.strip() else []
+    return [d for d in daemons if d.get("status_desc") == "running"]
+
+
+def mon_quorum_names(installer, orch: OrchestrationTimer) -> List[str]:
+    out, _ = orch.timed_orch("ceph quorum_status -f json", name="quorum_status", timeout=600)
+    return [
+        q.get("name", "") for q in json.loads(out).get("quorum", [])
+    ]
+
+
+def mds_states(installer, fs_name: str, orch: OrchestrationTimer) -> List[str]:
+    out, _ = orch.timed_orch("ceph fs dump -f json", name="fs_dump", timeout=600)
+    for fs in json.loads(out).get("filesystems", []):
+        mdsmap = fs.get("mdsmap", {})
+        if mdsmap.get("fs_name") == fs_name:
+            return [info.get("state", "") for info in mdsmap.get("info", {}).values()]
+    return []
+
+
+def wait_for_mds_split(
+    installer,
+    orch: OrchestrationTimer,
+    fs_name: str,
+    active: int,
+    standby_replay: int,
+    timeout: float,
+    interval: float = 30.0,
+) -> TimingRecord:
+    """Wait until the fs has exactly `active` up:active and `standby_replay`
+    up:standby-replay ranks (half active / half standby-replay requirement)."""
+    rec = TimingRecord(name="mds_active_standby_replay", started_at=utc_now())
+    t0 = time.time()
+    last = ([], [])
+    while time.time() - t0 < timeout:
+        states = mds_states(installer, fs_name, orch)
+        n_active = states.count("up:active")
+        n_sr = states.count("up:standby-replay")
+        last = (n_active, n_sr)
+        log.info(
+            "mds {0}: active={1}/{2} standby-replay={3}/{4}".format(
+                fs_name, n_active, active, n_sr, standby_replay
+            )
+        )
+        if n_active == active and n_sr == standby_replay:
+            return rec.finish(
+                t0, active=n_active, standby_replay=n_sr, total=len(states)
+            )
+        time.sleep(interval)
+    raise AssertionError(
+        "Timed out waiting for mds split {0}+{1} on {2} (last active={3} sr={4})".format(
+            active, standby_replay, fs_name, last[0], last[1]
+        )
+    )
+
+
+def raw_used_stats(installer, orch: OrchestrationTimer) -> Dict[str, float]:
+    """Total/raw bytes + percent raw used from `ceph df`."""
+    out, _ = orch.timed_orch("ceph df -f json", name="ceph_df", timeout=600)
+    stats = json.loads(out).get("stats", {}) or {}
+    total = stats.get("total_bytes") or stats.get("total_space") or 0
+    used = stats.get("total_used_bytes") or stats.get("total_used") or 0
+    pct = (used * 100.0 / total) if total else 0.0
+    return {"total_bytes": total, "used_bytes": used, "raw_used_percent": pct}
+
+
+def pool_stored_bytes(installer, orch: OrchestrationTimer, pool: str) -> int:
+    out, _ = orch.timed_orch("ceph df -f json", name="ceph_df", timeout=600)
+    for entry in json.loads(out).get("pools", []):
+        if entry.get("name") == pool:
+            return int(entry.get("stored", 0))
+    return 0
+
+
+def pool_size(installer, orch: OrchestrationTimer, pool: str) -> int:
+    out, _ = orch.timed_orch(
+        "ceph osd pool get {0} size -f json".format(pool),
+        name="pool_get_size_{0}".format(pool),
+        timeout=600,
+    )
+    return int(json.loads(out).get("size", 3))
+
+
+# ---------------------------------------------------------------------------
+# client worker control
+# ---------------------------------------------------------------------------
+
+
+def worker_paths(node) -> Dict[str, str]:
+    base = WORKER_DIR
+    return {
+        "script": "{0}/{1}".format(base, WORKER_SCRIPT),
+        "config": "{0}/worker.json".format(base),
+        "mode": "{0}/mode.json".format(base),
+        "stats": "{0}/stats.json".format(base),
+        "log": "{0}/worker.log".format(base),
+        "pid": "{0}/worker.pid".format(base),
+    }
+
+
+def start_worker(node, cfg: Dict[str, Any]) -> None:
+    push_worker_script(node)
+    paths = worker_paths(node)
+    write_remote_file(node, paths["config"], json.dumps(cfg, indent=2))
+    node.exec_command(
+        sudo=True,
+        cmd="printf 'fill' > {0}".format(paths["mode"]),
+    )
+    node.exec_command(
+        sudo=True,
+        cmd=(
+            "cd {0} && nohup python3 {1} --config {2} > {3} 2>&1 & "
+            "echo $! > {4}"
+        ).format(WORKER_DIR, paths["script"], paths["config"], paths["log"], paths["pid"]),
+        timeout=120,
+    )
+    log.info("started IO worker on {0}".format(node.hostname))
+
+
+def set_worker_mode(node, mode: str) -> None:
+    node.exec_command(
+        sudo=True, cmd="printf '{0}' > {1}".format(mode, worker_paths(node)["mode"])
+    )
+
+
+def worker_alive(node) -> bool:
+    paths = worker_paths(node)
+    out, _ = node.exec_command(
+        sudo=True,
+        cmd="pid=$(cat {0} 2>/dev/null); [ -n \"$pid\" ] && kill -0 $pid && echo alive".format(
+            paths["pid"]
+        ),
+        check_ec=False,
+    )
+    return "alive" in (out or "")
+
+
+def read_worker_stats(node) -> Dict[str, Any]:
+    out, _ = node.exec_command(
+        sudo=True, cmd="cat {0}".format(worker_paths(node)["stats"]), check_ec=False
+    )
+    try:
+        return json.loads(out) if out and out.strip() else {}
+    except ValueError:
+        return {}
+
+
+def stop_worker(node, timeout: float = 120.0) -> Dict[str, Any]:
+    set_worker_mode(node, "stop")
+    end = time.time() + timeout
+    while time.time() < end:
+        if not worker_alive(node):
+            break
+        time.sleep(5)
+    if worker_alive(node):
+        node.exec_command(
+            sudo=True,
+            cmd="kill $(cat {0}) 2>/dev/null || true".format(worker_paths(node)["pid"]),
+            check_ec=False,
+        )
+    stats = read_worker_stats(node)
+    log.info(
+        "stopped IO worker on {0}: reads={1} writes={2} errors={3}".format(
+            node.hostname,
+            stats.get("steady_ops_read", 0),
+            stats.get("steady_ops_write", 0),
+            stats.get("errors", 0),
+        )
+    )
+    return stats
+
+
+def run_on_nodes(nodes: List, fn: Callable, max_workers: int = 16) -> List:
+    """Run fn(node) across nodes in parallel, collecting (node, result/exception)."""
+    results = []
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        futures = {pool.submit(fn, n): n for n in nodes}
+        for future, node in futures.items():
+            try:
+                results.append((node, future.result()))
+            except Exception as exc:  # noqa: per-node failures must not abort
+                log.warning("node {0}: {1}".format(node.hostname, exc))
+                results.append((node, exc))
+    return results
+
+
+# ---------------------------------------------------------------------------
+# client allocation (deterministic so TC-B3 and TC-B4 agree without state)
+# ---------------------------------------------------------------------------
+
+
+def nfs_cluster_zone(scale: Dict[str, Any], idx: int) -> str:
+    zones = scale["zones"]
+    return zones[idx % len(zones)]
+
+
+def allocate_clients(ceph_cluster, scale: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """
+    Split clients half/half between RGW and NFS, per zone.
+
+    Within each zone the first half of the (hostname-sorted) clients run the
+    RGW transport, the second half NFS. NFS clients are round-robin assigned
+    to the NFS clusters of their zone (falling back to all clusters when the
+    zone hosts none). Deterministic on the conf alone.
+    """
+    zones = scale["zones"]
+    nfs_count = int(scale["nfs_clusters"])
+    by_zone: Dict[str, List] = {}
+    for client in clients(ceph_cluster):
+        by_zone.setdefault(zone_of(client) or zones[0], []).append(client)
+
+    assignments: List[Dict[str, Any]] = []
+    for zone in sorted(by_zone):
+        nodes = by_zone[zone]
+        half = len(nodes) // 2
+        zone_nfs_clusters = [
+            i for i in range(nfs_count) if nfs_cluster_zone(scale, i) == zone
+        ] or list(range(nfs_count))
+        nfs_i = 0
+        for idx, node in enumerate(nodes):
+            if idx < half:
+                assignments.append(
+                    {"node": node, "transport": "rgw", "zone": zone}
+                )
+            else:
+                cluster_idx = zone_nfs_clusters[nfs_i % len(zone_nfs_clusters)]
+                nfs_i += 1
+                assignments.append(
+                    {
+                        "node": node,
+                        "transport": "nfs",
+                        "zone": zone,
+                        "nfs_cluster_idx": cluster_idx,
+                        "nfs_service_id": "{0}{1}".format(
+                            scale["nfs_service_prefix"], cluster_idx
+                        ),
+                    }
+                )
+    return assignments
+
+
+def rgw_endpoint_for_zone(
+    ceph_cluster, installer, orch: OrchestrationTimer, zone: str, scale: Dict[str, Any]
+) -> Optional[str]:
+    """An http://ip:port endpoint of a running rgw daemon in the zone."""
+    daemons = running_daemons(installer, "rgw", orch)
+
+    def _zone_of_daemon(daemon):
+        node = get_node_for_host(ceph_cluster, daemon.get("hostname", ""))
+        return zone_of(node) if node is not None else ""
+
+    candidates = [d for d in daemons if _zone_of_daemon(d) == zone] or daemons
+    for daemon in candidates:
+        node = get_node_for_host(ceph_cluster, daemon.get("hostname", ""))
+        if node is not None:
+            return "http://{0}:{1}".format(node.ip_address, scale["rgw_port"])
+    return None
+
+
+def nfs_mount_for_cluster(
+    ceph_cluster, installer, orch: OrchestrationTimer, service_id: str
+) -> Optional[Tuple[str, str]]:
+    """(nfs_server_ip, pseudo_path) for the single daemon of an NFS cluster."""
+    daemons = running_daemons(installer, "nfs", orch)
+    for daemon in daemons:
+        if daemon.get("service_name") == "nfs.{0}".format(service_id):
+            node = get_node_for_host(ceph_cluster, daemon.get("hostname", ""))
+            if node is not None:
+                pseudo = "/{0}".format(service_id)
+                return node.ip_address, pseudo
+    return None
+
+
+# ---------------------------------------------------------------------------
+# per-case harness (mirrors scale_regression_ops.run_scale_case, plus the
+# orchestration timer)
+# ---------------------------------------------------------------------------
+
+
+def _resolve_log_dir(kw: Dict[str, Any]) -> Optional[str]:
+    run_config = kw.get("run_config") or {}
+    log_dir = run_config.get("log_dir") or kw.get("log_dir")
+    if log_dir and os.path.isdir(log_dir):
+        return log_dir
+    env_dir = os.environ.get("CEPHCI_LOG_DIR") or os.environ.get("LOGDIR")
+    if env_dir and os.path.isdir(env_dir):
+        return env_dir
+    return None
+
+
+def print_burst_report(
+    case_id: str,
+    timings: List[TimingRecord],
+    monitor: BackgroundMonitor,
+    orch: OrchestrationTimer,
+    agent_stats: AgentStatsSampler,
+    results: Dict[str, Any],
+    log_dir: Optional[str] = None,
+) -> None:
+    log.info("=" * 72)
+    log.info("CEPHADM AGENT BURST SCALE [{0}] — REPORT".format(case_id))
+    log.info("=" * 72)
+    for t in timings:
+        log.info("  {0:44s} {1:10.2f}s".format(t.name, t.seconds))
+    log.info("Orchestration ops: {0}".format(orch.ops_summary()))
+    log.info("MGR RSS summary: {0}".format(monitor.rss_summary()))
+    spikes = monitor.spike_summary()
+    log.info("MGR RSS spike captures: {0}".format(len(spikes)))
+    for spike in spikes:
+        log.info("  {0}".format(spike))
+    log.info("agent-stats summary: {0}".format(agent_stats.summary()))
+    downs = monitor.agent_down_events()
+    log.info("CEPHADM_AGENT_DOWN samples: {0}".format(len(downs)))
+    for d in downs[:20]:
+        log.info(
+            "  {0} status={1} summary={2}".format(d.ts, d.status, d.agent_down_summary)
+        )
+    log.info("Results dict: {0}".format(json.dumps(results, indent=2, default=str)))
+    log.info("=" * 72)
+    if log_dir:
+        try:
+            case_payload = {
+                "case": case_id,
+                "started_at": results.get("started_at"),
+                "finished_at": results.get("finished_at"),
+                "error": results.get("error"),
+                "timings": [t.as_dict() for t in timings],
+                "orch_ops": [op.as_dict() for op in orch.ops],
+                "orch_ops_summary": orch.ops_summary(),
+                "mgr_rss": results.get("mgr_rss") or monitor.rss_summary(),
+                "mgr_rss_spike_captures": spikes,
+                "agent_stats": results.get("agent_stats") or agent_stats.summary(),
+                "agent_down_events": results.get("agent_down_events", len(downs)),
+                "results": results.get(case_id, {}),
+            }
+            path = write_case_timings(log_dir, case_payload)
+            agg = load_run_timings(log_dir)
+            html_path = write_html_report(log_dir, agg)
+            log.info(
+                "Wrote timing artifacts: {0}, {1}/{2}, {3}".format(
+                    path, log_dir, TIMINGS_AGGREGATE_NAME, html_path
+                )
+            )
+        except Exception as exc:
+            log.warning("Failed to write timing artifacts: {0}".format(exc))
+
+
+def run_burst_case(
+    ceph_cluster,
+    kw: Dict[str, Any],
+    *,
+    case_id: str,
+    execute: ExecuteFn,
+    watch_health: bool = True,
+    check_agent_down: bool = False,
+) -> int:
+    """
+    Common CephCI entry harness for one burst-scale TC.
+
+    Starts the three suite-wide monitors — BackgroundMonitor (mgr RSS +
+    health threads), OrchestrationTimer (per-orch-op durations + orch status
+    poller) and AgentStatsSampler (`ceph cephadm agent-stats`) — runs
+    execute(...), then reports and enforces the agent-down / RSS-growth /
+    agent-stats budget gates.
+    """
+    config, installer = setup_run(ceph_cluster, kw)
+    scale = merge_burst_cfg(config)
+    timings: List[TimingRecord] = []
+    results: Dict[str, Any] = {"started_at": utc_now(), "case": case_id}
+    log_dir = _resolve_log_dir(kw)
+
+    monitor = BackgroundMonitor(
+        installer,
+        ceph_cluster,
+        health_interval=float(scale["health_poll_sec"]),
+        rss_interval=float(scale["mgr_rss_poll_sec"]),
+        watch_health=True,
+        watch_rss=True,
+        health_enabled=watch_health,
+        spike_threshold_pct=float(scale.get("mgr_rss_spike_threshold_pct") or 0),
+        spike_min_samples=int(scale["mgr_rss_spike_min_samples"]),
+        spike_cooldown_sec=float(scale["mgr_rss_spike_cooldown_sec"]),
+        spike_max_captures=int(scale["mgr_rss_spike_max_captures"]),
+        pyspy_record_duration=int(scale["pyspy_record_duration"]),
+        artifact_dir=log_dir,
+    )
+    orch = OrchestrationTimer(
+        installer,
+        interval=float(scale["orch_status_poll_sec"]),
+        cmd_timeout=float(scale["orch_cmd_timeout"]),
+    )
+    agent_stats = AgentStatsSampler(
+        installer, interval=float(scale["agent_stats_poll_sec"])
+    )
+    monitor.start()
+    orch.start()
+    agent_stats.start()
+    try:
+        results[case_id] = execute(
+            ceph_cluster, installer, scale, timings, monitor, orch, agent_stats
+        )
+        results["finished_at"] = utc_now()
+        results["mgr_rss"] = monitor.rss_summary()
+        results["mgr_rss_spike_captures"] = monitor.spike_summary()
+        results["agent_down_events"] = len(monitor.agent_down_events())
+        results["orch_ops_summary"] = orch.ops_summary()
+        results["agent_stats"] = agent_stats.summary()
+
+        print_burst_report(
+            case_id, timings, monitor, orch, agent_stats, results, log_dir=log_dir
+        )
+        _publish_share(log_dir, scale)
+
+        downs = monitor.agent_down_events()
+        if check_agent_down and scale.get("fail_on_agent_down", True) and downs:
+            raise AssertionError(
+                "CEPHADM_AGENT_DOWN observed {0} time(s). First: {1}".format(
+                    len(downs), downs[0]
+                )
+            )
+        max_growth = int(scale.get("max_mgr_rss_growth_kb") or 0)
+        rss = monitor.rss_summary()
+        if max_growth > 0 and rss.get("rss_kb_delta", 0) > max_growth:
+            raise AssertionError(
+                "Active mgr RSS grew by {0} kB (limit {1} kB): {2}".format(
+                    rss["rss_kb_delta"], max_growth, rss
+                )
+            )
+        stats_summary = agent_stats.summary()
+        if stats_summary.get("available"):
+            for key, budget_key in (
+                ("bad_metadata_delta", "agent_stats_max_bad_metadata"),
+                ("handler_errors_delta", "agent_stats_max_handler_errors"),
+            ):
+                budget = int(scale.get(budget_key) or 0)
+                observed = int(stats_summary.get(key) or 0)
+                if budget > 0 and observed > budget:
+                    raise AssertionError(
+                        "agent-stats {0}={1} exceeds budget {2} (full summary: "
+                        "{3})".format(key, observed, budget, stats_summary)
+                    )
+        log.info("PASS: cephadm agent burst scale [{0}]".format(case_id))
+        return 0
+    except Exception as exc:
+        results["error"] = str(exc)
+        try:
+            print_burst_report(
+                case_id, timings, monitor, orch, agent_stats, results, log_dir=log_dir
+            )
+            _publish_share(log_dir, scale)
+        except Exception:
+            pass
+        log.error(
+            "FAIL: agent burst scale [{0}]: {1}".format(case_id, exc),
+            exc_info=True,
+        )
+        return 1
+    finally:
+        agent_stats.stop()
+        orch.stop()
+        monitor.stop()
+
+
+def _publish_share(log_dir: Optional[str], scale: Dict[str, Any]) -> None:
+    share = (
+        scale.get("timing_share") or os.environ.get("CEPHCI_SCALE_TIMING_SHARE") or ""
+    )
+    share = str(share).strip()
+    if not log_dir or not share:
+        return
+    try:
+        copied = publish_timings_to_share(log_dir, share)
+        log.info("Copied {0} timing artifact(s) to {1}".format(len(copied), share))
+    except Exception as exc:
+        log.warning("timing share copy failed ({0}): {1}".format(share, exc))
+
+
+# re-export the waits used by the TC modules
+__all__ = [
+    "AgentStatsSampler",
+    "BackgroundMonitor",
+    "TimingRecord",
+    "OrchestrationTimer",
+    "summarize_agent_stats",
+    "allocate_clients",
+    "build_burst_host_spec",
+    "clients",
+    "cluster_nodes",
+    "host_labels_for",
+    "merge_burst_cfg",
+    "mds_states",
+    "mon_quorum_names",
+    "nfs_cluster_zone",
+    "nfs_mount_for_cluster",
+    "nodes_with_role",
+    "online_hostnames",
+    "osd_up_count",
+    "pool_size",
+    "pool_stored_bytes",
+    "print_burst_report",
+    "raw_used_stats",
+    "retarget_sample_hosts",
+    "rgw_endpoint_for_zone",
+    "run_burst_case",
+    "run_on_nodes",
+    "running_agent_hostnames",
+    "running_daemons",
+    "service_running_count",
+    "shell_t",
+    "start_worker",
+    "stop_worker",
+    "wait_for_agents_running",
+    "wait_for_hosts_online",
+    "wait_for_mds_split",
+    "wait_for_osds_up",
+    "wait_for_service",
+    "worker_alive",
+    "worker_paths",
+    "write_remote_file",
+    "zone_of",
+]

@@ -1,0 +1,474 @@
+"""
+TC-B2 — Protocol services on the burst-deployed cluster (249/414 nodes).
+
+Deploys and validates the required services on top of TC-B1:
+
+  * MDS   — one CephFS with mds_count daemons on the mds-labelled hosts,
+            max_mds = mds_count / 2 and allow_standby_replay so exactly half
+            the daemons are up:active and the other half up:standby-replay.
+  * RGW   — one realm/zonegroup/zone whose default placement writes bucket
+            data into an erasure-coded 2+2 pool with fast_read (fastEC);
+            rgw_count daemons on the rgw-labelled hosts; one S3 user for the
+            client IO (TC-B3).
+  * NFS   — nfs_clusters (default 5) Ganesha clusters, each single daemon
+            pinned to one zone (round-robin across zone-1/2/3), each
+            exporting its own CephFS subvolume.
+
+Every orch/radosgw-admin operation is timed via the OrchestrationTimer.
+"""
+
+from __future__ import annotations
+
+import json
+import time
+from typing import Any, Dict, List
+
+from cephadm_agent.helpers import log
+from cephadm_agent.utils.scale_burst_ops import (
+    TimingRecord,
+    nfs_cluster_zone,
+    nodes_with_role,
+    run_burst_case,
+    running_daemons,
+    utc_now,
+    wait_for_mds_split,
+    wait_for_service,
+    write_remote_file,
+    zone_of,
+)
+
+
+def _rgw_admin(installer, orch, args: str, name: str) -> Dict[str, Any]:
+    """Run radosgw-admin inside cephadm shell; parse its JSON output."""
+    out, _ = orch.timed_orch(
+        "radosgw-admin --format=json {0}".format(args), name=name
+    )
+    text = (out or "").strip()
+    # tolerate leading non-JSON noise lines
+    start = text.find("{")
+    return json.loads(text[start:]) if start >= 0 else {}
+
+
+def _svc_spec(service_type: str, service_id: str, placement: str,
+              spec_lines: List[str]) -> str:
+    spec = "spec:\n{0}".format("".join(spec_lines)) if spec_lines else ""
+    return (
+        "service_type: {0}\n"
+        "service_id: {1}\n"
+        "placement:\n"
+        "  {2}\n"
+        "{3}"
+    ).format(service_type, service_id, placement, spec)
+
+
+def _apply_spec(installer, orch, remote: str, content: str, name: str) -> None:
+    write_remote_file(installer, remote, content)
+    orch.timed_orch(
+        "cephadm shell --mount {0}:{0} -- ceph orch apply -i {0}".format(remote),
+        name=name,
+    )
+
+
+def _deploy_cephfs_mds(ceph_cluster, installer, scale, timings, orch) -> None:
+    fs_name = scale["fs_name"]
+    mds_count = int(scale["mds_count"])
+    max_active = int(scale["mds_max_active"])
+
+    rec = TimingRecord(name="tcB2_mds_deploy", started_at=utc_now())
+    t0 = time.time()
+
+    for pool in ("{0}_metadata".format(fs_name), "{0}_data".format(fs_name)):
+        try:
+            orch.timed_orch(
+                "ceph osd pool create {0} 64".format(pool),
+                name="tcB2_pool_create_{0}".format(pool),
+            )
+        except Exception as exc:
+            log.info("pool {0} exists or create deferred: {1}".format(pool, exc))
+    try:
+        orch.timed_orch(
+            "ceph fs new {0} {0}_metadata {0}_data".format(fs_name),
+            name="tcB2_fs_new",
+        )
+    except Exception as exc:
+        log.info("fs {0} exists or create deferred: {1}".format(fs_name, exc))
+
+    _apply_spec(
+        installer,
+        orch,
+        "/tmp/agent_burst_mds.yaml",
+        _svc_spec("mds", fs_name, "label: mds", []),
+        "tcB2_apply_mds_spec",
+    )
+    mds_svc = wait_for_service(
+        installer, orch, "mds.{0}".format(fs_name), mds_count, scale["service_timeout"]
+    )
+    timings.append(mds_svc)
+
+    # half active / half standby-replay
+    orch.timed_orch(
+        "ceph fs set {0} max_mds {1}".format(fs_name, max_active),
+        name="tcB2_fs_set_max_mds",
+    )
+    orch.timed_orch(
+        "ceph fs set {0} allow_standby_replay true".format(fs_name),
+        name="tcB2_fs_set_standby_replay",
+    )
+    split = wait_for_mds_split(
+        installer,
+        orch,
+        fs_name,
+        active=max_active,
+        standby_replay=mds_count - max_active,
+        timeout=scale["mds_state_timeout"],
+    )
+    timings.append(split)
+    rec.finish(
+        t0,
+        mds_count=mds_count,
+        max_active=max_active,
+        split_sec=split.seconds,
+    )
+    timings.append(rec)
+
+
+def _deploy_rgw_fastec(ceph_cluster, installer, scale, timings, orch) -> None:
+    rgw_count = int(scale["rgw_count"])
+    realm = scale["rgw_realm"]
+    zonegroup = scale["rgw_zonegroup"]
+    zone = scale["rgw_zone"]
+    data_pool = scale["rgw_data_pool"]
+    index_pool = scale["rgw_index_pool"]
+    non_ec_pool = scale["rgw_non_ec_pool"]
+    profile = scale["ec_profile"]
+    k, m = int(scale["ec_k"]), int(scale["ec_m"])
+    port = int(scale["rgw_port"])
+
+    rec = TimingRecord(name="tcB2_rgw_fastec_deploy", started_at=utc_now())
+    t0 = time.time()
+
+    # pools: EC 2+2 data pool (fast_read) + replicated index/non-ec pools
+    orch.timed_orch(
+        "ceph osd erasure-code-profile set {0} k={1} m={2}".format(profile, k, m),
+        name="tcB2_ec_profile_set",
+    )
+    orch.timed_orch(
+        "ceph osd pool create {0} 64 64 erasure {1}".format(data_pool, profile),
+        name="tcB2_create_ec_data_pool",
+    )
+    orch.timed_orch(
+        "ceph osd pool set {0} fast_read 1".format(data_pool),
+        name="tcB2_set_fast_read",
+    )
+    for pool in (index_pool, non_ec_pool):
+        try:
+            orch.timed_orch(
+                "ceph osd pool create {0} 64".format(pool),
+                name="tcB2_create_pool_{0}".format(pool),
+            )
+        except Exception as exc:
+            log.info("pool {0} exists or create deferred: {1}".format(pool, exc))
+
+    # realm/zonegroup/zone with the EC pool as default placement data pool
+    try:
+        _rgw_admin(
+            installer, orch, "realm create --rgw-realm={0} --default".format(realm),
+            "tcB2_realm_create",
+        )
+    except Exception as exc:
+        log.info("realm {0} exists or create deferred: {1}".format(realm, exc))
+    try:
+        _rgw_admin(
+            installer, orch,
+            "zonegroup create --rgw-zonegroup={0} --rgw-realm={1} --endpoints=http://127.0.0.1:{2} --master".format(
+                zonegroup, realm, port
+            ),
+            "tcB2_zonegroup_create",
+        )
+    except Exception as exc:
+        log.info("zonegroup {0} exists or create deferred: {1}".format(zonegroup, exc))
+    try:
+        _rgw_admin(
+            installer, orch,
+            "zone create --rgw-zone={0} --rgw-zonegroup={1} --rgw-realm={2} --endpoints=http://127.0.0.1:{3} --master".format(
+                zone, zonegroup, realm, port
+            ),
+            "tcB2_zone_create",
+        )
+    except Exception as exc:
+        log.info("zone {0} exists or create deferred: {1}".format(zone, exc))
+
+    zone_info = _rgw_admin(
+        installer, orch, "zone get --rgw-zone={0}".format(zone), "tcB2_zone_get"
+    )
+    placements = zone_info.get("placement_pools") or []
+    placement_id = placements[0]["key"] if placements else "default-placement"
+    orch.timed_orch(
+        "radosgw-admin zone placement modify --rgw-zone={0} --placement-id={1} "
+        "--data-pool={2} --index-pool={3} --data-extra-pool={4}".format(
+            zone, placement_id, data_pool, index_pool, non_ec_pool
+        ),
+        name="tcB2_zone_placement_modify",
+    )
+    orch.timed_orch(
+        "radosgw-admin period update --commit", name="tcB2_period_update"
+    )
+
+    # rgw service across the rgw-labelled hosts
+    _apply_spec(
+        installer,
+        orch,
+        "/tmp/agent_burst_rgw.yaml",
+        _svc_spec(
+            "rgw",
+            scale["rgw_service_id"],
+            "label: rgw",
+            [
+                "  rgw_realm: {0}\n".format(realm),
+                "  rgw_zonegroup: {0}\n".format(zonegroup),
+                "  rgw_zone: {0}\n".format(zone),
+                "  rgw_frontend_port: {0}\n".format(port),
+            ],
+        ),
+        "tcB2_apply_rgw_spec",
+    )
+    rgw_svc = wait_for_service(
+        installer,
+        orch,
+        "rgw.{0}".format(scale["rgw_service_id"]),
+        rgw_count,
+        scale["service_timeout"],
+    )
+    timings.append(rgw_svc)
+
+    # S3 user for the client IO (TC-B3 reads the keys back with user info)
+    try:
+        _rgw_admin(
+            installer, orch,
+            "user create --uid={0} --display-name=agent-burst-scale".format(
+                scale["rgw_user_id"]
+            ),
+            "tcB2_rgw_user_create",
+        )
+    except Exception as exc:
+        log.info("rgw user exists or create deferred: {0}".format(exc))
+
+    # ---- validation: placement points at the fastEC pool ---------------
+    zone_info = _rgw_admin(
+        installer, orch, "zone get --rgw-zone={0}".format(zone), "tcB2_zone_get_verify"
+    )
+    data_pool_ok = False
+    for placement in zone_info.get("placement_pools") or []:
+        if placement.get("key") == placement_id:
+            data_pool_ok = (
+                (placement.get("val") or {}).get("data_pool") == data_pool
+            )
+    if not data_pool_ok:
+        raise AssertionError(
+            "rgw zone placement does not use data pool {0}: {1}".format(
+                data_pool, zone_info.get("placement_pools")
+            )
+        )
+    prof_out, _ = orch.timed_orch(
+        "ceph osd erasure-code-profile get {0}".format(profile),
+        name="tcB2_ec_profile_get",
+    )
+    if "k={0}".format(k) not in prof_out or "m={0}".format(m) not in prof_out:
+        raise AssertionError(
+            "ec profile {0} is not k={1} m={2}: {3}".format(profile, k, m, prof_out)
+        )
+    fast_out, _ = orch.timed_orch(
+        "ceph osd pool get {0} fast_read".format(data_pool),
+        name="tcB2_pool_get_fast_read",
+    )
+    if "true" not in fast_out:
+        raise AssertionError(
+            "fast_read not enabled on {0}: {1}".format(data_pool, fast_out)
+        )
+
+    rec.finish(
+        t0,
+        rgw_count=rgw_count,
+        data_pool=data_pool,
+        ec_profile="{0} (k={1},m={2},fast_read)".format(profile, k, m),
+        placement_id=placement_id,
+    )
+    timings.append(rec)
+
+
+def _deploy_nfs_clusters(ceph_cluster, installer, scale, timings, orch) -> List[Dict[str, Any]]:
+    """5 NFS clusters, each daemon pinned to one zone (round-robin)."""
+    nfs_count = int(scale["nfs_clusters"])
+    fs_name = scale["fs_name"]
+    group = scale["nfs_subvol_group"]
+    base_port = int(scale["nfs_base_port"])
+    mon_port = int(scale["nfs_monitoring_base_port"])
+
+    # .nfs pool (normally created by the nfs mgr module; pre-create tolerantly)
+    try:
+        orch.timed_orch("ceph osd pool create .nfs 32", name="tcB2_nfs_pool")
+    except Exception as exc:
+        log.info(".nfs pool exists or create deferred: {0}".format(exc))
+    try:
+        orch.timed_orch(
+            "ceph fs subvolumegroup create {0} {1}".format(fs_name, group),
+            name="tcB2_subvolumegroup_create",
+        )
+    except Exception as exc:
+        log.info("subvolumegroup exists or create deferred: {0}".format(exc))
+
+    # pick one mds+nfs host per zone to pin each cluster's daemon
+    nfs_hosts_by_zone: Dict[str, List[str]] = {}
+    for node in nodes_with_role(ceph_cluster, "nfs"):
+        nfs_hosts_by_zone.setdefault(zone_of(node), []).append(node.hostname)
+
+    clusters = []
+    rec = TimingRecord(name="tcB2_nfs_deploy", started_at=utc_now())
+    t0 = time.time()
+    for idx in range(nfs_count):
+        service_id = "{0}{1}".format(scale["nfs_service_prefix"], idx)
+        zone = nfs_cluster_zone(scale, idx)
+        hosts = sorted(nfs_hosts_by_zone.get(zone) or [])
+        if not hosts:
+            hosts = sorted(sum(nfs_hosts_by_zone.values(), []))
+        host = hosts[idx % len(hosts)]
+        clusters.append(
+            {"service_id": service_id, "zone": zone, "host": host, "index": idx}
+        )
+
+        _apply_spec(
+            installer,
+            orch,
+            "/tmp/agent_burst_nfs_{0}.yaml".format(idx),
+            _svc_spec(
+                "nfs",
+                service_id,
+                "hosts:\n    - {0}".format(host),
+                [
+                    "  port: {0}\n".format(base_port + idx),
+                    "  monitoring_port: {0}\n".format(mon_port + idx),
+                ],
+            ),
+            "tcB2_apply_nfs_spec_{0}".format(idx),
+        )
+        wait_for_service(
+            installer, orch, "nfs.{0}".format(service_id), 1, scale["service_timeout"]
+        )
+
+        # export a dedicated subvolume through this cluster
+        subvol = service_id
+        try:
+            orch.timed_orch(
+                "ceph fs subvolume create {0} {1} --group_name {2}".format(
+                    fs_name, subvol, group
+                ),
+                name="tcB2_subvolume_create_{0}".format(idx),
+            )
+        except Exception as exc:
+            log.info("subvolume {0} exists or deferred: {1}".format(subvol, exc))
+        path_out, _ = orch.timed_orch(
+            "ceph fs subvolume getpath {0} {1} --group_name {2}".format(
+                fs_name, subvol, group
+            ),
+            name="tcB2_subvolume_getpath_{0}".format(idx),
+        )
+        path = (path_out or "").strip().splitlines()[-1] if path_out else "/"
+        try:
+            orch.timed_orch(
+                "ceph nfs export create cephfs {0} /{1} {2} --path={3}".format(
+                    service_id, service_id, fs_name, path
+                ),
+                name="tcB2_nfs_export_create_{0}".format(idx),
+            )
+        except Exception:
+            # older releases use: nfs export create <fs> <cluster> <pseudo>
+            orch.timed_orch(
+                "ceph nfs export create {0} {1} /{2} --path={3}".format(
+                    fs_name, service_id, service_id, path
+                ),
+                name="tcB2_nfs_export_create_{0}".format(idx),
+            )
+        log.info(
+            "NFS cluster {0}: daemon on {1} (zone {2}), export /{3} -> {4}".format(
+                service_id, host, zone, service_id, path
+            )
+        )
+    rec.finish(t0, clusters=clusters)
+    timings.append(rec)
+
+    # validation: each cluster has exactly one running daemon, in its zone
+    running = running_daemons(installer, "nfs", orch)
+    by_service = {}
+    for daemon in running:
+        by_service.setdefault(daemon.get("service_name", ""), []).append(
+            daemon.get("hostname", "")
+        )
+    for cluster in clusters:
+        service = "nfs.{0}".format(cluster["service_id"])
+        daemons = by_service.get(service, [])
+        if len(daemons) != 1:
+            raise AssertionError(
+                "{0} has {1} running daemons (expected 1): {2}".format(
+                    service, len(daemons), daemons
+                )
+            )
+        if daemons[0] != cluster["host"]:
+            raise AssertionError(
+                "{0} daemon on {1}, expected zone pin {2}".format(
+                    service, daemons[0], cluster["host"]
+                )
+            )
+    return clusters
+
+
+def execute_tc_b2(ceph_cluster, installer, scale, timings, monitor, orch, agent_stats):
+    log.info("=== TC-B2: protocol services (mds/rgw/nfs) on burst cluster ===")
+    _deploy_cephfs_mds(ceph_cluster, installer, scale, timings, orch)
+    _deploy_rgw_fastec(ceph_cluster, installer, scale, timings, orch)
+    nfs_clusters = _deploy_nfs_clusters(
+        ceph_cluster, installer, scale, timings, orch
+    )
+
+    # agent-stats after the service wave: daemon config delivery must have
+    # reached every host's agent (ack_fanout.config_push_* counts hosts).
+    try:
+        stats = agent_stats.snapshot_once()
+        fanout = stats.get("ack_fanout") or {}
+        reports = stats.get("reports") or {}
+        log.info(
+            "agent-stats after services: config_push_events={0} "
+            "config_push_hosts_total={1} (hosts reporting={2})".format(
+                fanout.get("config_push_events"),
+                fanout.get("config_push_hosts_total"),
+                reports.get("unique_hosts"),
+            )
+        )
+    except Exception as exc:
+        log.warning("agent-stats snapshot after services failed: {0}".format(exc))
+    log.info(
+        "PASS TC-B2: mds={0} (max_mds={1}) rgw={2} nfs_clusters={3}".format(
+            scale["mds_count"],
+            scale["mds_max_active"],
+            scale["rgw_count"],
+            len(nfs_clusters),
+        )
+    )
+    return {
+        "mds_count": int(scale["mds_count"]),
+        "mds_max_active": int(scale["mds_max_active"]),
+        "rgw_count": int(scale["rgw_count"]),
+        "rgw_data_pool": scale["rgw_data_pool"],
+        "nfs_clusters": nfs_clusters,
+    }
+
+
+def run(ceph_cluster, **kw):
+    """CephCI entry: TC-B2 protocol services (abort-on-fail in suite)."""
+    return run_burst_case(
+        ceph_cluster,
+        kw,
+        case_id="tcB2",
+        execute=execute_tc_b2,
+        watch_health=True,
+        check_agent_down=False,
+    )

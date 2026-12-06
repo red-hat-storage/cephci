@@ -1,0 +1,198 @@
+---
+# ==================================================================================
+# Tier-level: 3
+# Test-Suite: tier3-cephadm-agent-scale-249.yaml
+#
+# Cephadm agent single-burst scale deployment — 249 nodes
+# (conf/umbrella/scale/agent/249-node-agent-scale.yaml)
+#
+# Cluster shape (3 zones x [1 mon-mgr + 45 osd + 12 mds-nfs + 15 rgw + 10 client]):
+#   249 nodes, 135 OSD hosts x 8 volumes = 1080 OSDs, 45 RGW, 36 MDS,
+#   5 NFS clusters, 30 clients.
+#
+# TC-B1  Single burst: ALL hosts added with one `ceph orch apply -i` host spec
+#        (use_agent); mon/mgr one pair per zone; OSD drivegroup; monitoring.
+# TC-B2  Services: MDS half active / half standby-replay (18+18),
+#        RGW data pool fastEC 2+2 (k=2 m=2, fast_read), 5 NFS clusters each
+#        with its single daemon pinned to one zone.
+# TC-B3  Clients (half RGW / half NFS per zone) fill the cluster to ~10%
+#        stored (~20% raw), then every client runs 70% read / 30% write.
+# TC-B5  `ceph mgr fail` under that IO: agent status post-failover (N/N
+#        running, zone-spread retarget sample, AGENT_DOWN clears) plus
+#        timed `cephadm check-host` on the new active mgr host + one osd
+#        host per zone.
+# TC-B4  Steady soak under that IO with the mgr-RSS monitor thread and the
+#        orchestration-op timing thread; final gates (no AGENT_DOWN, MDS
+#        18+18, read-ratio within tolerance), stop IO, report.
+#
+# Monitors (every case): active mgr RSS every 30s; every orch operation timed
+# (OrchestrationTimer) + `ceph orch status` poll; `ceph cephadm agent-stats`
+# sampled every 60s (reports/pacing/latency/persistence/http-pool/ack-fanout);
+# CEPHADM_AGENT_DOWN watch from TC-B2 on (enforced in TC-B4).
+#
+# Run against an ibmc VPC with zone_aliases/subnet_catalog for zone-1/2/3:
+#   --cluster-conf conf/umbrella/scale/agent/249-node-agent-scale.yaml
+#   --custom-config ibmc_vpc=vpc-scale-tokyo
+# Guest image from --inventory (conf/inventory/ibm-rhel-9.8.yaml or
+# ibm-rhel-10.2.yaml). See tests/cephadm/cephadm_agent/CONTEXT.md.
+# ==================================================================================
+tests:
+  - test:
+      name: Install ceph pre-requisites
+      desc: Installation of ceph pre-requisites
+      module: install_prereq.py
+      abort-on-fail: true
+      destroy-cluster: false
+
+  - test:
+      name: Cephadm Bootstrap (1 host, use_agent)
+      desc: Bootstrap single-host cluster with mgr/cephadm/use_agent=true
+      module: test_bootstrap.py
+      config:
+        command: bootstrap
+        base_cmd_args:
+          verbose: true
+        args:
+          custom_image: true
+          mon-ip: "node1"
+          orphan-initial-daemons: true
+          # monitoring stack enabled (prometheus/grafana/alertmanager/node-exporter)
+          # use_agent via bootstrap --config (independent of PR #6310 custom-config)
+          config:
+            mgr:
+              mgr/cephadm/use_agent: true
+      destroy-cluster: false
+      abort-on-fail: true
+
+  - test:
+      name: Cephadm agent burst scale TC-B1 single-burst deployment
+      desc: >
+        TC-B1: add all 248 remaining hosts with ONE orch apply host spec;
+        wait hosts/agents/OSDs; deploy mon+mgr (one per zone), OSD drivegroup
+        and the monitoring stack. Fail here aborts the remaining TCs.
+      module: cephadm_agent.test_agent_scale_burst_deploy.py
+      abort-on-fail: true
+      destroy-cluster: false
+      config:
+        scale: &agent_burst_scale_249
+          # topology of conf/umbrella/scale/agent/249-node-agent-scale.yaml
+          expected_hosts: 249
+          expected_osds: 1080
+          zones: [zone-1, zone-2, zone-3]
+          mon_count: 3
+          mgr_count: 3
+          mds_count: 36          # 12 per zone on the mds-nfs hosts
+          mds_max_active: 18     # half active, half standby-replay
+          rgw_count: 45          # 15 per zone on the rgw hosts
+          nfs_clusters: 5        # each daemon pinned to one zone
+          # services
+          fs_name: burstfs
+          osd_service_id: burst-all-devices
+          rgw_service_id: burst
+          rgw_realm: burst
+          rgw_zonegroup: burst
+          rgw_zone: burst
+          rgw_port: 8080
+          rgw_user_id: burst-scale
+          rgw_transport: s3       # falls back to rados when boto3 unavailable
+          ec_profile: fastec-2-2  # k=2 m=2 + fast_read
+          ec_k: 2
+          ec_m: 2
+          rgw_data_pool: burst-rgw-data
+          rgw_index_pool: burst-rgw-index
+          rgw_non_ec_pool: burst-rgw-non-ec
+          nfs_service_prefix: burst-nfs-
+          nfs_base_port: 2049
+          nfs_monitoring_base_port: 19000
+          nfs_subvol_group: burstnfs
+          # TC-B5 mgr failover / agent status
+          mgr_failover_timeout: 300
+          agent_status_timeout: 900
+          retarget_timeout: 3600
+          retarget_sample_limit: 12   # zone-spread sample; 0 = all agents
+          agent_down_clear_timeout: 1800
+          check_host_per_zone: 1      # osd hosts per zone to time check-host on
+          # timeouts (seconds)
+          host_timeout: 7200
+          agent_timeout: 7200
+          osd_timeout: 21600
+          service_timeout: 7200
+          mds_state_timeout: 3600
+          orch_cmd_timeout: 14400
+          cmd_timeout: 1800
+          # monitors
+          health_poll_sec: 30
+          mgr_rss_poll_sec: 30
+          orch_status_poll_sec: 30
+          agent_stats_poll_sec: 60   # ceph cephadm agent-stats sampler
+          fail_on_agent_down: true
+          max_mgr_rss_growth_kb: 0   # 0 = report only
+          # mgr RSS spike (>= +20% over the lowest sample) -> py-spy capture
+          # on the active mgr host: `py-spy dump` + `py-spy record --gil`
+          mgr_rss_spike_threshold_pct: 20.0  # 0 disables
+          mgr_rss_spike_min_samples: 5
+          mgr_rss_spike_cooldown_sec: 900
+          mgr_rss_spike_max_captures: 3
+          pyspy_record_duration: 60
+          agent_stats_max_bad_metadata: 0    # 0 = report only
+          agent_stats_max_handler_errors: 0  # 0 = report only
+          # fill + steady IO
+          fill_target_raw_percent: 20.0  # ~10% stored at EC 2+2
+          fill_timeout: 86400
+          fill_poll_sec: 60
+          object_size: 4194304
+          read_ratio: 0.7
+          read_ratio_tolerance: 0.10
+          soak_duration: 3600
+          soak_check_interval: 300
+          client_max_errors: 100
+          orch_probe_under_io: true
+          # optional mounted share for timing artifacts
+          timing_share: ""
+
+  - test:
+      name: Cephadm agent burst scale TC-B2 protocol services
+      desc: >
+        TC-B2: CephFS+MDS (18 up:active / 18 up:standby-replay), RGW with
+        fastEC 2+2 data pool (45 daemons), 5 NFS clusters zone-pinned.
+      module: cephadm_agent.test_agent_scale_burst_services.py
+      abort-on-fail: true
+      destroy-cluster: false
+      config:
+        scale: *agent_burst_scale_249
+
+  - test:
+      name: Cephadm agent burst scale TC-B3 client fill + steady IO
+      desc: >
+        TC-B3: half the clients fill via RGW (fastEC pool), half via NFS
+        until ~10% stored / ~20% raw; then all clients run 70% read +
+        30% write for the rest of the suite.
+      module: cephadm_agent.test_agent_scale_burst_fill.py
+      abort-on-fail: true
+      destroy-cluster: false
+      config:
+        scale: *agent_burst_scale_249
+
+  - test:
+      name: Cephadm agent burst scale TC-B5 mgr failover under IO
+      desc: >
+        TC-B5: `ceph mgr fail` while the clients run 70/30 IO; agent status
+        post-failover (N/N running, zone-spread retarget sample,
+        CEPHADM_AGENT_DOWN clears) and timed `cephadm check-host` on the new
+        active mgr host + one osd host per zone.
+      module: cephadm_agent.test_agent_scale_burst_mgr_failover.py
+      abort-on-fail: true
+      destroy-cluster: false
+      config:
+        scale: *agent_burst_scale_249
+
+  - test:
+      name: Cephadm agent burst scale TC-B4 steady soak + final report
+      desc: >
+        TC-B4: soak under the 70/30 client IO with mgr-RSS and orch-op
+        timing monitors; final gates (no CEPHADM_AGENT_DOWN, MDS 18+18,
+        read ratio within tolerance); stop IO and aggregate client stats.
+      module: cephadm_agent.test_agent_scale_burst_steady.py
+      destroy-cluster: false
+      config:
+        scale: *agent_burst_scale_249
