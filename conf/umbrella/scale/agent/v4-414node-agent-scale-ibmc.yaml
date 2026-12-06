@@ -1,0 +1,3125 @@
+# ==================================================================================
+# cephadm agent scale layout v4 — IBM Cloud (ibmc), VPC vpc-scale-tokyo.
+#
+# Per-zone shape (zones jp-tok-1/2/3), 100 OSD hosts per zone:
+#
+#   role      per zone   total   node range per zone
+#   mon-mgr       1         3    see below (node1 also bootstrap/_admin + monitoring)
+#   osd        100      300    8 data volumes each -> 2400 OSDs
+#   mds-nfs      12        36    mds + nfs colocated
+#   rgw          15        45
+#   clients      10        30
+#
+# Zone blocks (location: drives VM placement per zone; also exposes the
+# grouping to tests via get_nodes_in_location):
+#   jp-tok-1: node1 mon-mgr | node2-node101 osd | node102-node113 mds-nfs | node114-node128 rgw | node129-node138 client
+#   jp-tok-2: node139 mon-mgr | node140-node239 osd | node240-node251 mds-nfs | node252-node266 rgw | node267-node276 client
+#   jp-tok-3: node277 mon-mgr | node278-node377 osd | node378-node389 mds-nfs | node390-node404 rgw | node405-node414 client
+#
+# Totals: 414 nodes, 2400 OSD data volumes (15 GiB) + 414 boot volumes.
+# All-bx2-2x8 (as deployed): 828 vCPU; with mon-mgr/mds-nfs as cx2-4x16: 906 vCPU.
+#
+# Quota check (region jp-tok limits: 1600 vCPU, 6000 block volumes):
+#   vCPU : 828 (all bx2-2x8) / 906 (39x cx2-4x16) of 1600
+#   volumes: 2400 data + 414 boot = 2814 of 6000
+#
+# VPC: conf/ibmc/vpc-scale-tokyo.yaml (--custom-config ibmc_vpc=vpc-scale-tokyo)
+# Guest image comes from --inventory (ibm-rhel-9.8.yaml / ibm-rhel-10.2.yaml);
+# per-node image-name is omitted so it cannot override the inventory image.
+#
+# Suite (to be added): suites/umbrella/scale/agent/tier3-cephadm-agent-scale-v4.yaml
+#
+# PLACEMENT (cephci ibmc provisioner, ceph/utils.py create_ibmc_ceph_nodes):
+#   - Datacenter affinity: every node here carries a `location` matching a
+#     VPC datacenter, so VMs are placed in their zone and attached to a
+#     subnet from subnet_catalog[zone]["ceph"], rotating round-robin across
+#     the zone's racks. Nodes without a `location` (none here) would use the
+#     run's randomly picked datacenter, as before.
+#   - ONE vm profile per run (VPC conf `profile: bx2-2x8` or --custom-config
+#     ibmc_profile=...): the mon-mgr/mds-nfs nodes cannot be sized cx2-4x16
+#     per-node today; the whole cluster deploys bx2-2x8 (quota numbers above
+#     include the all-bx2 figure for this reason).
+#   - Provisioning throttle: spawns paced at a constant 1s interval with a
+#     50-wide worker pool (previously a 5s/node cumulative stagger and a
+#     ~12-wide pool); fleet cleanup follows the same pacing. Override via
+#     --custom-config ibmc_spawn_interval=<secs> / ibmc_max_workers=<n>;
+#     HTTP 429 rate-limit responses are retried with backoff per the
+#     Retry-After header.
+# ==================================================================================
+globals:
+  - ceph-cluster:
+      name: ceph
+
+      # ---- jp-tok-1: mon-mgr + 100 osd + 12 mds-nfs + 15 rgw + 10 clients ----
+      node1:
+        role:
+          - _admin
+          - installer
+          - mon
+          - mgr
+          - node-exporter
+          - alertmanager
+          - grafana
+          - prometheus
+          - crash
+        location: jp-tok-1
+      node2:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-1
+        no-of-volumes: 8
+        disk-size: 15
+      node3:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-1
+        no-of-volumes: 8
+        disk-size: 15
+      node4:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-1
+        no-of-volumes: 8
+        disk-size: 15
+      node5:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-1
+        no-of-volumes: 8
+        disk-size: 15
+      node6:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-1
+        no-of-volumes: 8
+        disk-size: 15
+      node7:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-1
+        no-of-volumes: 8
+        disk-size: 15
+      node8:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-1
+        no-of-volumes: 8
+        disk-size: 15
+      node9:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-1
+        no-of-volumes: 8
+        disk-size: 15
+      node10:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-1
+        no-of-volumes: 8
+        disk-size: 15
+      node11:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-1
+        no-of-volumes: 8
+        disk-size: 15
+      node12:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-1
+        no-of-volumes: 8
+        disk-size: 15
+      node13:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-1
+        no-of-volumes: 8
+        disk-size: 15
+      node14:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-1
+        no-of-volumes: 8
+        disk-size: 15
+      node15:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-1
+        no-of-volumes: 8
+        disk-size: 15
+      node16:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-1
+        no-of-volumes: 8
+        disk-size: 15
+      node17:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-1
+        no-of-volumes: 8
+        disk-size: 15
+      node18:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-1
+        no-of-volumes: 8
+        disk-size: 15
+      node19:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-1
+        no-of-volumes: 8
+        disk-size: 15
+      node20:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-1
+        no-of-volumes: 8
+        disk-size: 15
+      node21:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-1
+        no-of-volumes: 8
+        disk-size: 15
+      node22:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-1
+        no-of-volumes: 8
+        disk-size: 15
+      node23:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-1
+        no-of-volumes: 8
+        disk-size: 15
+      node24:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-1
+        no-of-volumes: 8
+        disk-size: 15
+      node25:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-1
+        no-of-volumes: 8
+        disk-size: 15
+      node26:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-1
+        no-of-volumes: 8
+        disk-size: 15
+      node27:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-1
+        no-of-volumes: 8
+        disk-size: 15
+      node28:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-1
+        no-of-volumes: 8
+        disk-size: 15
+      node29:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-1
+        no-of-volumes: 8
+        disk-size: 15
+      node30:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-1
+        no-of-volumes: 8
+        disk-size: 15
+      node31:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-1
+        no-of-volumes: 8
+        disk-size: 15
+      node32:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-1
+        no-of-volumes: 8
+        disk-size: 15
+      node33:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-1
+        no-of-volumes: 8
+        disk-size: 15
+      node34:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-1
+        no-of-volumes: 8
+        disk-size: 15
+      node35:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-1
+        no-of-volumes: 8
+        disk-size: 15
+      node36:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-1
+        no-of-volumes: 8
+        disk-size: 15
+      node37:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-1
+        no-of-volumes: 8
+        disk-size: 15
+      node38:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-1
+        no-of-volumes: 8
+        disk-size: 15
+      node39:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-1
+        no-of-volumes: 8
+        disk-size: 15
+      node40:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-1
+        no-of-volumes: 8
+        disk-size: 15
+      node41:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-1
+        no-of-volumes: 8
+        disk-size: 15
+      node42:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-1
+        no-of-volumes: 8
+        disk-size: 15
+      node43:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-1
+        no-of-volumes: 8
+        disk-size: 15
+      node44:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-1
+        no-of-volumes: 8
+        disk-size: 15
+      node45:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-1
+        no-of-volumes: 8
+        disk-size: 15
+      node46:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-1
+        no-of-volumes: 8
+        disk-size: 15
+      node47:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-1
+        no-of-volumes: 8
+        disk-size: 15
+      node48:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-1
+        no-of-volumes: 8
+        disk-size: 15
+      node49:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-1
+        no-of-volumes: 8
+        disk-size: 15
+      node50:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-1
+        no-of-volumes: 8
+        disk-size: 15
+      node51:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-1
+        no-of-volumes: 8
+        disk-size: 15
+      node52:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-1
+        no-of-volumes: 8
+        disk-size: 15
+      node53:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-1
+        no-of-volumes: 8
+        disk-size: 15
+      node54:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-1
+        no-of-volumes: 8
+        disk-size: 15
+      node55:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-1
+        no-of-volumes: 8
+        disk-size: 15
+      node56:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-1
+        no-of-volumes: 8
+        disk-size: 15
+      node57:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-1
+        no-of-volumes: 8
+        disk-size: 15
+      node58:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-1
+        no-of-volumes: 8
+        disk-size: 15
+      node59:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-1
+        no-of-volumes: 8
+        disk-size: 15
+      node60:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-1
+        no-of-volumes: 8
+        disk-size: 15
+      node61:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-1
+        no-of-volumes: 8
+        disk-size: 15
+      node62:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-1
+        no-of-volumes: 8
+        disk-size: 15
+      node63:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-1
+        no-of-volumes: 8
+        disk-size: 15
+      node64:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-1
+        no-of-volumes: 8
+        disk-size: 15
+      node65:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-1
+        no-of-volumes: 8
+        disk-size: 15
+      node66:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-1
+        no-of-volumes: 8
+        disk-size: 15
+      node67:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-1
+        no-of-volumes: 8
+        disk-size: 15
+      node68:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-1
+        no-of-volumes: 8
+        disk-size: 15
+      node69:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-1
+        no-of-volumes: 8
+        disk-size: 15
+      node70:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-1
+        no-of-volumes: 8
+        disk-size: 15
+      node71:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-1
+        no-of-volumes: 8
+        disk-size: 15
+      node72:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-1
+        no-of-volumes: 8
+        disk-size: 15
+      node73:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-1
+        no-of-volumes: 8
+        disk-size: 15
+      node74:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-1
+        no-of-volumes: 8
+        disk-size: 15
+      node75:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-1
+        no-of-volumes: 8
+        disk-size: 15
+      node76:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-1
+        no-of-volumes: 8
+        disk-size: 15
+      node77:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-1
+        no-of-volumes: 8
+        disk-size: 15
+      node78:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-1
+        no-of-volumes: 8
+        disk-size: 15
+      node79:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-1
+        no-of-volumes: 8
+        disk-size: 15
+      node80:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-1
+        no-of-volumes: 8
+        disk-size: 15
+      node81:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-1
+        no-of-volumes: 8
+        disk-size: 15
+      node82:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-1
+        no-of-volumes: 8
+        disk-size: 15
+      node83:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-1
+        no-of-volumes: 8
+        disk-size: 15
+      node84:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-1
+        no-of-volumes: 8
+        disk-size: 15
+      node85:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-1
+        no-of-volumes: 8
+        disk-size: 15
+      node86:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-1
+        no-of-volumes: 8
+        disk-size: 15
+      node87:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-1
+        no-of-volumes: 8
+        disk-size: 15
+      node88:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-1
+        no-of-volumes: 8
+        disk-size: 15
+      node89:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-1
+        no-of-volumes: 8
+        disk-size: 15
+      node90:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-1
+        no-of-volumes: 8
+        disk-size: 15
+      node91:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-1
+        no-of-volumes: 8
+        disk-size: 15
+      node92:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-1
+        no-of-volumes: 8
+        disk-size: 15
+      node93:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-1
+        no-of-volumes: 8
+        disk-size: 15
+      node94:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-1
+        no-of-volumes: 8
+        disk-size: 15
+      node95:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-1
+        no-of-volumes: 8
+        disk-size: 15
+      node96:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-1
+        no-of-volumes: 8
+        disk-size: 15
+      node97:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-1
+        no-of-volumes: 8
+        disk-size: 15
+      node98:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-1
+        no-of-volumes: 8
+        disk-size: 15
+      node99:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-1
+        no-of-volumes: 8
+        disk-size: 15
+      node100:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-1
+        no-of-volumes: 8
+        disk-size: 15
+      node101:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-1
+        no-of-volumes: 8
+        disk-size: 15
+      node102:
+        role:
+          - mds
+          - nfs
+          - node-exporter
+          - crash
+        location: jp-tok-1
+      node103:
+        role:
+          - mds
+          - nfs
+          - node-exporter
+          - crash
+        location: jp-tok-1
+      node104:
+        role:
+          - mds
+          - nfs
+          - node-exporter
+          - crash
+        location: jp-tok-1
+      node105:
+        role:
+          - mds
+          - nfs
+          - node-exporter
+          - crash
+        location: jp-tok-1
+      node106:
+        role:
+          - mds
+          - nfs
+          - node-exporter
+          - crash
+        location: jp-tok-1
+      node107:
+        role:
+          - mds
+          - nfs
+          - node-exporter
+          - crash
+        location: jp-tok-1
+      node108:
+        role:
+          - mds
+          - nfs
+          - node-exporter
+          - crash
+        location: jp-tok-1
+      node109:
+        role:
+          - mds
+          - nfs
+          - node-exporter
+          - crash
+        location: jp-tok-1
+      node110:
+        role:
+          - mds
+          - nfs
+          - node-exporter
+          - crash
+        location: jp-tok-1
+      node111:
+        role:
+          - mds
+          - nfs
+          - node-exporter
+          - crash
+        location: jp-tok-1
+      node112:
+        role:
+          - mds
+          - nfs
+          - node-exporter
+          - crash
+        location: jp-tok-1
+      node113:
+        role:
+          - mds
+          - nfs
+          - node-exporter
+          - crash
+        location: jp-tok-1
+      node114:
+        role:
+          - rgw
+          - node-exporter
+          - crash
+        location: jp-tok-1
+      node115:
+        role:
+          - rgw
+          - node-exporter
+          - crash
+        location: jp-tok-1
+      node116:
+        role:
+          - rgw
+          - node-exporter
+          - crash
+        location: jp-tok-1
+      node117:
+        role:
+          - rgw
+          - node-exporter
+          - crash
+        location: jp-tok-1
+      node118:
+        role:
+          - rgw
+          - node-exporter
+          - crash
+        location: jp-tok-1
+      node119:
+        role:
+          - rgw
+          - node-exporter
+          - crash
+        location: jp-tok-1
+      node120:
+        role:
+          - rgw
+          - node-exporter
+          - crash
+        location: jp-tok-1
+      node121:
+        role:
+          - rgw
+          - node-exporter
+          - crash
+        location: jp-tok-1
+      node122:
+        role:
+          - rgw
+          - node-exporter
+          - crash
+        location: jp-tok-1
+      node123:
+        role:
+          - rgw
+          - node-exporter
+          - crash
+        location: jp-tok-1
+      node124:
+        role:
+          - rgw
+          - node-exporter
+          - crash
+        location: jp-tok-1
+      node125:
+        role:
+          - rgw
+          - node-exporter
+          - crash
+        location: jp-tok-1
+      node126:
+        role:
+          - rgw
+          - node-exporter
+          - crash
+        location: jp-tok-1
+      node127:
+        role:
+          - rgw
+          - node-exporter
+          - crash
+        location: jp-tok-1
+      node128:
+        role:
+          - rgw
+          - node-exporter
+          - crash
+        location: jp-tok-1
+      node129:
+        role:
+          - client
+        location: jp-tok-1
+      node130:
+        role:
+          - client
+        location: jp-tok-1
+      node131:
+        role:
+          - client
+        location: jp-tok-1
+      node132:
+        role:
+          - client
+        location: jp-tok-1
+      node133:
+        role:
+          - client
+        location: jp-tok-1
+      node134:
+        role:
+          - client
+        location: jp-tok-1
+      node135:
+        role:
+          - client
+        location: jp-tok-1
+      node136:
+        role:
+          - client
+        location: jp-tok-1
+      node137:
+        role:
+          - client
+        location: jp-tok-1
+      node138:
+        role:
+          - client
+        location: jp-tok-1
+
+      # ---- jp-tok-2: mon-mgr + 100 osd + 12 mds-nfs + 15 rgw + 10 clients ----
+      node139:
+        role:
+          - mon
+          - mgr
+          - node-exporter
+          - crash
+        location: jp-tok-2
+      node140:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-2
+        no-of-volumes: 8
+        disk-size: 15
+      node141:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-2
+        no-of-volumes: 8
+        disk-size: 15
+      node142:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-2
+        no-of-volumes: 8
+        disk-size: 15
+      node143:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-2
+        no-of-volumes: 8
+        disk-size: 15
+      node144:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-2
+        no-of-volumes: 8
+        disk-size: 15
+      node145:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-2
+        no-of-volumes: 8
+        disk-size: 15
+      node146:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-2
+        no-of-volumes: 8
+        disk-size: 15
+      node147:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-2
+        no-of-volumes: 8
+        disk-size: 15
+      node148:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-2
+        no-of-volumes: 8
+        disk-size: 15
+      node149:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-2
+        no-of-volumes: 8
+        disk-size: 15
+      node150:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-2
+        no-of-volumes: 8
+        disk-size: 15
+      node151:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-2
+        no-of-volumes: 8
+        disk-size: 15
+      node152:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-2
+        no-of-volumes: 8
+        disk-size: 15
+      node153:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-2
+        no-of-volumes: 8
+        disk-size: 15
+      node154:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-2
+        no-of-volumes: 8
+        disk-size: 15
+      node155:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-2
+        no-of-volumes: 8
+        disk-size: 15
+      node156:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-2
+        no-of-volumes: 8
+        disk-size: 15
+      node157:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-2
+        no-of-volumes: 8
+        disk-size: 15
+      node158:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-2
+        no-of-volumes: 8
+        disk-size: 15
+      node159:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-2
+        no-of-volumes: 8
+        disk-size: 15
+      node160:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-2
+        no-of-volumes: 8
+        disk-size: 15
+      node161:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-2
+        no-of-volumes: 8
+        disk-size: 15
+      node162:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-2
+        no-of-volumes: 8
+        disk-size: 15
+      node163:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-2
+        no-of-volumes: 8
+        disk-size: 15
+      node164:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-2
+        no-of-volumes: 8
+        disk-size: 15
+      node165:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-2
+        no-of-volumes: 8
+        disk-size: 15
+      node166:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-2
+        no-of-volumes: 8
+        disk-size: 15
+      node167:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-2
+        no-of-volumes: 8
+        disk-size: 15
+      node168:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-2
+        no-of-volumes: 8
+        disk-size: 15
+      node169:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-2
+        no-of-volumes: 8
+        disk-size: 15
+      node170:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-2
+        no-of-volumes: 8
+        disk-size: 15
+      node171:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-2
+        no-of-volumes: 8
+        disk-size: 15
+      node172:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-2
+        no-of-volumes: 8
+        disk-size: 15
+      node173:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-2
+        no-of-volumes: 8
+        disk-size: 15
+      node174:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-2
+        no-of-volumes: 8
+        disk-size: 15
+      node175:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-2
+        no-of-volumes: 8
+        disk-size: 15
+      node176:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-2
+        no-of-volumes: 8
+        disk-size: 15
+      node177:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-2
+        no-of-volumes: 8
+        disk-size: 15
+      node178:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-2
+        no-of-volumes: 8
+        disk-size: 15
+      node179:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-2
+        no-of-volumes: 8
+        disk-size: 15
+      node180:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-2
+        no-of-volumes: 8
+        disk-size: 15
+      node181:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-2
+        no-of-volumes: 8
+        disk-size: 15
+      node182:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-2
+        no-of-volumes: 8
+        disk-size: 15
+      node183:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-2
+        no-of-volumes: 8
+        disk-size: 15
+      node184:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-2
+        no-of-volumes: 8
+        disk-size: 15
+      node185:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-2
+        no-of-volumes: 8
+        disk-size: 15
+      node186:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-2
+        no-of-volumes: 8
+        disk-size: 15
+      node187:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-2
+        no-of-volumes: 8
+        disk-size: 15
+      node188:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-2
+        no-of-volumes: 8
+        disk-size: 15
+      node189:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-2
+        no-of-volumes: 8
+        disk-size: 15
+      node190:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-2
+        no-of-volumes: 8
+        disk-size: 15
+      node191:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-2
+        no-of-volumes: 8
+        disk-size: 15
+      node192:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-2
+        no-of-volumes: 8
+        disk-size: 15
+      node193:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-2
+        no-of-volumes: 8
+        disk-size: 15
+      node194:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-2
+        no-of-volumes: 8
+        disk-size: 15
+      node195:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-2
+        no-of-volumes: 8
+        disk-size: 15
+      node196:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-2
+        no-of-volumes: 8
+        disk-size: 15
+      node197:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-2
+        no-of-volumes: 8
+        disk-size: 15
+      node198:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-2
+        no-of-volumes: 8
+        disk-size: 15
+      node199:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-2
+        no-of-volumes: 8
+        disk-size: 15
+      node200:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-2
+        no-of-volumes: 8
+        disk-size: 15
+      node201:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-2
+        no-of-volumes: 8
+        disk-size: 15
+      node202:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-2
+        no-of-volumes: 8
+        disk-size: 15
+      node203:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-2
+        no-of-volumes: 8
+        disk-size: 15
+      node204:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-2
+        no-of-volumes: 8
+        disk-size: 15
+      node205:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-2
+        no-of-volumes: 8
+        disk-size: 15
+      node206:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-2
+        no-of-volumes: 8
+        disk-size: 15
+      node207:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-2
+        no-of-volumes: 8
+        disk-size: 15
+      node208:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-2
+        no-of-volumes: 8
+        disk-size: 15
+      node209:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-2
+        no-of-volumes: 8
+        disk-size: 15
+      node210:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-2
+        no-of-volumes: 8
+        disk-size: 15
+      node211:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-2
+        no-of-volumes: 8
+        disk-size: 15
+      node212:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-2
+        no-of-volumes: 8
+        disk-size: 15
+      node213:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-2
+        no-of-volumes: 8
+        disk-size: 15
+      node214:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-2
+        no-of-volumes: 8
+        disk-size: 15
+      node215:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-2
+        no-of-volumes: 8
+        disk-size: 15
+      node216:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-2
+        no-of-volumes: 8
+        disk-size: 15
+      node217:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-2
+        no-of-volumes: 8
+        disk-size: 15
+      node218:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-2
+        no-of-volumes: 8
+        disk-size: 15
+      node219:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-2
+        no-of-volumes: 8
+        disk-size: 15
+      node220:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-2
+        no-of-volumes: 8
+        disk-size: 15
+      node221:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-2
+        no-of-volumes: 8
+        disk-size: 15
+      node222:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-2
+        no-of-volumes: 8
+        disk-size: 15
+      node223:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-2
+        no-of-volumes: 8
+        disk-size: 15
+      node224:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-2
+        no-of-volumes: 8
+        disk-size: 15
+      node225:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-2
+        no-of-volumes: 8
+        disk-size: 15
+      node226:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-2
+        no-of-volumes: 8
+        disk-size: 15
+      node227:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-2
+        no-of-volumes: 8
+        disk-size: 15
+      node228:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-2
+        no-of-volumes: 8
+        disk-size: 15
+      node229:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-2
+        no-of-volumes: 8
+        disk-size: 15
+      node230:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-2
+        no-of-volumes: 8
+        disk-size: 15
+      node231:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-2
+        no-of-volumes: 8
+        disk-size: 15
+      node232:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-2
+        no-of-volumes: 8
+        disk-size: 15
+      node233:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-2
+        no-of-volumes: 8
+        disk-size: 15
+      node234:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-2
+        no-of-volumes: 8
+        disk-size: 15
+      node235:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-2
+        no-of-volumes: 8
+        disk-size: 15
+      node236:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-2
+        no-of-volumes: 8
+        disk-size: 15
+      node237:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-2
+        no-of-volumes: 8
+        disk-size: 15
+      node238:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-2
+        no-of-volumes: 8
+        disk-size: 15
+      node239:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-2
+        no-of-volumes: 8
+        disk-size: 15
+      node240:
+        role:
+          - mds
+          - nfs
+          - node-exporter
+          - crash
+        location: jp-tok-2
+      node241:
+        role:
+          - mds
+          - nfs
+          - node-exporter
+          - crash
+        location: jp-tok-2
+      node242:
+        role:
+          - mds
+          - nfs
+          - node-exporter
+          - crash
+        location: jp-tok-2
+      node243:
+        role:
+          - mds
+          - nfs
+          - node-exporter
+          - crash
+        location: jp-tok-2
+      node244:
+        role:
+          - mds
+          - nfs
+          - node-exporter
+          - crash
+        location: jp-tok-2
+      node245:
+        role:
+          - mds
+          - nfs
+          - node-exporter
+          - crash
+        location: jp-tok-2
+      node246:
+        role:
+          - mds
+          - nfs
+          - node-exporter
+          - crash
+        location: jp-tok-2
+      node247:
+        role:
+          - mds
+          - nfs
+          - node-exporter
+          - crash
+        location: jp-tok-2
+      node248:
+        role:
+          - mds
+          - nfs
+          - node-exporter
+          - crash
+        location: jp-tok-2
+      node249:
+        role:
+          - mds
+          - nfs
+          - node-exporter
+          - crash
+        location: jp-tok-2
+      node250:
+        role:
+          - mds
+          - nfs
+          - node-exporter
+          - crash
+        location: jp-tok-2
+      node251:
+        role:
+          - mds
+          - nfs
+          - node-exporter
+          - crash
+        location: jp-tok-2
+      node252:
+        role:
+          - rgw
+          - node-exporter
+          - crash
+        location: jp-tok-2
+      node253:
+        role:
+          - rgw
+          - node-exporter
+          - crash
+        location: jp-tok-2
+      node254:
+        role:
+          - rgw
+          - node-exporter
+          - crash
+        location: jp-tok-2
+      node255:
+        role:
+          - rgw
+          - node-exporter
+          - crash
+        location: jp-tok-2
+      node256:
+        role:
+          - rgw
+          - node-exporter
+          - crash
+        location: jp-tok-2
+      node257:
+        role:
+          - rgw
+          - node-exporter
+          - crash
+        location: jp-tok-2
+      node258:
+        role:
+          - rgw
+          - node-exporter
+          - crash
+        location: jp-tok-2
+      node259:
+        role:
+          - rgw
+          - node-exporter
+          - crash
+        location: jp-tok-2
+      node260:
+        role:
+          - rgw
+          - node-exporter
+          - crash
+        location: jp-tok-2
+      node261:
+        role:
+          - rgw
+          - node-exporter
+          - crash
+        location: jp-tok-2
+      node262:
+        role:
+          - rgw
+          - node-exporter
+          - crash
+        location: jp-tok-2
+      node263:
+        role:
+          - rgw
+          - node-exporter
+          - crash
+        location: jp-tok-2
+      node264:
+        role:
+          - rgw
+          - node-exporter
+          - crash
+        location: jp-tok-2
+      node265:
+        role:
+          - rgw
+          - node-exporter
+          - crash
+        location: jp-tok-2
+      node266:
+        role:
+          - rgw
+          - node-exporter
+          - crash
+        location: jp-tok-2
+      node267:
+        role:
+          - client
+        location: jp-tok-2
+      node268:
+        role:
+          - client
+        location: jp-tok-2
+      node269:
+        role:
+          - client
+        location: jp-tok-2
+      node270:
+        role:
+          - client
+        location: jp-tok-2
+      node271:
+        role:
+          - client
+        location: jp-tok-2
+      node272:
+        role:
+          - client
+        location: jp-tok-2
+      node273:
+        role:
+          - client
+        location: jp-tok-2
+      node274:
+        role:
+          - client
+        location: jp-tok-2
+      node275:
+        role:
+          - client
+        location: jp-tok-2
+      node276:
+        role:
+          - client
+        location: jp-tok-2
+
+      # ---- jp-tok-3: mon-mgr + 100 osd + 12 mds-nfs + 15 rgw + 10 clients ----
+      node277:
+        role:
+          - mon
+          - mgr
+          - node-exporter
+          - crash
+        location: jp-tok-3
+      node278:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-3
+        no-of-volumes: 8
+        disk-size: 15
+      node279:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-3
+        no-of-volumes: 8
+        disk-size: 15
+      node280:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-3
+        no-of-volumes: 8
+        disk-size: 15
+      node281:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-3
+        no-of-volumes: 8
+        disk-size: 15
+      node282:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-3
+        no-of-volumes: 8
+        disk-size: 15
+      node283:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-3
+        no-of-volumes: 8
+        disk-size: 15
+      node284:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-3
+        no-of-volumes: 8
+        disk-size: 15
+      node285:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-3
+        no-of-volumes: 8
+        disk-size: 15
+      node286:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-3
+        no-of-volumes: 8
+        disk-size: 15
+      node287:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-3
+        no-of-volumes: 8
+        disk-size: 15
+      node288:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-3
+        no-of-volumes: 8
+        disk-size: 15
+      node289:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-3
+        no-of-volumes: 8
+        disk-size: 15
+      node290:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-3
+        no-of-volumes: 8
+        disk-size: 15
+      node291:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-3
+        no-of-volumes: 8
+        disk-size: 15
+      node292:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-3
+        no-of-volumes: 8
+        disk-size: 15
+      node293:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-3
+        no-of-volumes: 8
+        disk-size: 15
+      node294:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-3
+        no-of-volumes: 8
+        disk-size: 15
+      node295:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-3
+        no-of-volumes: 8
+        disk-size: 15
+      node296:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-3
+        no-of-volumes: 8
+        disk-size: 15
+      node297:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-3
+        no-of-volumes: 8
+        disk-size: 15
+      node298:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-3
+        no-of-volumes: 8
+        disk-size: 15
+      node299:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-3
+        no-of-volumes: 8
+        disk-size: 15
+      node300:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-3
+        no-of-volumes: 8
+        disk-size: 15
+      node301:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-3
+        no-of-volumes: 8
+        disk-size: 15
+      node302:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-3
+        no-of-volumes: 8
+        disk-size: 15
+      node303:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-3
+        no-of-volumes: 8
+        disk-size: 15
+      node304:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-3
+        no-of-volumes: 8
+        disk-size: 15
+      node305:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-3
+        no-of-volumes: 8
+        disk-size: 15
+      node306:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-3
+        no-of-volumes: 8
+        disk-size: 15
+      node307:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-3
+        no-of-volumes: 8
+        disk-size: 15
+      node308:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-3
+        no-of-volumes: 8
+        disk-size: 15
+      node309:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-3
+        no-of-volumes: 8
+        disk-size: 15
+      node310:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-3
+        no-of-volumes: 8
+        disk-size: 15
+      node311:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-3
+        no-of-volumes: 8
+        disk-size: 15
+      node312:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-3
+        no-of-volumes: 8
+        disk-size: 15
+      node313:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-3
+        no-of-volumes: 8
+        disk-size: 15
+      node314:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-3
+        no-of-volumes: 8
+        disk-size: 15
+      node315:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-3
+        no-of-volumes: 8
+        disk-size: 15
+      node316:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-3
+        no-of-volumes: 8
+        disk-size: 15
+      node317:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-3
+        no-of-volumes: 8
+        disk-size: 15
+      node318:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-3
+        no-of-volumes: 8
+        disk-size: 15
+      node319:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-3
+        no-of-volumes: 8
+        disk-size: 15
+      node320:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-3
+        no-of-volumes: 8
+        disk-size: 15
+      node321:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-3
+        no-of-volumes: 8
+        disk-size: 15
+      node322:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-3
+        no-of-volumes: 8
+        disk-size: 15
+      node323:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-3
+        no-of-volumes: 8
+        disk-size: 15
+      node324:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-3
+        no-of-volumes: 8
+        disk-size: 15
+      node325:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-3
+        no-of-volumes: 8
+        disk-size: 15
+      node326:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-3
+        no-of-volumes: 8
+        disk-size: 15
+      node327:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-3
+        no-of-volumes: 8
+        disk-size: 15
+      node328:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-3
+        no-of-volumes: 8
+        disk-size: 15
+      node329:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-3
+        no-of-volumes: 8
+        disk-size: 15
+      node330:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-3
+        no-of-volumes: 8
+        disk-size: 15
+      node331:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-3
+        no-of-volumes: 8
+        disk-size: 15
+      node332:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-3
+        no-of-volumes: 8
+        disk-size: 15
+      node333:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-3
+        no-of-volumes: 8
+        disk-size: 15
+      node334:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-3
+        no-of-volumes: 8
+        disk-size: 15
+      node335:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-3
+        no-of-volumes: 8
+        disk-size: 15
+      node336:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-3
+        no-of-volumes: 8
+        disk-size: 15
+      node337:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-3
+        no-of-volumes: 8
+        disk-size: 15
+      node338:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-3
+        no-of-volumes: 8
+        disk-size: 15
+      node339:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-3
+        no-of-volumes: 8
+        disk-size: 15
+      node340:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-3
+        no-of-volumes: 8
+        disk-size: 15
+      node341:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-3
+        no-of-volumes: 8
+        disk-size: 15
+      node342:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-3
+        no-of-volumes: 8
+        disk-size: 15
+      node343:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-3
+        no-of-volumes: 8
+        disk-size: 15
+      node344:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-3
+        no-of-volumes: 8
+        disk-size: 15
+      node345:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-3
+        no-of-volumes: 8
+        disk-size: 15
+      node346:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-3
+        no-of-volumes: 8
+        disk-size: 15
+      node347:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-3
+        no-of-volumes: 8
+        disk-size: 15
+      node348:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-3
+        no-of-volumes: 8
+        disk-size: 15
+      node349:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-3
+        no-of-volumes: 8
+        disk-size: 15
+      node350:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-3
+        no-of-volumes: 8
+        disk-size: 15
+      node351:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-3
+        no-of-volumes: 8
+        disk-size: 15
+      node352:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-3
+        no-of-volumes: 8
+        disk-size: 15
+      node353:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-3
+        no-of-volumes: 8
+        disk-size: 15
+      node354:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-3
+        no-of-volumes: 8
+        disk-size: 15
+      node355:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-3
+        no-of-volumes: 8
+        disk-size: 15
+      node356:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-3
+        no-of-volumes: 8
+        disk-size: 15
+      node357:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-3
+        no-of-volumes: 8
+        disk-size: 15
+      node358:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-3
+        no-of-volumes: 8
+        disk-size: 15
+      node359:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-3
+        no-of-volumes: 8
+        disk-size: 15
+      node360:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-3
+        no-of-volumes: 8
+        disk-size: 15
+      node361:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-3
+        no-of-volumes: 8
+        disk-size: 15
+      node362:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-3
+        no-of-volumes: 8
+        disk-size: 15
+      node363:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-3
+        no-of-volumes: 8
+        disk-size: 15
+      node364:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-3
+        no-of-volumes: 8
+        disk-size: 15
+      node365:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-3
+        no-of-volumes: 8
+        disk-size: 15
+      node366:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-3
+        no-of-volumes: 8
+        disk-size: 15
+      node367:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-3
+        no-of-volumes: 8
+        disk-size: 15
+      node368:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-3
+        no-of-volumes: 8
+        disk-size: 15
+      node369:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-3
+        no-of-volumes: 8
+        disk-size: 15
+      node370:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-3
+        no-of-volumes: 8
+        disk-size: 15
+      node371:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-3
+        no-of-volumes: 8
+        disk-size: 15
+      node372:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-3
+        no-of-volumes: 8
+        disk-size: 15
+      node373:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-3
+        no-of-volumes: 8
+        disk-size: 15
+      node374:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-3
+        no-of-volumes: 8
+        disk-size: 15
+      node375:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-3
+        no-of-volumes: 8
+        disk-size: 15
+      node376:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-3
+        no-of-volumes: 8
+        disk-size: 15
+      node377:
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location: jp-tok-3
+        no-of-volumes: 8
+        disk-size: 15
+      node378:
+        role:
+          - mds
+          - nfs
+          - node-exporter
+          - crash
+        location: jp-tok-3
+      node379:
+        role:
+          - mds
+          - nfs
+          - node-exporter
+          - crash
+        location: jp-tok-3
+      node380:
+        role:
+          - mds
+          - nfs
+          - node-exporter
+          - crash
+        location: jp-tok-3
+      node381:
+        role:
+          - mds
+          - nfs
+          - node-exporter
+          - crash
+        location: jp-tok-3
+      node382:
+        role:
+          - mds
+          - nfs
+          - node-exporter
+          - crash
+        location: jp-tok-3
+      node383:
+        role:
+          - mds
+          - nfs
+          - node-exporter
+          - crash
+        location: jp-tok-3
+      node384:
+        role:
+          - mds
+          - nfs
+          - node-exporter
+          - crash
+        location: jp-tok-3
+      node385:
+        role:
+          - mds
+          - nfs
+          - node-exporter
+          - crash
+        location: jp-tok-3
+      node386:
+        role:
+          - mds
+          - nfs
+          - node-exporter
+          - crash
+        location: jp-tok-3
+      node387:
+        role:
+          - mds
+          - nfs
+          - node-exporter
+          - crash
+        location: jp-tok-3
+      node388:
+        role:
+          - mds
+          - nfs
+          - node-exporter
+          - crash
+        location: jp-tok-3
+      node389:
+        role:
+          - mds
+          - nfs
+          - node-exporter
+          - crash
+        location: jp-tok-3
+      node390:
+        role:
+          - rgw
+          - node-exporter
+          - crash
+        location: jp-tok-3
+      node391:
+        role:
+          - rgw
+          - node-exporter
+          - crash
+        location: jp-tok-3
+      node392:
+        role:
+          - rgw
+          - node-exporter
+          - crash
+        location: jp-tok-3
+      node393:
+        role:
+          - rgw
+          - node-exporter
+          - crash
+        location: jp-tok-3
+      node394:
+        role:
+          - rgw
+          - node-exporter
+          - crash
+        location: jp-tok-3
+      node395:
+        role:
+          - rgw
+          - node-exporter
+          - crash
+        location: jp-tok-3
+      node396:
+        role:
+          - rgw
+          - node-exporter
+          - crash
+        location: jp-tok-3
+      node397:
+        role:
+          - rgw
+          - node-exporter
+          - crash
+        location: jp-tok-3
+      node398:
+        role:
+          - rgw
+          - node-exporter
+          - crash
+        location: jp-tok-3
+      node399:
+        role:
+          - rgw
+          - node-exporter
+          - crash
+        location: jp-tok-3
+      node400:
+        role:
+          - rgw
+          - node-exporter
+          - crash
+        location: jp-tok-3
+      node401:
+        role:
+          - rgw
+          - node-exporter
+          - crash
+        location: jp-tok-3
+      node402:
+        role:
+          - rgw
+          - node-exporter
+          - crash
+        location: jp-tok-3
+      node403:
+        role:
+          - rgw
+          - node-exporter
+          - crash
+        location: jp-tok-3
+      node404:
+        role:
+          - rgw
+          - node-exporter
+          - crash
+        location: jp-tok-3
+      node405:
+        role:
+          - client
+        location: jp-tok-3
+      node406:
+        role:
+          - client
+        location: jp-tok-3
+      node407:
+        role:
+          - client
+        location: jp-tok-3
+      node408:
+        role:
+          - client
+        location: jp-tok-3
+      node409:
+        role:
+          - client
+        location: jp-tok-3
+      node410:
+        role:
+          - client
+        location: jp-tok-3
+      node411:
+        role:
+          - client
+        location: jp-tok-3
+      node412:
+        role:
+          - client
+        location: jp-tok-3
+      node413:
+        role:
+          - client
+        location: jp-tok-3
+      node414:
+        role:
+          - client
+        location: jp-tok-3

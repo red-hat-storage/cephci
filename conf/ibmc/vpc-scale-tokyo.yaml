@@ -1,6 +1,11 @@
 ---
 # Scale VPC in Tokyo. Region jp-tok, zones jp-tok-1, jp-tok-2, and jp-tok-3.
-# CephCI picks one datacenter per run and uses networks[datacenter] as the only NIC.
+# CephCI picks one datacenter per run and uses networks[datacenter] as the
+# only NIC for nodes without a `location`. Nodes whose cluster conf carries
+# a `location` matching one of the zones above get datacenter affinity:
+# they are placed in that zone and their NIC subnet is picked from
+# subnet_catalog[zone]["ceph"], rotating round-robin across the racks so
+# large fleets spread across the zone's subnets.
 #
 # Subnets already created, for zone N in {1,2,3} and rack M in {1,2,3}:
 #   sn-jp-tok-N-rack-M-ceph
