@@ -48,6 +48,69 @@ class NvmeGw(Cli):
             return out[0].strip()
         return out
 
+    def ok_to_stop(self, pool, group, gw_id=None, disable_if_ok=None, **kwargs):
+        """
+        Check whether a gateway in (pool, group) may be stopped safely.
+
+        Args:
+            pool: NVMe-oF pool name.
+            group: Gateway group name.
+            gw_id: Optional gateway id. When set with disable_if_ok=True, MON
+                admin-disables the gateway if checks pass.
+            disable_if_ok: Optional bool; when True requires gw_id and asks MON
+                to admin-disable the gateway on success.
+            **kwargs: Optional format (e.g. format="json"), check_ec (ignored —
+                this method always captures rc), timeout.
+
+        Returns:
+            Tuple of (rc, stdout, stderr).
+        """
+        cmd = f"{self.base_cmd} ok-to-stop {pool} {group}"
+        if gw_id:
+            cmd += f" {gw_id}"
+        if disable_if_ok is True:
+            cmd += " --disable-if-ok"
+        elif disable_if_ok is False:
+            cmd += " --disable-if-ok=false"
+        if kwargs.get("format"):
+            cmd += f" --format {kwargs.get('format')}"
+
+        timeout = kwargs.get("timeout", 3600)
+        wrapped_cmd = f"{CEPHADM_SHELL_PREFIX}{cmd}"
+        # Prefer verbose so we always get the exit code for assert helpers.
+        try:
+            result = self.ctx.exec_command(
+                cmd=wrapped_cmd,
+                sudo=True,
+                check_ec=False,
+                verbose=True,
+                timeout=timeout,
+            )
+            if isinstance(result, tuple) and len(result) >= 3:
+                out, err, rc = result[0], result[1], result[2]
+                return (
+                    int(rc),
+                    (out or "").strip() if isinstance(out, str) else out,
+                    (err or "").strip() if isinstance(err, str) else err,
+                )
+        except TypeError:
+            # Older exec_command paths may not accept verbose=
+            pass
+
+        out = self.execute(sudo=True, check_ec=False, cmd=cmd, timeout=timeout)
+        stdout, stderr = "", ""
+        if isinstance(out, tuple):
+            stdout = (out[0] or "").strip() if isinstance(out[0], str) else out[0]
+            stderr = (
+                (out[1] or "").strip()
+                if len(out) > 1 and isinstance(out[1], str)
+                else (out[1] if len(out) > 1 else "")
+            )
+        else:
+            stdout = out
+        rc = getattr(self.ctx, "exit_status", 0)
+        return int(rc) if rc is not None else 0, stdout, stderr
+
     def enable(self, gw_id, pool, group, **kwargs):
         """
         Mark a gateway as available (admin control).
