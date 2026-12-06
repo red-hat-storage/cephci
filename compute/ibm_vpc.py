@@ -34,10 +34,13 @@ LOG = Log(__name__)
 # Tuple of exceptions that should trigger retry for DNS operations
 DNS_RETRY_EXCEPTIONS = (ApiException, ConnectionError, ReadTimeout, RequestException)
 
-# HTTP status code IBM Cloud returns when the API rate limit is hit, and how
-# many attempts (with backoff) a rate-limited call gets before giving up.
+# HTTP status code IBM Cloud returns when the API rate limit is hit, how
+# many attempts (with backoff) a rate-limited call gets before giving up,
+# and the maximum total time one call may spend honoring server-requested
+# cooldowns (Retry-After) before falling back to the attempt budget.
 RATE_LIMIT_STATUS = 429
 RATE_LIMIT_TRIES = 5
+RATE_LIMIT_MAX_WAIT = 600
 
 
 class ResourceRecordIterator:
@@ -264,27 +267,45 @@ def retry_on_rate_limit(fn, *args, **kwargs):
                         stays rate limited after the retries.
     """
     backoff = 5
-    for attempt in range(1, RATE_LIMIT_TRIES + 1):
+    attempt = 0
+    cooldown_spent = 0
+    while True:
         try:
             return fn(*args, **kwargs)
         except ApiException as e:
-            if e.code != RATE_LIMIT_STATUS or attempt == RATE_LIMIT_TRIES:
+            if e.code != RATE_LIMIT_STATUS:
                 raise
 
-            delay = backoff
             headers = getattr(getattr(e, "http_response", None), "headers", None)
+            retry_after = None
             if headers:
                 try:
-                    delay = min(int(headers.get("Retry-After")), 60)
+                    # a non-positive Retry-After (retry now) is treated as
+                    # absent so it cannot bypass the attempt budget
+                    retry_after = int(headers.get("Retry-After")) or None
                 except (TypeError, ValueError):
-                    pass
+                    retry_after = None
+
+            if retry_after and cooldown_spent < RATE_LIMIT_MAX_WAIT:
+                # Honor the server-requested cooldown in full (capped at
+                # RATE_LIMIT_MAX_WAIT in total per call). Retrying earlier
+                # would only burn attempt budget while the limit is still
+                # in force, and a cooldown we obeyed does not consume one
+                # of the blind-retry attempts.
+                delay = min(retry_after, RATE_LIMIT_MAX_WAIT - cooldown_spent)
+                cooldown_spent += delay
+            else:
+                attempt += 1
+                if attempt >= RATE_LIMIT_TRIES:
+                    raise
+                delay = backoff
+                backoff = min(backoff * 2, 60)
 
             LOG.warning(
                 f"Rate limited on {getattr(fn, '__name__', 'API call')}"
                 f" (attempt {attempt}), retrying in {delay}s"
             )
             sleep(delay)
-            backoff = min(backoff * 2, 60)
 
 
 def get_resource_id(resource_name: str, response: Dict) -> str:
@@ -719,21 +740,25 @@ class CephVMNodeIBM:
             LOG.debug(f"{node_name} cannot be found.")
             return
 
-        # Wait for the VM to be delete
+        # Wait for the VM to be deleted
         end_time = datetime.now() + timedelta(seconds=600)
         while end_time > datetime.now():
             sleep(5)
             try:
                 resp = retry_on_rate_limit(self.service.get_instance, node_id)
-                if resp.get_status_code == 404:
+                if resp.get_status_code() == 404:
                     LOG.info(f"Successfully removed {node_name}")
                     return
-            except ApiException:
-                LOG.info(f"Successfully removed {node_name}")
-                self.remove_dns_records(zone_name, dns_svc_id)
-                return
+            except ApiException as exc:
+                if exc.code == 404:
+                    LOG.info(f"Successfully removed {node_name}")
+                    self.remove_dns_records(zone_name, dns_svc_id)
+                    return
+                # Anything else (e.g. a 429 that stayed rate limited through
+                # the retry budget, a transient 5xx) must not be reported as
+                # a successful removal -- keep polling until the deadline.
+                LOG.warning(f"get_instance({node_id}) failed: {exc}")
 
-        LOG.debug(resp.get_result())
         raise NodeDeleteFailure(f"Failed to remove {node_name}")
 
     def shutdown(self, wait: bool = False) -> None:

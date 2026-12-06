@@ -58,7 +58,9 @@ def _svc_spec(
 
 def _apply_spec(installer, orch, remote: str, content: str, name: str) -> None:
     write_remote_file(installer, remote, content)
-    orch.timed_orch(
+    # timed_exec: the command already carries its own `cephadm shell` prefix
+    # (the --mount option must precede the first `--`).
+    orch.timed_exec(
         "cephadm shell --mount {0}:{0} -- ceph orch apply -i {0}".format(remote),
         name=name,
     )

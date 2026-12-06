@@ -138,10 +138,11 @@ def cleanup_ibmc_ceph_nodes(ibm_cred, pattern, custom_config=None):
 
     # Pace the removals at a constant interval with a bounded worker pool,
     # using the same throttle knobs as provisioning. DNS record removal is
-    # the Cloudflare-sensitive part of a removal; those calls now back off
-    # per the Retry-After header when rate limited instead of relying on a
-    # delay that grows with the fleet size.
-    spawn_interval = platform.get("spawn_interval", 1.0)
+    # the Cloudflare-sensitive part of a removal: Cloudflare throttles at
+    # the edge (connection blacklisting, not necessarily an IBM-API 429 with
+    # a Retry-After header), so the default interval keeps the historical
+    # one-removal-per-3s pacing rather than provisioning's 1s.
+    spawn_interval = platform.get("spawn_interval", 3.0)
     max_workers = platform.get("max_workers", 50)
 
     counter = 0

@@ -50,6 +50,25 @@ class TestRetryOnRateLimit:
             assert retry_on_rate_limit(fn) == "resp"
         sleep.assert_called_once_with(7)
 
+    def test_long_retry_after_honored_in_full(self):
+        """A long cooldown is slept in full and does not burn attempts."""
+        fn = MagicMock(side_effect=[_rate_limited(retry_after=300), "resp"])
+        with patch("compute.ibm_vpc.sleep") as sleep:
+            assert retry_on_rate_limit(fn) == "resp"
+        sleep.assert_called_once_with(300)
+
+    def test_retry_after_total_cooldown_is_bounded(self):
+        """Honored cooldowns stop after RATE_LIMIT_MAX_WAIT; the blind-retry
+        attempt budget then applies and eventually gives up."""
+        from compute.ibm_vpc import RATE_LIMIT_MAX_WAIT
+
+        fn = MagicMock(side_effect=_rate_limited(retry_after=300))
+        with patch("compute.ibm_vpc.sleep") as sleep:
+            with pytest.raises(ApiException):
+                retry_on_rate_limit(fn)
+        honored = [c for c in sleep.call_args_list if c.args[0] == 300]
+        assert len(honored) == RATE_LIMIT_MAX_WAIT // 300
+
     def test_exponential_backoff_without_retry_after(self):
         fn = MagicMock(side_effect=[_rate_limited()] * 4 + ["resp"])
         with patch("compute.ibm_vpc.sleep") as sleep:
@@ -172,9 +191,10 @@ class TestCleanupIbmcCephNodesThrottle:
         """Removals are paced by a constant interval, not a growing delay."""
         node_cls, parallel_mock, sleep, parallel = self._cleanup(3)
 
-        # the first removal starts immediately, each subsequent one after 1s
-        # (previously: 3s, 6s of cumulative delay)
-        assert sleep.call_args_list == [call(1.0), call(1.0)]
+        # the first removal starts immediately, each subsequent one after 3s
+        # -- the historical Cloudflare-safe pacing (previously: 3s, 6s of
+        # cumulative delay)
+        assert sleep.call_args_list == [call(3.0), call(3.0)]
         parallel_mock.assert_called_once_with(max_workers=50)
         assert node_cls.call_count == 3
         # one removal spawn per discovered instance

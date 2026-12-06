@@ -34,11 +34,10 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from cephadm_agent.helpers import log, setup_run
+from cephadm_agent.helpers import get_node_for_host, log, setup_run
 from cephadm_agent.utils.collate_scale_timings import (
     TIMINGS_AGGREGATE_NAME,
     load_run_timings,
-    publish_timings_to_share,
     write_case_timings,
     write_html_report,
 )
@@ -52,6 +51,10 @@ from cephadm_agent.utils.scale_helpers import (
     wait_for_agents_running,
     wait_for_hosts_online,
     wait_for_osds_up,
+)
+from cephadm_agent.utils.scale_regression_ops import (
+    _publish_share,
+    _resolve_log_dir,
 )
 
 ExecuteFn = Callable[
@@ -167,6 +170,10 @@ def shell_t(installer, cmd: str, timeout: float) -> Tuple[str, str]:
 
 def write_remote_file(node, remote_path: str, content: str) -> None:
     """Write a file on a node via a quoted heredoc (real newlines required)."""
+    if not content.endswith("\n"):
+        # otherwise the heredoc delimiter is glued to the last line and the
+        # remote file ends up with a trailing 'CEPHCI_EOF'
+        content += "\n"
     node.exec_command(
         sudo=True,
         cmd="mkdir -p {0} && cat > {1} <<'CEPHCI_EOF'\n{2}CEPHCI_EOF".format(
@@ -240,13 +247,6 @@ def build_burst_host_spec(nodes: List) -> str:
             for label in labels:
                 lines.append("  - {0}".format(label))
     return "\n".join(lines) + "\n"
-
-
-def get_node_for_host(ceph_cluster, hostname: str):
-    for node in ceph_cluster.get_nodes():
-        if node.hostname == hostname or getattr(node, "shortname", "") == hostname:
-            return node
-    return None
 
 
 def retarget_sample_hosts(ceph_cluster, installer, scale: Dict[str, Any]) -> List[str]:
@@ -329,10 +329,40 @@ class OrchestrationTimer:
         self, cmd: str, name: Optional[str] = None, timeout: Optional[float] = None
     ) -> Tuple[str, str]:
         """Run one cephadm-shell command and record its duration."""
+        return self._timed(
+            cmd, name, lambda c, t: shell_t(self.installer, c, t), timeout
+        )
+
+    def timed_exec(
+        self, cmd: str, name: Optional[str] = None, timeout: Optional[float] = None
+    ) -> Tuple[str, str]:
+        """
+        Run one complete shell command and record its duration.
+
+        Unlike timed_orch, no `cephadm shell -- ` prefix is added: use this
+        for commands that carry their own cephadm invocation, e.g.
+        `cephadm shell --mount <path>:<path> -- ceph orch apply -i <path>`
+        (the mount option must precede the first `--`, so it cannot go
+        through the prefixing timed_orch).
+        """
+        return self._timed(
+            cmd,
+            name,
+            lambda c, t: self.installer.exec_command(sudo=True, cmd=c, timeout=t),
+            timeout,
+        )
+
+    def _timed(
+        self,
+        cmd: str,
+        name: Optional[str],
+        runner: Callable[[str, float], Tuple[str, str]],
+        timeout: Optional[float],
+    ) -> Tuple[str, str]:
         label = name or cmd[:80]
         rec = TimingRecord(name=label, started_at=utc_now())
         t0 = time.time()
-        out, err = shell_t(self.installer, cmd, timeout or self.cmd_timeout)
+        out, err = runner(cmd, timeout or self.cmd_timeout)
         rec.finish(t0, command=cmd)
         with self._lock:
             self.ops.append(rec)
@@ -646,14 +676,6 @@ def raw_used_stats(installer, orch: OrchestrationTimer) -> Dict[str, float]:
     return {"total_bytes": total, "used_bytes": used, "raw_used_percent": pct}
 
 
-def pool_stored_bytes(installer, orch: OrchestrationTimer, pool: str) -> int:
-    out, _ = orch.timed_orch("ceph df -f json", name="ceph_df", timeout=600)
-    for entry in json.loads(out).get("pools", []):
-        if entry.get("name") == pool:
-            return int(entry.get("stored", 0))
-    return 0
-
-
 def pool_size(installer, orch: OrchestrationTimer, pool: str) -> int:
     out, _ = orch.timed_orch(
         "ceph osd pool get {0} size -f json".format(pool),
@@ -858,17 +880,6 @@ def nfs_mount_for_cluster(
 # ---------------------------------------------------------------------------
 
 
-def _resolve_log_dir(kw: Dict[str, Any]) -> Optional[str]:
-    run_config = kw.get("run_config") or {}
-    log_dir = run_config.get("log_dir") or kw.get("log_dir")
-    if log_dir and os.path.isdir(log_dir):
-        return log_dir
-    env_dir = os.environ.get("CEPHCI_LOG_DIR") or os.environ.get("LOGDIR")
-    if env_dir and os.path.isdir(env_dir):
-        return env_dir
-    return None
-
-
 def print_burst_report(
     case_id: str,
     timings: List[TimingRecord],
@@ -987,11 +998,9 @@ def run_burst_case(
         results["orch_ops_summary"] = orch.ops_summary()
         results["agent_stats"] = agent_stats.summary()
 
-        print_burst_report(
-            case_id, timings, monitor, orch, agent_stats, results, log_dir=log_dir
-        )
-        _publish_share(log_dir, scale)
-
+        # Enforce the gates BEFORE reporting/publishing so a failed case
+        # produces exactly one report, carrying error=None only when the
+        # case actually passed.
         downs = monitor.agent_down_events()
         if check_agent_down and scale.get("fail_on_agent_down", True) and downs:
             raise AssertionError(
@@ -1020,6 +1029,11 @@ def run_burst_case(
                         "agent-stats {0}={1} exceeds budget {2} (full summary: "
                         "{3})".format(key, observed, budget, stats_summary)
                     )
+
+        print_burst_report(
+            case_id, timings, monitor, orch, agent_stats, results, log_dir=log_dir
+        )
+        _publish_share(log_dir, scale)
         log.info("PASS: cephadm agent burst scale [{0}]".format(case_id))
         return 0
     except Exception as exc:
@@ -1040,20 +1054,6 @@ def run_burst_case(
         agent_stats.stop()
         orch.stop()
         monitor.stop()
-
-
-def _publish_share(log_dir: Optional[str], scale: Dict[str, Any]) -> None:
-    share = (
-        scale.get("timing_share") or os.environ.get("CEPHCI_SCALE_TIMING_SHARE") or ""
-    )
-    share = str(share).strip()
-    if not log_dir or not share:
-        return
-    try:
-        copied = publish_timings_to_share(log_dir, share)
-        log.info("Copied {0} timing artifact(s) to {1}".format(len(copied), share))
-    except Exception as exc:
-        log.warning("timing share copy failed ({0}): {1}".format(share, exc))
 
 
 # re-export the waits used by the TC modules
@@ -1077,7 +1077,6 @@ __all__ = [
     "online_hostnames",
     "osd_up_count",
     "pool_size",
-    "pool_stored_bytes",
     "print_burst_report",
     "raw_used_stats",
     "retarget_sample_hosts",

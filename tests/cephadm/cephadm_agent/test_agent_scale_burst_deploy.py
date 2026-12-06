@@ -14,7 +14,7 @@ Suite: abort-on-fail — TC-B2..TC-B4 depend on the deployed cluster.
 from __future__ import annotations
 
 import time
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 from cephadm_agent.helpers import log
 from cephadm_agent.utils.scale_burst_ops import (
@@ -40,7 +40,10 @@ from cephadm_agent.utils.scale_helpers import ensure_use_agent
 def _apply_spec_docs(installer, orch, remote: str, docs: str, name: str) -> None:
     """Write a multi-doc spec file and apply it (timed)."""
     write_remote_file(installer, remote, docs)
-    orch.timed_orch(
+    # timed_exec: the command already carries its own `cephadm shell` prefix
+    # (the --mount option must precede the first `--`, so it cannot go
+    # through the prefixing timed_orch).
+    orch.timed_exec(
         "cephadm shell --mount {0}:{0} -- ceph orch apply -i {0}".format(remote),
         name=name,
     )
@@ -48,15 +51,15 @@ def _apply_spec_docs(installer, orch, remote: str, docs: str, name: str) -> None
 
 def _svc_doc(
     service_type: str,
-    service_id: str,
+    service_id: Optional[str],
     placement: Dict[str, Any],
     spec: Dict[str, Any] = None,
 ) -> str:
-    lines = [
-        "service_type: {0}".format(service_type),
-        "service_id: {0}".format(service_id),
-        "placement:",
-    ]
+    lines = ["service_type: {0}".format(service_type)]
+    if service_id:
+        # mon/mgr take no service_id; every other service type does
+        lines.append("service_id: {0}".format(service_id))
+    lines.append("placement:")
     for key, value in placement.items():
         if isinstance(value, list):
             lines.append("  {0}:".format(key))
@@ -95,7 +98,7 @@ def execute_tc_b1(ceph_cluster, installer, scale, timings, monitor, orch, agent_
     write_remote_file(
         installer, "/tmp/agent_burst_hosts.yaml", build_burst_host_spec(to_add)
     )
-    orch.timed_orch(
+    orch.timed_exec(
         "cephadm shell --mount /tmp/agent_burst_hosts.yaml:/tmp/agent_burst_hosts.yaml "
         "-- ceph orch apply -i /tmp/agent_burst_hosts.yaml",
         name="tcB1_burst_host_apply",
@@ -147,7 +150,7 @@ def execute_tc_b1(ceph_cluster, installer, scale, timings, monitor, orch, agent_
         installer,
         orch,
         "/tmp/agent_burst_mon.yaml",
-        _svc_doc("mon", "burst", {"hosts": mon_hosts}),
+        _svc_doc("mon", None, {"hosts": mon_hosts}),
         "tcB1_apply_mon_spec",
     )
     mon_svc = wait_for_service(
@@ -170,7 +173,7 @@ def execute_tc_b1(ceph_cluster, installer, scale, timings, monitor, orch, agent_
         installer,
         orch,
         "/tmp/agent_burst_mgr.yaml",
-        _svc_doc("mgr", "burst", {"hosts": mgr_hosts}),
+        _svc_doc("mgr", None, {"hosts": mgr_hosts}),
         "tcB1_apply_mgr_spec",
     )
     mgr_svc = wait_for_service(
@@ -215,7 +218,7 @@ def execute_tc_b1(ceph_cluster, installer, scale, timings, monitor, orch, agent_
         'ceph orch apply crash --placement="*"',
     ):
         try:
-            orch.timed_orch("cephadm shell -- {0}".format(cmd), name="tcB1_monitoring")
+            orch.timed_orch(cmd, name="tcB1_monitoring")
         except Exception as exc:
             log.warning("monitoring apply failed ({0}): {1}".format(cmd, exc))
     ne_svc = wait_for_service(

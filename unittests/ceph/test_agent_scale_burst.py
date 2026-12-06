@@ -445,3 +445,61 @@ def test_client_io_worker_read_mode_falls_back():
     with open(mode_file, "w") as fh:
         fh.write("garbage")
     assert client_io_worker.read_mode(mode_file, "steady") == "steady"
+
+
+class RecordingNode:
+    """Fake node capturing the commands it is asked to run."""
+
+    def __init__(self):
+        self.commands = []
+
+    def exec_command(self, sudo=True, cmd=None, timeout=None, check_ec=False):
+        self.commands.append(cmd)
+        return "out", ""
+
+
+def test_write_remote_file_terminates_heredoc():
+    """Content without a trailing newline must not glue the delimiter on."""
+    from cephadm_agent.utils.scale_burst_ops import write_remote_file
+
+    node = RecordingNode()
+    write_remote_file(node, "/tmp/agent_burst/worker.json", '{"a": 1}')
+    cmd = node.commands[0]
+    # json.dumps() emits no trailing newline; without the fix the remote
+    # file would end in '...}CEPHCI_EOF' and fail json.load
+    assert cmd.endswith('{"a": 1}\nCEPHCI_EOF')
+    # content that already ends in a newline is passed through unchanged
+    write_remote_file(node, "/tmp/agent_burst/spec.yaml", "a: 1\n")
+    assert node.commands[1].endswith("a: 1\nCEPHCI_EOF")
+
+
+def test_orchestration_timer_command_prefixing():
+    """timed_orch prefixes `cephadm shell -- `; timed_exec runs the raw command."""
+    from cephadm_agent.utils.scale_burst_ops import OrchestrationTimer
+
+    node = RecordingNode()
+    orch = OrchestrationTimer(node)
+    orch.timed_orch("ceph orch ls -f json", name="probe")
+    orch.timed_exec(
+        "cephadm shell --mount /tmp/s.yaml:/tmp/s.yaml -- ceph orch apply -i /tmp/s.yaml",
+        name="apply",
+    )
+    assert node.commands[0] == "cephadm shell -- ceph orch ls -f json"
+    assert (
+        node.commands[1] == "cephadm shell --mount /tmp/s.yaml:/tmp/s.yaml"
+        " -- ceph orch apply -i /tmp/s.yaml"
+    )
+    assert len(orch.ops) == 2
+    assert orch.ops[0].meta["command"] == "ceph orch ls -f json"
+
+
+def test_svc_doc_omits_service_id_for_mon_mgr():
+    """mon/mgr service specs carry no service_id (ceph orch rejects it)."""
+    from cephadm_agent.test_agent_scale_burst_deploy import _svc_doc
+
+    mon = _svc_doc("mon", None, {"hosts": ["mon-1", "mon-2"]})
+    assert "service_id" not in mon
+    assert mon.startswith("service_type: mon\nplacement:\n")
+    assert "  hosts:\n    - mon-1\n    - mon-2\n" in mon
+    osd = _svc_doc("osd", "burst-all-devices", {"label": "osd"})
+    assert "service_id: burst-all-devices\n" in osd

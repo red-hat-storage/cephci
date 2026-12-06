@@ -271,6 +271,12 @@ def main():
                     stats["fill_bytes_written"] += len(data)
                     if name:
                         names.append(name)
+                        # cap the index in fill mode too: names are only
+                        # needed for the steady-mode read mix, and a long
+                        # fill (414-node suite: ~460k objects) would grow
+                        # the list without bound
+                        if len(names) > index_cap:
+                            names.pop(0)
                         stats["objects"] = len(names)
             elif mode == "steady":
                 if names and random.random() < read_ratio:
