@@ -272,6 +272,58 @@ class TestCreateIbmcCephNodesAffinity:
                         )
 
 
+class TestCreateIbmcCephNodesFlavor:
+    def test_plain_flavor_overrides_run_wide_profile(self):
+        """`flavor: <profile>` sizes the node instead of the VPC default."""
+        ceph_nodes = _create_nodes(
+            {
+                "node1": {"role": ["mon"], "flavor": "bx2-16x64"},
+                "node2": {"role": ["osd"]},
+            }
+        )
+        assert ceph_nodes["node1"]["profile"] == "bx2-16x64"
+        # nodes without a flavor keep the run-wide profile
+        assert ceph_nodes["node2"]["profile"] == "bx2-2x8"
+
+    def test_per_cloud_flavor_resolves_ibmc_key(self):
+        """`flavor: {ibmc: ...}` keeps the cluster conf environment-agnostic."""
+        ceph_nodes = _create_nodes(
+            {
+                "node1": {
+                    "role": ["mon"],
+                    "flavor": {"ibmc": "bx2-16x64", "openstack": "m1.large"},
+                },
+                "node2": {"role": ["client"], "flavor": {"ibmc": "bx2-8x32"}},
+            }
+        )
+        assert ceph_nodes["node1"]["profile"] == "bx2-16x64"
+        assert ceph_nodes["node2"]["profile"] == "bx2-8x32"
+
+    def test_flavor_for_other_cloud_falls_back(self):
+        """A flavor mapping without an ibmc key must not size the node."""
+        ceph_nodes = _create_nodes(
+            {"node1": {"role": ["mon"], "flavor": {"openstack": "m1.large"}}}
+        )
+        assert ceph_nodes["node1"]["profile"] == "bx2-2x8"
+
+    def test_cli_profile_wins_over_node_flavor(self):
+        """--custom-config ibmc_profile stays the highest precedence."""
+        platform = dict(PLATFORM, profile="cx2-4x8", profile_from_cli=True)
+        parallel = _FakeParallel()
+        with patch("ceph.utils.process_ibmc_custom_config", return_value=platform):
+            with patch("ceph.utils.parallel", return_value=parallel):
+                with patch("ceph.utils.sleep"):
+                    ceph_nodes = create_ibmc_ceph_nodes(
+                        _cluster_conf(
+                            {"node1": {"role": ["mon"], "flavor": "bx2-16x64"}}
+                        ),
+                        INVENTORY,
+                        IBM_CREDS,
+                        "run-1",
+                    )
+        assert ceph_nodes["node1"]["profile"] == "cx2-4x8"
+
+
 def _collection(name, items):
     """A mocked SDK collection response: first page with the given items."""
     result = {"first": {"href": f"https://jp-tok.iaas.cloud.ibm.com/v1/{name}?a=b"}}

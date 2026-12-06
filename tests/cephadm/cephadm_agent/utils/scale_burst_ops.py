@@ -205,16 +205,12 @@ def nodes_with_role(ceph_cluster, role: str) -> List:
 
 
 def clients(ceph_cluster) -> List:
-    return sorted(
-        ceph_cluster.get_nodes(role="client"), key=lambda n: n.hostname
-    )
+    return sorted(ceph_cluster.get_nodes(role="client"), key=lambda n: n.hostname)
 
 
 def cluster_nodes(ceph_cluster) -> List:
     """All non-client nodes (bootstrap host included)."""
-    return [
-        n for n in ceph_cluster.get_nodes() if set(node_roles(n)) != {"client"}
-    ]
+    return [n for n in ceph_cluster.get_nodes() if set(node_roles(n)) != {"client"}]
 
 
 def host_labels_for(node) -> List[str]:
@@ -329,15 +325,14 @@ class OrchestrationTimer:
             )
         )
 
-    def timed_orch(self, cmd: str, name: Optional[str] = None,
-                   timeout: Optional[float] = None) -> Tuple[str, str]:
+    def timed_orch(
+        self, cmd: str, name: Optional[str] = None, timeout: Optional[float] = None
+    ) -> Tuple[str, str]:
         """Run one cephadm-shell command and record its duration."""
         label = name or cmd[:80]
         rec = TimingRecord(name=label, started_at=utc_now())
         t0 = time.time()
-        out, err = shell_t(
-            self.installer, cmd, timeout or self.cmd_timeout
-        )
+        out, err = shell_t(self.installer, cmd, timeout or self.cmd_timeout)
         rec.finish(t0, command=cmd)
         with self._lock:
             self.ops.append(rec)
@@ -356,7 +351,11 @@ class OrchestrationTimer:
             "avg_sec": round(sum(durations) / len(durations), 2),
             "max_sec": round(max(durations), 2),
             "slowest": [
-                {"name": op.name, "seconds": op.seconds, "command": op.meta.get("command", "")}
+                {
+                    "name": op.name,
+                    "seconds": op.seconds,
+                    "command": op.meta.get("command", ""),
+                }
                 for op in slowest
             ],
         }
@@ -390,7 +389,9 @@ def _agent_stats_scope_skipped(stats: Dict[str, Any], scope: str) -> int:
     return total
 
 
-def summarize_agent_stats(first: Dict[str, Any], last: Dict[str, Any]) -> Dict[str, Any]:
+def summarize_agent_stats(
+    first: Dict[str, Any], last: Dict[str, Any]
+) -> Dict[str, Any]:
     """
     First/last delta summary of two `ceph cephadm agent-stats -f json` snaps.
 
@@ -471,9 +472,7 @@ class AgentStatsSampler:
             target=self._poll_loop, name="burst-agent-stats", daemon=True
         )
         self._thread.start()
-        log.info(
-            "AgentStatsSampler started (poll every {0}s)".format(self.interval)
-        )
+        log.info("AgentStatsSampler started (poll every {0}s)".format(self.interval))
 
     def stop(self, timeout: float = 30.0) -> None:
         self._stop.set()
@@ -535,8 +534,12 @@ class AgentStatsSampler:
 # ---------------------------------------------------------------------------
 
 
-def service_running_count(installer, service_name: str, orch: OrchestrationTimer) -> int:
-    out, _ = orch.timed_orch("ceph orch ls -f json", name="orch_ls_{0}".format(service_name))
+def service_running_count(
+    installer, service_name: str, orch: OrchestrationTimer
+) -> int:
+    out, _ = orch.timed_orch(
+        "ceph orch ls -f json", name="orch_ls_{0}".format(service_name)
+    )
     for svc in json.loads(out) if out.strip() else []:
         if svc.get("service_name") == service_name:
             return int((svc.get("status") or {}).get("running", 0))
@@ -582,10 +585,10 @@ def running_daemons(
 
 
 def mon_quorum_names(installer, orch: OrchestrationTimer) -> List[str]:
-    out, _ = orch.timed_orch("ceph quorum_status -f json", name="quorum_status", timeout=600)
-    return [
-        q.get("name", "") for q in json.loads(out).get("quorum", [])
-    ]
+    out, _ = orch.timed_orch(
+        "ceph quorum_status -f json", name="quorum_status", timeout=600
+    )
+    return [q.get("name", "") for q in json.loads(out).get("quorum", [])]
 
 
 def mds_states(installer, fs_name: str, orch: OrchestrationTimer) -> List[str]:
@@ -688,9 +691,10 @@ def start_worker(node, cfg: Dict[str, Any]) -> None:
     node.exec_command(
         sudo=True,
         cmd=(
-            "cd {0} && nohup python3 {1} --config {2} > {3} 2>&1 & "
-            "echo $! > {4}"
-        ).format(WORKER_DIR, paths["script"], paths["config"], paths["log"], paths["pid"]),
+            "cd {0} && nohup python3 {1} --config {2} > {3} 2>&1 & " "echo $! > {4}"
+        ).format(
+            WORKER_DIR, paths["script"], paths["config"], paths["log"], paths["pid"]
+        ),
         timeout=120,
     )
     log.info("started IO worker on {0}".format(node.hostname))
@@ -706,7 +710,7 @@ def worker_alive(node) -> bool:
     paths = worker_paths(node)
     out, _ = node.exec_command(
         sudo=True,
-        cmd="pid=$(cat {0} 2>/dev/null); [ -n \"$pid\" ] && kill -0 $pid && echo alive".format(
+        cmd='pid=$(cat {0} 2>/dev/null); [ -n "$pid" ] && kill -0 $pid && echo alive'.format(
             paths["pid"]
         ),
         check_ec=False,
@@ -798,9 +802,7 @@ def allocate_clients(ceph_cluster, scale: Dict[str, Any]) -> List[Dict[str, Any]
         nfs_i = 0
         for idx, node in enumerate(nodes):
             if idx < half:
-                assignments.append(
-                    {"node": node, "transport": "rgw", "zone": zone}
-                )
+                assignments.append({"node": node, "transport": "rgw", "zone": zone})
             else:
                 cluster_idx = zone_nfs_clusters[nfs_i % len(zone_nfs_clusters)]
                 nfs_i += 1

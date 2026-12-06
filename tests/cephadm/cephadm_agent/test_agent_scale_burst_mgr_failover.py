@@ -83,17 +83,13 @@ def execute_tc_b5(ceph_cluster, installer, scale, timings, monitor, orch, agent_
     old_active = get_active_mgr_name(installer)
     assert old_active, "No active mgr before failover"
     log.info("Failing active mgr: {0}".format(old_active))
-    orch.timed_orch(
-        "ceph mgr fail {0}".format(old_active), name="tcB5_mgr_fail"
-    )
+    orch.timed_orch("ceph mgr fail {0}".format(old_active), name="tcB5_mgr_fail")
     fo = wait_for_mgr_active_change(
         installer, old_active, timeout=float(scale["mgr_failover_timeout"])
     )
     fo.name = "tcB5_mgr_new_active"
     timings.append(fo)
-    log.info(
-        "New active mgr: {0} (after {1}s)".format(fo.meta.get("new"), fo.seconds)
-    )
+    log.info("New active mgr: {0} (after {1}s)".format(fo.meta.get("new"), fo.seconds))
 
     # ---- 2. agent status post-failover ----------------------------------
     a_run = wait_for_agents_running(

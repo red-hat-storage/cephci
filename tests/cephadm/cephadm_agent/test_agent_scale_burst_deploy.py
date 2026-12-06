@@ -25,8 +25,8 @@ from cephadm_agent.utils.scale_burst_ops import (
     nodes_with_role,
     online_hostnames,
     osd_up_count,
-    running_agent_hostnames,
     run_burst_case,
+    running_agent_hostnames,
     utc_now,
     wait_for_agents_running,
     wait_for_hosts_online,
@@ -46,8 +46,12 @@ def _apply_spec_docs(installer, orch, remote: str, docs: str, name: str) -> None
     )
 
 
-def _svc_doc(service_type: str, service_id: str, placement: Dict[str, Any],
-             spec: Dict[str, Any] = None) -> str:
+def _svc_doc(
+    service_type: str,
+    service_id: str,
+    placement: Dict[str, Any],
+    spec: Dict[str, Any] = None,
+) -> str:
     lines = [
         "service_type: {0}".format(service_type),
         "service_id: {0}".format(service_id),
@@ -195,9 +199,7 @@ def execute_tc_b1(ceph_cluster, installer, scale, timings, monitor, orch, agent_
         osd_spec,
         "tcB1_apply_osd_spec",
     )
-    o_up = wait_for_osds_up(
-        installer, expected_osds, timeout=scale["osd_timeout"]
-    )
+    o_up = wait_for_osds_up(installer, expected_osds, timeout=scale["osd_timeout"])
     timings.append(o_up)
     osd_rec.finish(t_osd, osds_target=expected_osds, osds_up_sec=o_up.seconds)
     timings.append(osd_rec)

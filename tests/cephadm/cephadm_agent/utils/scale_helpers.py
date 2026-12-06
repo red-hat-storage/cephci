@@ -325,9 +325,7 @@ class BackgroundMonitor:
         """
         if self.spike_threshold_pct <= 0:
             return False
-        prior = [
-            s.rss_kb for s in self.rss_samples[:-1] if s.rss_kb is not None
-        ]
+        prior = [s.rss_kb for s in self.rss_samples[:-1] if s.rss_kb is not None]
         if len(prior) < self.spike_min_samples:
             return False
         baseline = self._spike_baseline(prior)
@@ -351,9 +349,7 @@ class BackgroundMonitor:
                 return
             if now - self._last_spike_capture_ts < self.spike_cooldown_sec:
                 return
-            prior = [
-                s.rss_kb for s in self.rss_samples[:-1] if s.rss_kb is not None
-            ]
+            prior = [s.rss_kb for s in self.rss_samples[:-1] if s.rss_kb is not None]
             baseline = self._spike_baseline(prior) or 0
             self._spike_captures += 1
             self._last_spike_capture_ts = now
@@ -431,11 +427,12 @@ class BackgroundMonitor:
             svg_remote = "{0}/mgr_pyspy_gil_{1}.svg".format(remote_dir, stamp)
             node.exec_command(
                 sudo=True,
-                cmd=(
-                    "timeout {0} {1} record --pid {2} --gil -d {3} -o {4}"
-                ).format(
-                    self.pyspy_record_duration + 60, pyspy, pid,
-                    self.pyspy_record_duration, svg_remote,
+                cmd=("timeout {0} {1} record --pid {2} --gil -d {3} -o {4}").format(
+                    self.pyspy_record_duration + 60,
+                    pyspy,
+                    pid,
+                    self.pyspy_record_duration,
+                    svg_remote,
                 ),
                 timeout=self.pyspy_record_duration + 120,
                 check_ec=False,
@@ -491,8 +488,7 @@ class BackgroundMonitor:
         out, _ = node.exec_command(
             sudo=True,
             cmd=(
-                "command -v py-spy || ls $HOME/.local/bin/py-spy "
-                "2>/dev/null || true"
+                "command -v py-spy || ls $HOME/.local/bin/py-spy " "2>/dev/null || true"
             ),
             check_ec=False,
         )
@@ -727,8 +723,9 @@ def get_active_mgr_hostname(installer) -> str:
     return ""
 
 
-def time_cephadm_check_host(node, name: str = "cephadm_check_host",
-                            timeout: float = 600.0):
+def time_cephadm_check_host(
+    node, name: str = "cephadm_check_host", timeout: float = 600.0
+):
     """
     Wall-clock `cephadm check-host` on a node — the `time cephadm check-host`
     measurement for the host-management path (podman, hostname, storage
@@ -760,9 +757,7 @@ def time_check_host_on_nodes(nodes, timings: List, name_prefix: str = "check_hos
         )
         timings.append(rec)
         results.append({"host": hostname, "seconds": rec.seconds})
-        log.info(
-            "cephadm check-host on {0}: {1:.2f}s".format(hostname, rec.seconds)
-        )
+        log.info("cephadm check-host on {0}: {1:.2f}s".format(hostname, rec.seconds))
         for line in (out or "").strip().splitlines()[-5:]:
             log.info("  check-host[{0}]: {1}".format(hostname, line))
     return results

@@ -23,16 +23,18 @@
 #   zone-3: node167 mon-mgr | node168-node212 osd | node213-node224 mds-nfs | node225-node239 rgw | node240-node249 client
 #
 # Totals: 249 nodes, 1080 OSD data volumes (15 GiB) + 249 boot volumes.
-# All-bx2-2x8 (as deployed): 498 vCPU; with mon-mgr/mds-nfs as cx2-4x16: 576 vCPU.
+# Flavors: 39 mon-mgr/mds-nfs nodes carry flavor {ibmc: cx2-4x16} (4 vCPU
+# each); the other 210 nodes use the run-wide bx2-2x8 (2 vCPU) -> 576 vCPU
+# (all-bx2-2x8 floor: 498 vCPU).
 #
 # Quota check for vpc-scale-tokyo (region jp-tok: 1600 vCPU, 6000 volumes):
-#   vCPU : 498 (all bx2-2x8) / 576 (39x cx2-4x16) of 1600
+#   vCPU : 576 (39x cx2-4x16 + 210x bx2-2x8) of 1600; all-bx2-2x8 would be 498
 #   volumes: 1080 data + 249 boot = 1329 of 6000
 #
 # Guest image comes from --inventory (ibm-rhel-9.8.yaml / ibm-rhel-10.2.yaml);
 # per-node image-name is omitted so it cannot override the inventory image.
 #
-# Suite (to be added): suites/umbrella/scale/agent/tier3-cephadm-agent-scale-249.yaml
+# Suite: suites/umbrella/scale/agent/tier3-cephadm-agent-scale-249.yaml
 #
 # PLACEMENT (cephci ibmc provisioner, ceph/utils.py create_ibmc_ceph_nodes):
 #   - Datacenter affinity: every node here carries a `location` (canonical
@@ -40,10 +42,11 @@
 #     from subnet_catalog[zone]["ceph"], rotating round-robin across the
 #     zone's racks. Nodes without a `location` (none here) would use the
 #     run's randomly picked datacenter, as before.
-#   - ONE vm profile per run (VPC conf `profile: bx2-2x8` or --custom-config
-#     ibmc_profile=...): the mon-mgr/mds-nfs nodes cannot be sized cx2-4x16
-#     per-node today; the whole cluster deploys bx2-2x8 (quota numbers above
-#     include the all-bx2 figure for this reason).
+#   - Per-node flavor: mon-mgr and mds-nfs nodes carry
+#     `flavor: {ibmc: cx2-4x16}` (mirroring the `location` key's per-cloud
+#     form); nodes without a flavor key use the run-wide profile (VPC conf
+#     `profile: bx2-2x8`), and --custom-config ibmc_profile=... overrides
+#     every per-node flavor for the run.
 #   - Provisioning throttle: spawns paced at a constant 1s interval with a
 #     50-wide worker pool (previously a 5s/node cumulative stagger and a
 #     ~12-wide pool); fleet cleanup follows the same pacing. Override via
@@ -69,6 +72,8 @@ globals:
           - crash
         location:
           ibmc: zone-1
+        flavor:
+          ibmc: cx2-4x16
       node2:
         role:
           - osd
@@ -482,6 +487,8 @@ globals:
           - crash
         location:
           ibmc: zone-1
+        flavor:
+          ibmc: cx2-4x16
       node48:
         role:
           - mds
@@ -490,6 +497,8 @@ globals:
           - crash
         location:
           ibmc: zone-1
+        flavor:
+          ibmc: cx2-4x16
       node49:
         role:
           - mds
@@ -498,6 +507,8 @@ globals:
           - crash
         location:
           ibmc: zone-1
+        flavor:
+          ibmc: cx2-4x16
       node50:
         role:
           - mds
@@ -506,6 +517,8 @@ globals:
           - crash
         location:
           ibmc: zone-1
+        flavor:
+          ibmc: cx2-4x16
       node51:
         role:
           - mds
@@ -514,6 +527,8 @@ globals:
           - crash
         location:
           ibmc: zone-1
+        flavor:
+          ibmc: cx2-4x16
       node52:
         role:
           - mds
@@ -522,6 +537,8 @@ globals:
           - crash
         location:
           ibmc: zone-1
+        flavor:
+          ibmc: cx2-4x16
       node53:
         role:
           - mds
@@ -530,6 +547,8 @@ globals:
           - crash
         location:
           ibmc: zone-1
+        flavor:
+          ibmc: cx2-4x16
       node54:
         role:
           - mds
@@ -538,6 +557,8 @@ globals:
           - crash
         location:
           ibmc: zone-1
+        flavor:
+          ibmc: cx2-4x16
       node55:
         role:
           - mds
@@ -546,6 +567,8 @@ globals:
           - crash
         location:
           ibmc: zone-1
+        flavor:
+          ibmc: cx2-4x16
       node56:
         role:
           - mds
@@ -554,6 +577,8 @@ globals:
           - crash
         location:
           ibmc: zone-1
+        flavor:
+          ibmc: cx2-4x16
       node57:
         role:
           - mds
@@ -562,6 +587,8 @@ globals:
           - crash
         location:
           ibmc: zone-1
+        flavor:
+          ibmc: cx2-4x16
       node58:
         role:
           - mds
@@ -570,6 +597,8 @@ globals:
           - crash
         location:
           ibmc: zone-1
+        flavor:
+          ibmc: cx2-4x16
       node59:
         role:
           - rgw
@@ -735,6 +764,8 @@ globals:
           - crash
         location:
           ibmc: zone-2
+        flavor:
+          ibmc: cx2-4x16
       node85:
         role:
           - osd
@@ -1148,6 +1179,8 @@ globals:
           - crash
         location:
           ibmc: zone-2
+        flavor:
+          ibmc: cx2-4x16
       node131:
         role:
           - mds
@@ -1156,6 +1189,8 @@ globals:
           - crash
         location:
           ibmc: zone-2
+        flavor:
+          ibmc: cx2-4x16
       node132:
         role:
           - mds
@@ -1164,6 +1199,8 @@ globals:
           - crash
         location:
           ibmc: zone-2
+        flavor:
+          ibmc: cx2-4x16
       node133:
         role:
           - mds
@@ -1172,6 +1209,8 @@ globals:
           - crash
         location:
           ibmc: zone-2
+        flavor:
+          ibmc: cx2-4x16
       node134:
         role:
           - mds
@@ -1180,6 +1219,8 @@ globals:
           - crash
         location:
           ibmc: zone-2
+        flavor:
+          ibmc: cx2-4x16
       node135:
         role:
           - mds
@@ -1188,6 +1229,8 @@ globals:
           - crash
         location:
           ibmc: zone-2
+        flavor:
+          ibmc: cx2-4x16
       node136:
         role:
           - mds
@@ -1196,6 +1239,8 @@ globals:
           - crash
         location:
           ibmc: zone-2
+        flavor:
+          ibmc: cx2-4x16
       node137:
         role:
           - mds
@@ -1204,6 +1249,8 @@ globals:
           - crash
         location:
           ibmc: zone-2
+        flavor:
+          ibmc: cx2-4x16
       node138:
         role:
           - mds
@@ -1212,6 +1259,8 @@ globals:
           - crash
         location:
           ibmc: zone-2
+        flavor:
+          ibmc: cx2-4x16
       node139:
         role:
           - mds
@@ -1220,6 +1269,8 @@ globals:
           - crash
         location:
           ibmc: zone-2
+        flavor:
+          ibmc: cx2-4x16
       node140:
         role:
           - mds
@@ -1228,6 +1279,8 @@ globals:
           - crash
         location:
           ibmc: zone-2
+        flavor:
+          ibmc: cx2-4x16
       node141:
         role:
           - mds
@@ -1236,6 +1289,8 @@ globals:
           - crash
         location:
           ibmc: zone-2
+        flavor:
+          ibmc: cx2-4x16
       node142:
         role:
           - rgw
@@ -1401,6 +1456,8 @@ globals:
           - crash
         location:
           ibmc: zone-3
+        flavor:
+          ibmc: cx2-4x16
       node168:
         role:
           - osd
@@ -1814,6 +1871,8 @@ globals:
           - crash
         location:
           ibmc: zone-3
+        flavor:
+          ibmc: cx2-4x16
       node214:
         role:
           - mds
@@ -1822,6 +1881,8 @@ globals:
           - crash
         location:
           ibmc: zone-3
+        flavor:
+          ibmc: cx2-4x16
       node215:
         role:
           - mds
@@ -1830,6 +1891,8 @@ globals:
           - crash
         location:
           ibmc: zone-3
+        flavor:
+          ibmc: cx2-4x16
       node216:
         role:
           - mds
@@ -1838,6 +1901,8 @@ globals:
           - crash
         location:
           ibmc: zone-3
+        flavor:
+          ibmc: cx2-4x16
       node217:
         role:
           - mds
@@ -1846,6 +1911,8 @@ globals:
           - crash
         location:
           ibmc: zone-3
+        flavor:
+          ibmc: cx2-4x16
       node218:
         role:
           - mds
@@ -1854,6 +1921,8 @@ globals:
           - crash
         location:
           ibmc: zone-3
+        flavor:
+          ibmc: cx2-4x16
       node219:
         role:
           - mds
@@ -1862,6 +1931,8 @@ globals:
           - crash
         location:
           ibmc: zone-3
+        flavor:
+          ibmc: cx2-4x16
       node220:
         role:
           - mds
@@ -1870,6 +1941,8 @@ globals:
           - crash
         location:
           ibmc: zone-3
+        flavor:
+          ibmc: cx2-4x16
       node221:
         role:
           - mds
@@ -1878,6 +1951,8 @@ globals:
           - crash
         location:
           ibmc: zone-3
+        flavor:
+          ibmc: cx2-4x16
       node222:
         role:
           - mds
@@ -1886,6 +1961,8 @@ globals:
           - crash
         location:
           ibmc: zone-3
+        flavor:
+          ibmc: cx2-4x16
       node223:
         role:
           - mds
@@ -1894,6 +1971,8 @@ globals:
           - crash
         location:
           ibmc: zone-3
+        flavor:
+          ibmc: cx2-4x16
       node224:
         role:
           - mds
@@ -1902,6 +1981,8 @@ globals:
           - crash
         location:
           ibmc: zone-3
+        flavor:
+          ibmc: cx2-4x16
       node225:
         role:
           - rgw

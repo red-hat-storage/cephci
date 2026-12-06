@@ -245,9 +245,12 @@ def process_ibmc_custom_config(custom_config):
     with platform_conf.open() as fh:
         platform_dict = yaml.safe_load(fh)
 
-    # Override vm-profile when a value is passed from command line
+    # Override vm-profile when a value is passed from command line. The flag
+    # keeps the CLI override the highest-precedence flavor source, ahead of
+    # per-node `flavor` keys in the cluster conf (see create_ibmc_ceph_nodes).
     if profile:
         platform_dict["profile"] = profile
+        platform_dict["profile_from_cli"] = True
 
     # Provisioning throttle overrides (consumed by create_ibmc_ceph_nodes):
     # the constant inter-spawn interval and the worker pool width.
@@ -435,6 +438,17 @@ def create_ibmc_ceph_nodes(
                         f"{node}: datacenter affinity to {datacenter}"
                         f" on subnet {node_params['network_name']}"
                     )
+
+                # Node-specific flavor (instance profile): either a plain
+                # profile name or an environment-agnostic mapping, e.g.
+                # `flavor: {ibmc: bx2-8x32}` -- mirroring `location`'s
+                # per-cloud form. Overrides the run-wide profile.
+                node_flavor = node_dict.get("flavor")
+                if isinstance(node_flavor, dict):
+                    node_flavor = node_flavor.get("ibmc")
+                if node_flavor and not platform.get("profile_from_cli"):
+                    node_params["profile"] = node_flavor
+                    log.info(f"{node}: using flavor {node_flavor}")
 
                 node_params["node-name"] = generate_node_name(
                     node_params.get("cluster-name", "ceph"),

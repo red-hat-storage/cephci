@@ -47,16 +47,12 @@ def _probe_orch_under_io(installer, orch, scale) -> None:
     if not scale.get("orch_probe_under_io", True):
         return
     log.info("probing orchestration latency under client IO")
-    orch.timed_orch(
-        "ceph orch host ls -f json", name="tcB4_probe_host_ls"
-    )
+    orch.timed_orch("ceph orch host ls -f json", name="tcB4_probe_host_ls")
     orch.timed_orch(
         'ceph orch apply node-exporter --placement="*"',
         name="tcB4_probe_reapply_node_exporter",
     )
-    orch.timed_orch(
-        "ceph orch status", name="tcB4_probe_orch_status"
-    )
+    orch.timed_orch("ceph orch status", name="tcB4_probe_orch_status")
 
 
 def _steady_checks(ceph_cluster, installer, scale, orch) -> Dict[str, Any]:
@@ -80,9 +76,9 @@ def _steady_checks(ceph_cluster, installer, scale, orch) -> Dict[str, Any]:
         problems.append("osds {0}/{1}".format(osds, scale["expected_osds"]))
     if snapshot["mds_active"] != int(scale["mds_max_active"]):
         problems.append("mds active {0}".format(snapshot["mds_active"]))
-    if snapshot["mds_standby_replay"] != int(
-        scale["mds_count"]
-    ) - int(scale["mds_max_active"]):
+    if snapshot["mds_standby_replay"] != int(scale["mds_count"]) - int(
+        scale["mds_max_active"]
+    ):
         problems.append("mds standby-replay {0}".format(snapshot["mds_standby_replay"]))
     if problems:
         raise AssertionError("steady-state check failed: {0}".format(problems))
@@ -137,9 +133,7 @@ def execute_tc_b4(ceph_cluster, installer, scale, timings, monitor, orch, agent_
         )
         if alive < expected["clients"]:
             dead = [
-                a["node"].hostname
-                for a in assignments
-                if not worker_alive(a["node"])
+                a["node"].hostname for a in assignments if not worker_alive(a["node"])
             ]
             raise AssertionError("IO workers died during soak: {0}".format(dead))
         if stats_fresh:

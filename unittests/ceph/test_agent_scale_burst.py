@@ -17,6 +17,8 @@ import time
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.join(REPO, "tests", "cephadm"))
 
+from cephadm_agent.utils import client_io_worker  # noqa: E402
+from cephadm_agent.utils.scale_burst_ops import retarget_sample_hosts  # noqa: E402
 from cephadm_agent.utils.scale_burst_ops import (  # noqa: E402
     allocate_clients,
     build_burst_host_spec,
@@ -26,8 +28,6 @@ from cephadm_agent.utils.scale_burst_ops import (  # noqa: E402
     summarize_agent_stats,
     zone_of,
 )
-from cephadm_agent.utils import client_io_worker  # noqa: E402
-from cephadm_agent.utils.scale_burst_ops import retarget_sample_hosts  # noqa: E402
 from cephadm_agent.utils.scale_helpers import (  # noqa: E402
     BackgroundMonitor,
     MgrRssSample,
@@ -262,8 +262,12 @@ def test_summarize_agent_stats_deltas():
     }
     last = json.loads(json.dumps(first))  # same shape, bumped counters
     last["reports"].update(
-        total=2500, unique_hosts=249, bad_metadata=1, handler_errors=2,
-        stale_dropped=9, clock_skew_samples=4,
+        total=2500,
+        unique_hosts=249,
+        bad_metadata=1,
+        handler_errors=2,
+        stale_dropped=9,
+        clock_skew_samples=4,
     )
     last["persistence"]["agent_request"]["devices"]["skipped"] = 700
     last["http_pool"]["queue_max_observed"] = 17
@@ -303,8 +307,10 @@ def _monitor_with_samples(samples, **kwargs):
     for i, rss in enumerate(samples):
         monitor.rss_samples.append(
             MgrRssSample(
-                ts="t{0}".format(i), active_mgr="mgr.a",
-                hostname="mgrhost", rss_kb=rss,
+                ts="t{0}".format(i),
+                active_mgr="mgr.a",
+                hostname="mgrhost",
+                rss_kb=rss,
             )
         )
     return monitor
@@ -321,9 +327,7 @@ def test_mgr_rss_spike_detection():
     few = _monitor_with_samples([100, 101, 300])
     assert few._spike_detected(300) is False
     # threshold 0 disables detection
-    off = _monitor_with_samples(
-        [100, 100, 100, 100, 100, 1000], spike_threshold_pct=0
-    )
+    off = _monitor_with_samples([100, 100, 100, 100, 100, 1000], spike_threshold_pct=0)
     assert off._spike_detected(1000) is False
     # baseline is the lowest earlier sample, not the first
     dipped = _monitor_with_samples([120, 100, 101, 100, 103, 121])
@@ -415,9 +419,7 @@ def test_retarget_sample_hosts_zone_spread():
         ops.running_agent_hostnames = original
 
     assert len(sample) == 6
-    zones = [
-        zone_of(n) for n in nodes if n.hostname in sample
-    ]
+    zones = [zone_of(n) for n in nodes if n.hostname in sample]
     assert set(zones) == {"zone-1", "zone-2", "zone-3"}
     assert len(set(sample)) == 6
     # limit 0 or >= fleet -> all agents

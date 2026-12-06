@@ -26,11 +26,13 @@ from typing import Any, Dict
 
 from cephadm_agent.helpers import log
 from cephadm_agent.utils.scale_burst_ops import (
+    WORKER_DIR,
     TimingRecord,
     allocate_clients,
     nfs_mount_for_cluster,
     pool_size,
     raw_used_stats,
+    read_worker_stats,
     rgw_endpoint_for_zone,
     run_burst_case,
     run_on_nodes,
@@ -39,21 +41,17 @@ from cephadm_agent.utils.scale_burst_ops import (
     utc_now,
     worker_alive,
     worker_paths,
-    read_worker_stats,
     write_remote_file,
-    WORKER_DIR,
 )
 
 
 def _rgw_user_keys(installer, scale, orch) -> Dict[str, str]:
     out, _ = orch.timed_orch(
-        "radosgw-admin --format=json user info --uid={0}".format(
-            scale["rgw_user_id"]
-        ),
+        "radosgw-admin --format=json user info --uid={0}".format(scale["rgw_user_id"]),
         name="tcB3_rgw_user_info",
     )
     text = (out or "").strip()
-    info = json.loads(text[text.find("{"):]) if "{" in text else {}
+    info = json.loads(text[text.find("{") :]) if "{" in text else {}
     user = info.get("keys", [{}])[0]
     return {
         "access_key": user.get("access_key", ""),
@@ -61,9 +59,12 @@ def _rgw_user_keys(installer, scale, orch) -> Dict[str, str]:
     }
 
 
-def _prepare_client(assignment: Dict[str, Any], scale: Dict[str, Any],
-                    s3_user: Dict[str, str],
-                    ceph_creds: Dict[str, str]) -> Dict[str, Any]:
+def _prepare_client(
+    assignment: Dict[str, Any],
+    scale: Dict[str, Any],
+    s3_user: Dict[str, str],
+    ceph_creds: Dict[str, str],
+) -> Dict[str, Any]:
     """Install per-transport prerequisites; return the worker config."""
     node = assignment["node"]
     node.exec_command(
@@ -155,9 +156,11 @@ def _fetch_ceph_creds(installer) -> Dict[str, str]:
 
 
 def execute_tc_b3(ceph_cluster, installer, scale, timings, monitor, orch, agent_stats):
-    log.info("=== TC-B3: client fill to {0}% raw + steady 70/30 IO ===".format(
-        scale["fill_target_raw_percent"]
-    ))
+    log.info(
+        "=== TC-B3: client fill to {0}% raw + steady 70/30 IO ===".format(
+            scale["fill_target_raw_percent"]
+        )
+    )
 
     assignments = allocate_clients(ceph_cluster, scale)
     rgw_clients = [a for a in assignments if a["transport"] == "rgw"]
@@ -210,9 +213,9 @@ def execute_tc_b3(ceph_cluster, installer, scale, timings, monitor, orch, agent_
         "fill target: raw {0:.1f}% -> {1:.2f} GiB delta; per-client shares "
         "rgw={2:.2f} GiB nfs={3:.2f} GiB (logical)".format(
             float(scale["fill_target_raw_percent"]),
-            delta / 1024 ** 3,
-            rgw_clients[0]["fill_bytes_limit"] / 1024 ** 3,
-            nfs_clients[0]["fill_bytes_limit"] / 1024 ** 3,
+            delta / 1024**3,
+            rgw_clients[0]["fill_bytes_limit"] / 1024**3,
+            nfs_clients[0]["fill_bytes_limit"] / 1024**3,
         )
     )
 
@@ -258,9 +261,7 @@ def execute_tc_b3(ceph_cluster, installer, scale, timings, monitor, orch, agent_
             break
         if alive < len(assignments):
             dead = [
-                a["node"].hostname
-                for a in assignments
-                if not worker_alive(a["node"])
+                a["node"].hostname for a in assignments if not worker_alive(a["node"])
             ]
             raise AssertionError("IO workers died during fill: {0}".format(dead))
         time.sleep(poll)

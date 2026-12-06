@@ -40,24 +40,19 @@ from cephadm_agent.utils.scale_burst_ops import (
 
 def _rgw_admin(installer, orch, args: str, name: str) -> Dict[str, Any]:
     """Run radosgw-admin inside cephadm shell; parse its JSON output."""
-    out, _ = orch.timed_orch(
-        "radosgw-admin --format=json {0}".format(args), name=name
-    )
+    out, _ = orch.timed_orch("radosgw-admin --format=json {0}".format(args), name=name)
     text = (out or "").strip()
     # tolerate leading non-JSON noise lines
     start = text.find("{")
     return json.loads(text[start:]) if start >= 0 else {}
 
 
-def _svc_spec(service_type: str, service_id: str, placement: str,
-              spec_lines: List[str]) -> str:
+def _svc_spec(
+    service_type: str, service_id: str, placement: str, spec_lines: List[str]
+) -> str:
     spec = "spec:\n{0}".format("".join(spec_lines)) if spec_lines else ""
     return (
-        "service_type: {0}\n"
-        "service_id: {1}\n"
-        "placement:\n"
-        "  {2}\n"
-        "{3}"
+        "service_type: {0}\n" "service_id: {1}\n" "placement:\n" "  {2}\n" "{3}"
     ).format(service_type, service_id, placement, spec)
 
 
@@ -172,14 +167,17 @@ def _deploy_rgw_fastec(ceph_cluster, installer, scale, timings, orch) -> None:
     # realm/zonegroup/zone with the EC pool as default placement data pool
     try:
         _rgw_admin(
-            installer, orch, "realm create --rgw-realm={0} --default".format(realm),
+            installer,
+            orch,
+            "realm create --rgw-realm={0} --default".format(realm),
             "tcB2_realm_create",
         )
     except Exception as exc:
         log.info("realm {0} exists or create deferred: {1}".format(realm, exc))
     try:
         _rgw_admin(
-            installer, orch,
+            installer,
+            orch,
             "zonegroup create --rgw-zonegroup={0} --rgw-realm={1} --endpoints=http://127.0.0.1:{2} --master".format(
                 zonegroup, realm, port
             ),
@@ -189,8 +187,10 @@ def _deploy_rgw_fastec(ceph_cluster, installer, scale, timings, orch) -> None:
         log.info("zonegroup {0} exists or create deferred: {1}".format(zonegroup, exc))
     try:
         _rgw_admin(
-            installer, orch,
-            "zone create --rgw-zone={0} --rgw-zonegroup={1} --rgw-realm={2} --endpoints=http://127.0.0.1:{3} --master".format(
+            installer,
+            orch,
+            "zone create --rgw-zone={0} --rgw-zonegroup={1} --rgw-realm={2} "
+            "--endpoints=http://127.0.0.1:{3} --master".format(
                 zone, zonegroup, realm, port
             ),
             "tcB2_zone_create",
@@ -210,9 +210,7 @@ def _deploy_rgw_fastec(ceph_cluster, installer, scale, timings, orch) -> None:
         ),
         name="tcB2_zone_placement_modify",
     )
-    orch.timed_orch(
-        "radosgw-admin period update --commit", name="tcB2_period_update"
-    )
+    orch.timed_orch("radosgw-admin period update --commit", name="tcB2_period_update")
 
     # rgw service across the rgw-labelled hosts
     _apply_spec(
@@ -244,7 +242,8 @@ def _deploy_rgw_fastec(ceph_cluster, installer, scale, timings, orch) -> None:
     # S3 user for the client IO (TC-B3 reads the keys back with user info)
     try:
         _rgw_admin(
-            installer, orch,
+            installer,
+            orch,
             "user create --uid={0} --display-name=agent-burst-scale".format(
                 scale["rgw_user_id"]
             ),
@@ -260,9 +259,7 @@ def _deploy_rgw_fastec(ceph_cluster, installer, scale, timings, orch) -> None:
     data_pool_ok = False
     for placement in zone_info.get("placement_pools") or []:
         if placement.get("key") == placement_id:
-            data_pool_ok = (
-                (placement.get("val") or {}).get("data_pool") == data_pool
-            )
+            data_pool_ok = (placement.get("val") or {}).get("data_pool") == data_pool
     if not data_pool_ok:
         raise AssertionError(
             "rgw zone placement does not use data pool {0}: {1}".format(
@@ -296,7 +293,9 @@ def _deploy_rgw_fastec(ceph_cluster, installer, scale, timings, orch) -> None:
     timings.append(rec)
 
 
-def _deploy_nfs_clusters(ceph_cluster, installer, scale, timings, orch) -> List[Dict[str, Any]]:
+def _deploy_nfs_clusters(
+    ceph_cluster, installer, scale, timings, orch
+) -> List[Dict[str, Any]]:
     """5 NFS clusters, each daemon pinned to one zone (round-robin)."""
     nfs_count = int(scale["nfs_clusters"])
     fs_name = scale["fs_name"]
@@ -425,9 +424,7 @@ def execute_tc_b2(ceph_cluster, installer, scale, timings, monitor, orch, agent_
     log.info("=== TC-B2: protocol services (mds/rgw/nfs) on burst cluster ===")
     _deploy_cephfs_mds(ceph_cluster, installer, scale, timings, orch)
     _deploy_rgw_fastec(ceph_cluster, installer, scale, timings, orch)
-    nfs_clusters = _deploy_nfs_clusters(
-        ceph_cluster, installer, scale, timings, orch
-    )
+    nfs_clusters = _deploy_nfs_clusters(ceph_cluster, installer, scale, timings, orch)
 
     # agent-stats after the service wave: daemon config delivery must have
     # reached every host's agent (ack_fanout.config_push_* counts hosts).

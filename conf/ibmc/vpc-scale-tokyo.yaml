@@ -19,6 +19,11 @@
 #   rhel-9  conf/inventory/ibm-rhel-9.8.yaml   rhel-98-server-amd64-kvm
 #   rhel-10 conf/inventory/ibm-rhel-10.2.yaml  rhel-102-server-amd64-kvm
 # SSH key: ci-user-rsa-fips
+#
+# Per-node flavor: a node may override the run-wide `profile` with either
+#   flavor: bx2-8x32            # plain profile name
+#   flavor: {ibmc: bx2-8x32}    # environment-agnostic per-cloud mapping
+# in the cluster conf, mirroring the `location` key's forms.
 datacenters:
   - jp-tok-1
   - jp-tok-2
