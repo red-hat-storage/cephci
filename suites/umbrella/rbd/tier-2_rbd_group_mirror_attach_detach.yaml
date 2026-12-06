@@ -1,0 +1,658 @@
+# ===============================================================================================
+# Tier-level: 2
+# Test-Suite: tier-2_rbd_group_mirror_attach_detach.yaml
+#
+# Cluster Configuration:
+#    cephci/conf/tentacle/rbd/5-node-2-clusters.yaml
+#    No of Clusters : 2
+#    Node 2 must be a client node
+#
+# Covers IBM CEPH 10.0+ attach/detach for mirror-enabled RBD consistency groups:
+#   - Attach standalone snapshot-mirrored images into a mirrored group
+#   - Detach without disabling group mirroring; EBUSY on image disable while deps remain
+#   - Force-promote edge cases, membership async sync, user-snap blockers
+# ===============================================================================================
+
+tests:
+  - test:
+      name: setup install pre-requisistes
+      desc: Setup to deploy the required pre-requisites for running the tests
+      module: install_prereq.py
+      abort-on-fail: true
+
+  - test:
+      abort-on-fail: true
+      clusters:
+        ceph-rbd1:
+          config:
+            verify_cluster_health: true
+            steps:
+              - config:
+                  command: bootstrap
+                  service: cephadm
+                  args:
+                    mon-ip: node1
+                    orphan-initial-daemons: true
+              - config:
+                  command: add_hosts
+                  service: host
+                  args:
+                    attach_ip_address: true
+                    labels: apply-all-labels
+              - config:
+                  command: apply
+                  service: mgr
+                  args:
+                    placement:
+                      label: mgr
+              - config:
+                  command: apply
+                  service: mon
+                  args:
+                    placement:
+                      label: mon
+              - config:
+                  command: apply
+                  service: osd
+                  args:
+                    all-available-devices: true
+        ceph-rbd2:
+          config:
+            verify_cluster_health: true
+            steps:
+              - config:
+                  command: bootstrap
+                  service: cephadm
+                  args:
+                    mon-ip: node1
+                    orphan-initial-daemons: true
+              - config:
+                  command: add_hosts
+                  service: host
+                  args:
+                    attach_ip_address: true
+                    labels: apply-all-labels
+              - config:
+                  command: apply
+                  service: mgr
+                  args:
+                    placement:
+                      label: mgr
+              - config:
+                  command: apply
+                  service: mon
+                  args:
+                    placement:
+                      label: mon
+              - config:
+                  command: apply
+                  service: osd
+                  args:
+                    all-available-devices: true
+      desc: RBD Mirror cluster deployment using cephadm
+      destroy-clster: false
+      module: test_cephadm.py
+      name: deploy cluster
+
+  - test:
+      abort-on-fail: true
+      clusters:
+        ceph-rbd1:
+          config:
+            command: add
+            id: client.1
+            node: node2
+            install_packages:
+              - ceph-common
+              - fio
+            copy_admin_keyring: true
+        ceph-rbd2:
+          config:
+            command: add
+            id: client.1
+            node: node2
+            install_packages:
+              - ceph-common
+              - fio
+            copy_admin_keyring: true
+      desc: Configure the client system 1
+      destroy-cluster: false
+      module: test_client.py
+      name: configure client
+
+  - test:
+      abort-on-fail: true
+      clusters:
+        ceph-rbd1:
+          config:
+            verify_cluster_health: true
+            steps:
+              - config:
+                  command: apply
+                  service: rbd-mirror
+                  args:
+                    placement:
+                      label: rbd-mirror
+        ceph-rbd2:
+          config:
+            verify_cluster_health: true
+            steps:
+              - config:
+                  command: apply
+                  service: rbd-mirror
+                  args:
+                    placement:
+                      label: rbd-mirror
+      desc: RBD Mirror daemon deployment using cephadm
+      destroy-clster: false
+      module: test_cephadm.py
+      name: deploy rbd-mirror daemon
+
+  # polarion-id: TBD — ATTACH_STANDALONE (TC-01)
+  - test:
+      desc: >
+        Attach a standalone snapshot-mirrored image to a mirror-enabled group
+        without disabling group mirroring; verify membership, global_ids, integrity
+      name: Attach standalone mirrored image to mirrored group
+      module: test_group_mirror_attach_detach.py
+      polarion-id: ""
+      clusters:
+        ceph-rbd1:
+          config:
+            operation: ATTACH_STANDALONE
+            rep_pool_config:
+              rbd_mirror_group: true
+              num_pools: 1
+              num_images: 2
+              do_not_create_image: true
+              size: 4G
+              mode: image
+              mirror_level: group
+            ec_pool_config:
+              rbd_mirror_group: true
+              num_pools: 1
+              num_images: 2
+              do_not_create_image: true
+              size: 4G
+              mode: image
+              mirror_level: group
+            fio:
+              size: 1G
+              runtime: 60
+              ODF_CONFIG:
+                num_jobs: 4
+                iodepth: 32
+                rwmixread: 70
+                direct: 1
+                invalidate: 1
+                io_type: randrw
+
+  # polarion-id: TBD — ATTACH_REQUIRES_MIRROR (TC-02)
+  - test:
+      desc: >
+        Attach without prior image mirroring must fail; succeed after
+        rbd mirror image enable snapshot
+      name: Attach requires image mirroring first
+      module: test_group_mirror_attach_detach.py
+      polarion-id: ""
+      clusters:
+        ceph-rbd1:
+          config:
+            operation: ATTACH_REQUIRES_MIRROR
+            rep_pool_config:
+              rbd_mirror_group: true
+              num_pools: 1
+              num_images: 2
+              do_not_create_image: true
+              size: 4G
+              mode: image
+              mirror_level: group
+            ec_pool_config:
+              rbd_mirror_group: true
+              num_pools: 1
+              num_images: 2
+              do_not_create_image: true
+              size: 4G
+              mode: image
+              mirror_level: group
+            fio:
+              size: 100M
+              runtime: 30
+              ODF_CONFIG:
+                num_jobs: 2
+                iodepth: 16
+                rwmixread: 70
+                direct: 1
+                invalidate: 1
+                io_type: randrw
+
+  # polarion-id: TBD — DETACH_KEEPS_MIRROR (TC-03)
+  - test:
+      desc: >
+        Detach image from mirror-enabled group without disabling group mirroring;
+        image remains standalone mirrored; optional disable after drain
+      name: Detach keeps image mirroring enabled
+      module: test_group_mirror_attach_detach.py
+      polarion-id: ""
+      clusters:
+        ceph-rbd1:
+          config:
+            operation: DETACH_KEEPS_MIRROR
+            rep_pool_config:
+              rbd_mirror_group: true
+              num_pools: 1
+              num_images: 2
+              do_not_create_image: true
+              size: 4G
+              mode: image
+              mirror_level: group
+            ec_pool_config:
+              rbd_mirror_group: true
+              num_pools: 1
+              num_images: 2
+              do_not_create_image: true
+              size: 4G
+              mode: image
+              mirror_level: group
+            fio:
+              size: 100M
+              runtime: 30
+              ODF_CONFIG:
+                num_jobs: 2
+                iodepth: 16
+                rwmixread: 70
+                direct: 1
+                invalidate: 1
+                io_type: randrw
+
+  # polarion-id: TBD — MEMBERSHIP_ASYNC (TC-07)
+  - test:
+      desc: >
+        Successful attach does not imply immediate secondary membership;
+        wait_for_group_membership must converge before relying on new membership
+      name: Membership changes are asynchronous across sites
+      module: test_group_mirror_attach_detach.py
+      polarion-id: ""
+      clusters:
+        ceph-rbd1:
+          config:
+            operation: MEMBERSHIP_ASYNC
+            rep_pool_config:
+              rbd_mirror_group: true
+              num_pools: 1
+              num_images: 2
+              do_not_create_image: true
+              size: 4G
+              mode: image
+              mirror_level: group
+            ec_pool_config:
+              rbd_mirror_group: true
+              num_pools: 1
+              num_images: 2
+              do_not_create_image: true
+              size: 4G
+              mode: image
+              mirror_level: group
+            fio:
+              size: 100M
+              runtime: 30
+              ODF_CONFIG:
+                num_jobs: 2
+                iodepth: 16
+                rwmixread: 70
+                direct: 1
+                invalidate: 1
+                io_type: randrw
+
+  # polarion-id: TBD — DETACH_DISABLE_EBUSY (TC-04)
+  - test:
+      desc: >
+        After detach, rbd mirror image disable returns EBUSY while group snapshot
+        dependencies remain; succeeds after secondary sync drains
+      name: Mirror image disable EBUSY until group-snap deps clear
+      module: test_group_mirror_attach_detach.py
+      polarion-id: ""
+      clusters:
+        ceph-rbd1:
+          config:
+            operation: DETACH_DISABLE_EBUSY
+            rep_pool_config:
+              rbd_mirror_group: true
+              num_pools: 1
+              num_images: 2
+              do_not_create_image: true
+              size: 4G
+              mode: image
+              mirror_level: group
+            ec_pool_config:
+              rbd_mirror_group: true
+              num_pools: 1
+              num_images: 2
+              do_not_create_image: true
+              size: 4G
+              mode: image
+              mirror_level: group
+            fio:
+              size: 1G
+              runtime: 60
+              ODF_CONFIG:
+                num_jobs: 4
+                iodepth: 32
+                rwmixread: 70
+                direct: 1
+                invalidate: 1
+                io_type: randrw
+
+  # polarion-id: TBD — DETACH_USER_SNAP_BLOCKS (TC-05)
+  - test:
+      desc: >
+        User group snapshots block detach with EBUSY; after removing the user snap,
+        detach succeeds; mirror snaps alone do not permanently block detach
+      name: User group snapshot blocks detach
+      module: test_group_mirror_attach_detach.py
+      polarion-id: ""
+      clusters:
+        ceph-rbd1:
+          config:
+            operation: DETACH_USER_SNAP_BLOCKS
+            rep_pool_config:
+              rbd_mirror_group: true
+              num_pools: 1
+              num_images: 2
+              do_not_create_image: true
+              size: 4G
+              mode: image
+              mirror_level: group
+            ec_pool_config:
+              rbd_mirror_group: true
+              num_pools: 1
+              num_images: 2
+              do_not_create_image: true
+              size: 4G
+              mode: image
+              mirror_level: group
+            fio:
+              size: 100M
+              runtime: 30
+              ODF_CONFIG:
+                num_jobs: 2
+                iodepth: 16
+                rwmixread: 70
+                direct: 1
+                invalidate: 1
+                io_type: randrw
+
+  # polarion-id: TBD — MOVE_BETWEEN_GROUPS (TC-06)
+  - test:
+      desc: >
+        Moving an image between mirrored groups requires prior-group dependency
+        cleanup; immediate attach to another group may return EBUSY
+      name: Move image between mirrored groups
+      module: test_group_mirror_attach_detach.py
+      polarion-id: ""
+      clusters:
+        ceph-rbd1:
+          config:
+            operation: MOVE_BETWEEN_GROUPS
+            rep_pool_config:
+              rbd_mirror_group: true
+              num_pools: 1
+              num_images: 2
+              do_not_create_image: true
+              size: 4G
+              mode: image
+              mirror_level: group
+            ec_pool_config:
+              rbd_mirror_group: true
+              num_pools: 1
+              num_images: 2
+              do_not_create_image: true
+              size: 4G
+              mode: image
+              mirror_level: group
+            fio:
+              size: 100M
+              runtime: 30
+              ODF_CONFIG:
+                num_jobs: 2
+                iodepth: 16
+                rwmixread: 70
+                direct: 1
+                invalidate: 1
+                io_type: randrw
+
+  # polarion-id: TBD — GROUP_ENABLE_SNAP_VALIDATION (TC-10)
+  - test:
+      desc: >
+        Group mirror enable fails when user group snaps reference former members
+        or current members retain foreign group snaps; succeeds after cleanup
+      name: Group enable validates saved snapshot membership
+      module: test_group_mirror_attach_detach.py
+      polarion-id: ""
+      clusters:
+        ceph-rbd1:
+          config:
+            operation: GROUP_ENABLE_SNAP_VALIDATION
+            rep_pool_config:
+              rbd_mirror_group: true
+              num_pools: 1
+              num_images: 1
+              do_not_create_image: true
+              size: 2G
+              mode: image
+              mirror_level: group
+            ec_pool_config:
+              rbd_mirror_group: true
+              num_pools: 1
+              num_images: 1
+              do_not_create_image: true
+              size: 2G
+              mode: image
+              mirror_level: group
+            fio:
+              size: 50M
+              runtime: 20
+              ODF_CONFIG:
+                num_jobs: 1
+                iodepth: 8
+                rwmixread: 70
+                direct: 1
+                invalidate: 1
+                io_type: randrw
+
+  # polarion-id: TBD — STANDALONE_ENABLE_BLOCKED (TC-11)
+  - test:
+      desc: >
+        Standalone mirror image enable is blocked by retained user group snapshots
+        after removal from a non-mirrored group
+      name: Standalone mirror enable blocked by retained user group snaps
+      module: test_group_mirror_attach_detach.py
+      polarion-id: ""
+      clusters:
+        ceph-rbd1:
+          config:
+            operation: STANDALONE_ENABLE_BLOCKED
+            rep_pool_config:
+              rbd_mirror_group: true
+              num_pools: 1
+              num_images: 1
+              do_not_create_image: true
+              size: 2G
+              mode: image
+              mirror_level: group
+            ec_pool_config:
+              rbd_mirror_group: true
+              num_pools: 1
+              num_images: 1
+              do_not_create_image: true
+              size: 2G
+              mode: image
+              mirror_level: group
+            fio:
+              size: 50M
+              runtime: 20
+              ODF_CONFIG:
+                num_jobs: 1
+                iodepth: 8
+                rwmixread: 70
+                direct: 1
+                invalidate: 1
+                io_type: randrw
+
+  # polarion-id: TBD — FORCE_PROMOTE_DURING_ATTACH (TC-08)
+  - test:
+      desc: >
+        Force promote during attach synchronization can leave the newly attached
+        image as standalone mirrored on the old primary
+      name: Force promote during ATTACH sync
+      module: test_group_mirror_attach_detach.py
+      polarion-id: ""
+      clusters:
+        ceph-rbd1:
+          config:
+            operation: FORCE_PROMOTE_DURING_ATTACH
+            rep_pool_config:
+              rbd_mirror_group: true
+              num_pools: 1
+              num_images: 2
+              do_not_create_image: true
+              size: 4G
+              mode: image
+              mirror_level: group
+            ec_pool_config:
+              rbd_mirror_group: true
+              num_pools: 1
+              num_images: 2
+              do_not_create_image: true
+              size: 4G
+              mode: image
+              mirror_level: group
+            fio:
+              size: 1G
+              runtime: 60
+              ODF_CONFIG:
+                num_jobs: 4
+                iodepth: 32
+                rwmixread: 70
+                direct: 1
+                invalidate: 1
+                io_type: randrw
+
+  # polarion-id: TBD — FORCE_PROMOTE_DURING_DETACH (TC-09)
+  - test:
+      desc: >
+        Force promote during detach sync may restore membership including the image;
+        conflicting standalone on old primary must be cleaned before group resync
+      name: Force promote during DETACH sync with resync cleanup
+      module: test_group_mirror_attach_detach.py
+      polarion-id: ""
+      clusters:
+        ceph-rbd1:
+          config:
+            operation: FORCE_PROMOTE_DURING_DETACH
+            rep_pool_config:
+              rbd_mirror_group: true
+              num_pools: 1
+              num_images: 2
+              do_not_create_image: true
+              size: 4G
+              mode: image
+              mirror_level: group
+            ec_pool_config:
+              rbd_mirror_group: true
+              num_pools: 1
+              num_images: 2
+              do_not_create_image: true
+              size: 4G
+              mode: image
+              mirror_level: group
+            fio:
+              size: 1G
+              runtime: 60
+              ODF_CONFIG:
+                num_jobs: 4
+                iodepth: 32
+                rwmixread: 70
+                direct: 1
+                invalidate: 1
+                io_type: randrw
+
+  # polarion-id: TBD — ATTACH_DURING_IO_SCHEDULE (TC-12)
+  - test:
+      desc: >
+        Attach standalone mirrored image while background IO and group snapshot
+        schedules are active; existing member global_ids must remain unchanged
+      name: Attach during active IO and snapshot schedule
+      module: test_group_mirror_attach_detach.py
+      polarion-id: ""
+      clusters:
+        ceph-rbd1:
+          config:
+            operation: ATTACH_DURING_IO_SCHEDULE
+            rep_pool_config:
+              rbd_mirror_group: true
+              num_pools: 1
+              num_images: 2
+              do_not_create_image: true
+              size: 4G
+              mode: image
+              mirror_level: group
+            ec_pool_config:
+              rbd_mirror_group: true
+              num_pools: 1
+              num_images: 2
+              do_not_create_image: true
+              size: 4G
+              mode: image
+              mirror_level: group
+            fio:
+              size: 1G
+              runtime: 60
+              background_runtime: 120
+              ODF_CONFIG:
+                num_jobs: 4
+                iodepth: 32
+                rwmixread: 70
+                direct: 1
+                invalidate: 1
+                io_type: randrw
+
+  # polarion-id: TBD — DETACH_DURING_IO (TC-13)
+  - test:
+      desc: >
+        Detach under background IO keeps image mirroring enabled; after drain,
+        mirror image disable succeeds and remaining group stays healthy
+      name: Detach during IO then disable after drain
+      module: test_group_mirror_attach_detach.py
+      polarion-id: ""
+      clusters:
+        ceph-rbd1:
+          config:
+            operation: DETACH_DURING_IO
+            rep_pool_config:
+              rbd_mirror_group: true
+              num_pools: 1
+              num_images: 2
+              do_not_create_image: true
+              size: 4G
+              mode: image
+              mirror_level: group
+            ec_pool_config:
+              rbd_mirror_group: true
+              num_pools: 1
+              num_images: 2
+              do_not_create_image: true
+              size: 4G
+              mode: image
+              mirror_level: group
+            fio:
+              size: 1G
+              runtime: 60
+              background_runtime: 90
+              ODF_CONFIG:
+                num_jobs: 4
+                iodepth: 32
+                rwmixread: 70
+                direct: 1
+                invalidate: 1
+                io_type: randrw

@@ -740,3 +740,394 @@ def wait_till_image_sync_percent(rbd, wait_sync_percent, **group_kw):
             + wait_sync_percent
             + " even after 300 seconds"
         )
+
+# ---------------------------------------------------------------------------
+# IBM CEPH 10.0+ attach/detach helpers (additive; existing helpers unchanged)
+# ---------------------------------------------------------------------------
+def normalize_group_image_spec(spec):
+    """
+    Normalize a group image list JSON entry to pool[/namespace]/image.
+    Args:
+        spec: dict with pool, optional namespace, and image
+    Returns:
+        str: normalized image spec
+    """
+    namespace = spec.get("namespace") or ""
+    if namespace:
+        return f"{spec['pool']}/{namespace}/{spec['image']}"
+    return f"{spec['pool']}/{spec['image']}"
+
+
+def get_group_image_spec_set(rbd, **group_kw):
+    """
+    Return the set of normalized image specs currently in the group.
+    Args:
+        rbd: RBD object
+        **group_kw: group-spec or pool/group/namespace
+    Returns:
+        set[str]: normalized image specs
+    """
+    list_kw = dict(group_kw)
+    list_kw.setdefault("format", "json")
+    group_image_list, err = rbd.group.image.list(**list_kw)
+    if err:
+        raise Exception("Error in group image list: " + err)
+    return {
+        normalize_group_image_spec(spec)
+        for spec in json.loads(group_image_list or "[]")
+    }
+
+
+def is_cli_ebusy(err_or_exc):
+    """
+    Return True when CLI output/exception indicates EBUSY.
+    Args:
+        err_or_exc: stderr string or Exception
+    """
+    text = str(err_or_exc).lower()
+    busy_tokens = ("ebusy", "device or resource busy", "resource busy")
+    return any(token in text for token in busy_tokens)
+
+
+def assert_cli_ebusy(err_or_exc, context_msg=""):
+    """
+    Raise unless err_or_exc looks like EBUSY.
+    Args:
+        err_or_exc: stderr string or Exception
+        context_msg: step context for failure reporting
+    """
+    if is_cli_ebusy(err_or_exc):
+        log.info("%s observed EBUSY as expected: %s", context_msg, err_or_exc)
+        return
+    prefix = f"{context_msg}: " if context_msg else ""
+    raise Exception(
+        f"{prefix}expected EBUSY/Device or resource busy ; got: {err_or_exc}"
+    )
+
+
+def expect_busy_or_fail(operation, context_msg):
+    """
+    Run operation that must fail with EBUSY.
+    Args:
+        operation: zero-arg callable that raises or returns (out, err)
+        context_msg: step context for failure reporting
+    """
+    try:
+        result = operation()
+    except Exception as e:
+        assert_cli_ebusy(e, context_msg)
+        return
+    if isinstance(result, tuple) and len(result) >= 2:
+        out, err = result[0], result[1]
+        if err:
+            assert_cli_ebusy(err, context_msg)
+            return
+        combined = f"{out or ''} {err or ''}"
+        if is_cli_ebusy(combined):
+            log.info("%s observed EBUSY as expected: %s", context_msg, combined)
+            return
+    raise Exception(
+        f"{context_msg}: expected EBUSY failure ; operation succeeded: {result}"
+    )
+
+
+def enable_image_mirroring_and_wait(
+    rbd, image_spec, mode="snapshot", state="up+stopped", timeout=120, poll_interval=5
+):
+    """
+    Enable snapshot/journal image mirroring and wait for expected status.
+    Args:
+        rbd: RBD object
+        image_spec: pool[/namespace]/image
+        mode: mirroring mode (default snapshot)
+        state: expected mirror image status state
+        timeout: seconds to wait for state
+        poll_interval: seconds between polls
+    """
+    out, err = rbd.mirror.image.enable(**{"image-spec": image_spec, "mode": mode})
+    if err:
+        raise Exception(f"Failed enabling {mode} mirroring on {image_spec}: {err}")
+    log.info("Enabled %s mirroring on %s: %s", mode, image_spec, out)
+
+    elapsed = 0
+    last_state = None
+    while elapsed <= timeout:
+        status_out, status_err = rbd.mirror.image.status(
+            **{"image-spec": image_spec, "format": "json"}
+        )
+        if status_err:
+            raise Exception(
+                f"Failed to get mirror image status for {image_spec}: {status_err}"
+            )
+        last_state = json.loads(status_out).get("state")
+        if last_state == state or (state and state in str(last_state)):
+            log.info(
+                "Image %s reached expected mirror state %s", image_spec, last_state
+            )
+            return last_state
+        time.sleep(poll_interval)
+        elapsed += poll_interval
+    raise Exception(
+        f"Image {image_spec}: expected mirror state {state} ; got: {last_state}"
+    )
+
+
+def assert_image_mirroring_enabled(rbd, image_spec):
+    """
+    Assert image mirroring is enabled via mirror image status.
+    Args:
+        rbd: RBD object
+        image_spec: pool[/namespace]/image
+    """
+    status_out, status_err = rbd.mirror.image.status(
+        **{"image-spec": image_spec, "format": "json"}
+    )
+    if status_err:
+        raise Exception(
+            f"Expected mirroring enabled on {image_spec} ; status err: {status_err}"
+        )
+    state = json.loads(status_out).get("state", "")
+    if "unknown" in str(state).lower() or not state:
+        raise Exception(
+            f"Expected mirroring enabled on {image_spec} ; got state: {state}"
+        )
+    log.info("Verified image mirroring enabled for %s state=%s", image_spec, state)
+    return state
+
+
+def assert_image_mirroring_disabled(rbd, image_spec):
+    """
+    Assert image mirroring is disabled.
+    Args:
+        rbd: RBD object
+        image_spec: pool[/namespace]/image
+    """
+    status_out, status_err = rbd.mirror.image.status(
+        **{"image-spec": image_spec, "format": "json"}
+    )
+    disabled_tokens = (
+        "mirroring not enabled",
+        "mirroring is not enabled",
+        "is not mirrored",
+        "not a mirrored image",
+    )
+    if status_err and any(tok in status_err.lower() for tok in disabled_tokens):
+        log.info("Verified image mirroring disabled for %s", image_spec)
+        return
+    if status_err:
+        raise Exception(
+            f"Unexpected mirror image status error for {image_spec}: {status_err}"
+        )
+    state = json.loads(status_out or "{}").get("state", "")
+    raise Exception(
+        f"Expected mirroring disabled on {image_spec} ; got state: {state}"
+    )
+
+
+def wait_until_image_mirror_disable_allowed(
+    rbd, image_spec, timeout=600, poll_interval=10
+):
+    """
+    Retry rbd mirror image disable until dependencies clear or timeout.
+    Args:
+        rbd: RBD object
+        image_spec: pool[/namespace]/image
+        timeout: max seconds to retry
+        poll_interval: seconds between attempts
+    """
+    elapsed = 0
+    last_err = None
+    while elapsed <= timeout:
+        out, err = rbd.mirror.image.disable(**{"image-spec": image_spec})
+        if not err:
+            log.info("Successfully disabled mirroring on %s: %s", image_spec, out)
+            return out
+        last_err = err
+        if is_cli_ebusy(err):
+            log.info(
+                "mirror image disable on %s still EBUSY after %ss: %s",
+                image_spec,
+                elapsed,
+                err,
+            )
+            time.sleep(poll_interval)
+            elapsed += poll_interval
+            continue
+        raise Exception(
+            f"mirror image disable failed for {image_spec} with unexpected error: {err}"
+        )
+    raise Exception(
+        f"mirror image disable still EBUSY for {image_spec} after {timeout}s ; "
+        f"last err: {last_err}"
+    )
+
+
+def compare_group_image_lists(rbd_a, rbd_b, **group_kw):
+    """
+    Compare group membership sets on two clusters.
+    Returns:
+        tuple(set, set): (set_a, set_b)
+    """
+    set_a = get_group_image_spec_set(rbd_a, **group_kw)
+    set_b = get_group_image_spec_set(rbd_b, **group_kw)
+    return set_a, set_b
+
+
+def wait_for_group_membership(
+    rbd_primary,
+    rbd_secondary,
+    expected_image_specs,
+    timeout=600,
+    poll_interval=10,
+    **group_kw,
+):
+    """
+    Poll both sites until group membership matches expected_image_specs.
+    Args:
+        rbd_primary: primary RBD object
+        rbd_secondary: secondary RBD object
+        expected_image_specs: iterable of normalized image specs
+        timeout: max seconds to wait
+        poll_interval: seconds between polls
+        **group_kw: group-spec or pool/group/namespace
+    """
+    expected = set(expected_image_specs)
+    elapsed = 0
+    primary_set = set()
+    secondary_set = set()
+    while elapsed <= timeout:
+        primary_set = get_group_image_spec_set(rbd_primary, **group_kw)
+        secondary_set = get_group_image_spec_set(rbd_secondary, **group_kw)
+        if primary_set == expected and secondary_set == expected:
+            log.info(
+                "Group membership converged on both sites to %s", sorted(expected)
+            )
+            return primary_set
+        log.info(
+            "Waiting for membership converge expected=%s primary=%s secondary=%s",
+            sorted(expected),
+            sorted(primary_set),
+            sorted(secondary_set),
+        )
+        time.sleep(poll_interval)
+        elapsed += poll_interval
+    raise Exception(
+        "wait_for_group_membership: membership did not converge within "
+        f"{timeout}s ; expected={sorted(expected)} primary={sorted(primary_set)} "
+        f"secondary={sorted(secondary_set)}"
+    )
+
+
+def assert_no_duplicate_replayer_symptoms(rbd, image_name, **group_kw):
+    """
+    Soft-check mirror group status for duplicate image/replayer entries.
+    Args:
+        rbd: RBD object
+        image_name: bare image name (not full spec)
+        **group_kw: group-spec or pool/group/namespace
+    """
+    out, err = rbd.mirror.group.status(**group_kw, format="json")
+    if err:
+        raise Exception(f"Getting group mirror status failed: {err}")
+    status = json.loads(out)
+    seen = []
+    for peer in status.get("peer_sites", []):
+        for img in peer.get("images", []):
+            if img.get("name") == image_name:
+                seen.append(("peer", img.get("global_id"), img))
+    for img in status.get("images", []):
+        if img.get("name") == image_name:
+            seen.append(("local", img.get("global_id"), img))
+
+    names_peer = [s for s in seen if s[0] == "peer"]
+    if len(names_peer) > 1:
+        raise Exception(
+            f"Duplicate peer image entries for {image_name} in group status: {names_peer}"
+        )
+    global_ids = {s[1] for s in names_peer if s[1]}
+    if len(global_ids) > 1:
+        raise Exception(
+            f"Multiple global_ids for {image_name} in group status: {global_ids}"
+        )
+    log.info(
+        "No duplicate replayer symptoms for image %s (entries=%s)",
+        image_name,
+        seen,
+    )
+
+
+def attach_group_image_and_verify(rbd, **kw):
+    """
+    Attach (add) an image to a mirror-enabled group and verify membership.
+
+    Use this for IBM CEPH 10.0+ attach flows instead of modifying the legacy
+    add_group_image_and_verify helper.
+    Args:
+        rbd: RBD object
+        **kw: group-spec and image-spec
+    """
+    out, err = rbd.group.image.add(**kw)
+    if err:
+        raise Exception(
+            "Error attaching image to group: "
+            + kw.get("group-spec", "")
+            + " image: "
+            + kw.get("image-spec", "")
+            + " err: "
+            + err
+        )
+    combined = f"{out or ''} {err or ''}"
+    legacy_forbid = (
+        "cannot add image to mirror enabled group",
+        "cannot add mirror enabled image to group",
+    )
+    if any(msg in combined for msg in legacy_forbid):
+        raise Exception(
+            "attach rejected with legacy forbid string: " + combined
+        )
+    if kw.get("image-spec") not in get_group_image_spec_set(rbd, **kw):
+        raise Exception(
+            "Image "
+            + kw.get("image-spec", "")
+            + " not present in group "
+            + kw.get("group-spec", "")
+            + " after attach"
+        )
+    log.info(
+        "Successfully attached image %s to group %s",
+        kw.get("image-spec"),
+        kw.get("group-spec"),
+    )
+
+
+def detach_group_image_and_verify(rbd, **kw):
+    """
+    Detach (remove) an image from a mirror-enabled group and verify absence.
+
+    Use this for IBM CEPH 10.0+ detach flows instead of modifying the legacy
+    remove_group_image_and_verify helper.
+    Args:
+        rbd: RBD object
+        **kw: group-spec and image-spec
+    """
+    out, err = rbd.group.image.rm(**kw)
+    if err:
+        raise Exception("Error detaching image from group: " + err)
+    combined = f"{out or ''} {err or ''}"
+    if "cannot remove image from mirror enabled group" in combined:
+        raise Exception(
+            "detach rejected with legacy forbid string: " + combined
+        )
+    if kw.get("image-spec") in get_group_image_spec_set(rbd, **kw):
+        raise Exception(
+            "Image "
+            + kw.get("image-spec", "")
+            + " still present in group "
+            + kw.get("group-spec", "")
+            + " after detach"
+        )
+    log.info(
+        "Successfully detached image %s from group %s",
+        kw.get("image-spec"),
+        kw.get("group-spec"),
+    )
