@@ -1,0 +1,17 @@
+name: RGW regression check
+
+on:
+  pull_request:
+
+jobs:
+  rgw-regression-suite-size:
+    name: Prevent new RGW regression tests
+    runs-on: ubuntu-22.04
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        fetch-depth: 0
+    - name: Install YAML parser
+      run: pip install pyyaml
+    - name: Check RGW regression test counts
+      run: python tests/rgw/check_regression_suite_tests.py "${{ github.event.pull_request.base.sha }}"
