@@ -328,3 +328,12 @@ tests:
         chmod_wait_secs: 10
         fail_loops: 3
       abort-on-fail: false
+  - test:
+      name: mds_session_timeout_miss_reconnect
+      module: cephfs_bugs.test_mds_session_timeout_miss_reconnect.py
+      polarion-id: CEPH-83633563
+      desc: Timed Ganesha session miss reconnect must not hold clientreplay until session_autoclose
+      config:
+        stall_secs: 55
+        allow_unfixed: false
+      abort-on-fail: false

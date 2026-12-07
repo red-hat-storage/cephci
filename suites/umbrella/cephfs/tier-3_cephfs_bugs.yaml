@@ -26,6 +26,7 @@
   # CEPH-83609202 - Verify data scan works on missing non-immediate dir frags and FS recovery suceeds
   # CEPH-83593402 - Clone create with parallel volume operations
 #=======================================================================================================================
+  # CEPH-83633563 - Timed libcephfs/Ganesha miss reconnect holds clientreplay until session_autoclose (IBMCEPH-21914 / #83081)
 ---
 tests:
   -
@@ -339,6 +340,15 @@ tests:
         trim_interval: "3600000"
         chmod_wait_secs: 10
         fail_loops: 3
+      abort-on-fail: false
+  - test:
+      name: mds_session_timeout_miss_reconnect
+      module: cephfs_bugs.test_mds_session_timeout_miss_reconnect.py
+      polarion-id: CEPH-83633563
+      desc: Timed Ganesha session miss reconnect must not hold clientreplay until session_autoclose
+      config:
+        stall_secs: 55
+        allow_unfixed: false
       abort-on-fail: false
   - test:
       abort-on-fail: false
