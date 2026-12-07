@@ -1,0 +1,553 @@
+"""
+Validate ceph.alternate_name get/set, blind replication and persistence.
+
+Covers plan TC-1.1..1.3, TC-2.1, TC-2.3, TC-2.4 and GAP sticky steps
+(GAP-A-014 single-flag matrix, GAP-A-010 binary/NUL, GAP-A-013 remount+MDS).
+
+Polarion: CEPH-83633210
+"""
+
+import binascii
+import time
+import traceback
+
+from tests.cephfs.lib import cephfs_alternate_name_utils as alt_utils
+from utility.log import Log
+
+log = Log(__name__)
+XATTR = alt_utils.XATTR
+FSCRYPT_XATTRS = alt_utils.FSCRYPT_XATTRS
+
+
+def tc_config_gate(ctx):
+    """TC-1.1: Normal -> EPERM/ENODATA; Backup -> set/get succeed."""
+    client = ctx["mnt_client"]
+    enc = ctx["src_enc"]
+    testf = f"{enc}/gate_file"
+
+    alt_utils.set_mode_and_remount(ctx, backup=False)
+    alt_utils.unlock_enc(ctx, enc, ctx["src_params"])
+    client.exec_command(sudo=True, cmd=f"echo hello > {testf}")
+
+    rc = alt_utils.setfattr(client, testf, "x", check_ec=False)
+    if rc == 0:
+        log.error("Normal mode setxattr unexpectedly succeeded")
+        return 1
+    get_out, get_rc = alt_utils.getfattr(client, testf, check_ec=False)
+    if get_rc == 0 and get_out.strip():
+        log.error("Normal mode getxattr unexpectedly returned data: %s", get_out)
+        return 1
+    log.info("Normal mode: set denied, get empty/ENODATA as expected")
+
+    alt_utils.set_mode_and_remount(ctx, backup=True)
+    alt_utils.unlock_enc(ctx, enc, ctx["src_params"])
+    if alt_utils.setfattr(client, testf, "gate-ok"):
+        log.error("Backup mode setxattr failed")
+        return 1
+    val, rc = alt_utils.getfattr(client, testf)
+    if rc or val.strip() != "gate-ok":
+        log.error("Backup get mismatch: %s rc=%s", val, rc)
+        return 1
+    return 0
+
+
+def tc_short_vs_long(ctx):
+    """TC-1.2: short -> ENODATA; long file/dir -> non-empty alternate_name."""
+    client = ctx["mnt_client"]
+    enc = ctx["src_enc"]
+
+    alt_utils.set_mode_and_remount(ctx, backup=False)
+    alt_utils.unlock_enc(ctx, enc, ctx["src_params"])
+
+    short = f"{enc}/{'S' * 50}"
+    longf = f"{enc}/{'F' * 220}"
+    longd = f"{enc}/{'D' * 200}"
+    client.exec_command(sudo=True, cmd=f"echo short > '{short}'")
+    client.exec_command(sudo=True, cmd=f"echo longf > '{longf}'")
+    client.exec_command(sudo=True, cmd=f"mkdir -p '{longd}'")
+
+    # Backup + locked listing for get (as in manual locked get)
+    alt_utils.set_mode_and_remount(ctx, backup=True)
+    # Do not unlock — use locked dentries from ls
+    locked_names = alt_utils.ls_names(client, enc)
+    if len(locked_names) < 3:
+        log.error("Expected locked dentries, got: %s", locked_names)
+        return 1
+
+    # Identify by type: one dir among locked names, longest file = longf, shorter = short
+    dirs = []
+    files = []
+    for name in locked_names:
+        path = f"{enc}/{name}"
+        out, _ = client.exec_command(
+            sudo=True, cmd=f"test -d '{path}' && echo DIR || echo FILE"
+        )
+        if out.strip() == "DIR":
+            dirs.append(path)
+        else:
+            files.append((len(name), path))
+    files.sort()
+    if not files or not dirs:
+        log.error(
+            "Could not classify locked short/long file/dir: files=%s dirs=%s",
+            files,
+            dirs,
+        )
+        return 1
+
+    short_path = files[0][1]
+    longf_path = files[-1][1]
+    longd_path = dirs[0]
+
+    # Prefer a locked file with empty alternate_name for the short-name check
+    found_empty = False
+    for _, p in files:
+        v, r = alt_utils.getfattr(client, p, check_ec=False)
+        if r != 0 or not (v or "").strip():
+            short_path = p
+            found_empty = True
+            break
+    if not found_empty:
+        log.error("No short file with empty alternate_name among %s", files)
+        return 1
+    log.info("SHORT path %s -> ENODATA/empty OK", short_path)
+
+    val_f, rc_f = alt_utils.getfattr(client, longf_path, check_ec=False)
+    val_d, rc_d = alt_utils.getfattr(client, longd_path, check_ec=False)
+    if rc_f != 0 or not val_f.strip():
+        log.error("Long file missing alternate_name: rc=%s val=%s", rc_f, val_f)
+        return 1
+    if rc_d != 0 or not val_d.strip():
+        log.error("Long dir missing alternate_name: rc=%s val=%s", rc_d, val_d)
+        return 1
+    log.info("Long file/dir have non-empty ceph.alternate_name")
+    return 0
+
+
+def tc_set_rules(ctx):
+    """TC-1.3: same value OK; different -> EPERM; remove -> EINVAL."""
+    client = ctx["mnt_client"]
+    enc = ctx["src_enc"]
+    path = f"{enc}/set_rules_file"
+
+    alt_utils.set_mode_and_remount(ctx, backup=True)
+    alt_utils.unlock_enc(ctx, enc, ctx["src_params"])
+    client.exec_command(sudo=True, cmd=f"touch {path}")
+
+    if alt_utils.setfattr(client, path, "blobA"):
+        return 1
+    val, _ = alt_utils.getfattr(client, path)
+    if val.strip() != "blobA":
+        log.error("Expected blobA, got %s", val)
+        return 1
+    if alt_utils.setfattr(client, path, "blobA"):
+        log.error("Re-set same blobA failed")
+        return 1
+    rc = alt_utils.setfattr(client, path, "blobB", check_ec=False)
+    if rc == 0:
+        log.error("Different value set should be EPERM")
+        return 1
+    val, _ = alt_utils.getfattr(client, path)
+    if val.strip() != "blobA":
+        log.error("Value changed after rejected set: %s", val)
+        return 1
+    out, rc = client.exec_command(
+        sudo=True, cmd=f"setfattr -x {XATTR} {path}", check_ec=False
+    )
+    if rc == 0:
+        log.error("Remove alternate_name should be EINVAL")
+        return 1
+    val, _ = alt_utils.getfattr(client, path)
+    if val.strip() != "blobA":
+        log.error("Value changed after remove attempt: %s", val)
+        return 1
+    return 0
+
+
+def tc_hardlink_libcephfs(ctx):
+    """
+    TC-2.3: per-dentry alternate_name via libcephfs path API.
+    Fuse getfattr on hardlinks is expected ENOTSUP (not asserted as failure).
+    """
+    client = ctx["mnt_client"]
+    # Use non-encrypted paths under mount (plain dirs) — matches PR unit test intent;
+    # libcephfs paths are under the subvolume.
+    alt_utils.set_mode_and_remount(ctx, backup=True)
+
+    # Ensure python3-cephfs on client
+    client.exec_command(
+        sudo=True,
+        cmd="python3 -c 'import cephfs' || yum install -y python3-cephfs",
+        check_ec=False,
+        long_running=True,
+    )
+
+    script = r"""
+import errno, os, sys, cephfs
+
+XATTR = b"ceph.alternate_name"
+fs_name = sys.argv[1].encode()
+root = sys.argv[2].encode()  # subvol path in cephfs
+DIR_A = root + b"/altname_hl_a"
+DIR_B = root + b"/altname_hl_b"
+FILE = DIR_A + b"/file"
+LINK = DIR_B + b"/link"
+
+def get(c, path):
+    try:
+        return c.getxattr(path, XATTR, size=256)
+    except Exception as e:
+        if getattr(e, "errno", None) in (errno.ENODATA, 61) or e.__class__.__name__ == "NoData":
+            return None
+        raise
+
+c = cephfs.LibCephFS(conffile=b"/etc/ceph/ceph.conf")
+try:
+    c.conf_read_file()
+except Exception:
+    pass
+c.conf_set(b"client_fscrypt_as", b"false")
+c.conf_set(b"client_alternate_name_visible", b"true")
+try:
+    c.mount(mount_root=b"/", filesystem_name=fs_name)
+except TypeError:
+    c.mount(b"/", filesystem_name=fs_name.decode())
+
+for p in (LINK, FILE):
+    try:
+        c.unlink(p)
+    except Exception:
+        pass
+for d in (DIR_A, DIR_B):
+    try:
+        c.rmdir(d)
+    except Exception:
+        pass
+
+c.mkdir(DIR_A, 0o755)
+c.mkdir(DIR_B, 0o755)
+fd = c.open(FILE, os.O_CREAT | os.O_RDWR, 0o644)
+c.close(fd)
+c.link(FILE, LINK)
+
+c.setxattr(LINK, XATTR, b"from-A", 0)
+assert get(c, LINK) == b"from-A", get(c, LINK)
+assert get(c, FILE) is None, get(c, FILE)
+c.setxattr(FILE, XATTR, b"from-B", 0)
+assert get(c, FILE) == b"from-B", get(c, FILE)
+assert get(c, LINK) == b"from-A", get(c, LINK)
+print("PASS_LIBCEPHFS_HARDLINK")
+c.unlink(LINK)
+c.unlink(FILE)
+c.rmdir(DIR_B)
+c.rmdir(DIR_A)
+c.unmount()
+c.shutdown()
+"""
+    remote = "/tmp/test_altname_hardlink.py"
+    client.exec_command(sudo=True, cmd=f"cat > {remote} << 'PYEOF'\n{script}\nPYEOF")
+    out, rc = client.exec_command(
+        sudo=True,
+        cmd=f"python3 {remote} {ctx['fs_name']} {ctx['subvol_path']}",
+        check_ec=False,
+    )
+    log.info(out)
+    if rc != 0 or "PASS_LIBCEPHFS_HARDLINK" not in out:
+        log.error("libcephfs hardlink alternate_name validation failed")
+        return 1
+    return 0
+
+
+def tc_blind_restore_same_cluster(ctx):
+    """
+    TC-2.1 adapted to single cluster: export from encrypted_src, import to encrypted_tgt,
+    unlock target, compare relative tree + sha256.
+    """
+    client = ctx["mnt_client"]
+    src = ctx["src_enc"]
+    tgt = ctx["tgt_enc"]
+    staging = "/tmp/fscrypt_blind_export"
+
+    # Create dataset unlocked Normal
+    alt_utils.set_mode_and_remount(ctx, backup=False)
+    alt_utils.unlock_enc(ctx, src, ctx["src_params"])
+    work = f"{src}/e2e_tree"
+    client.exec_command(sudo=True, cmd=f"rm -rf {work}")
+    med = "M" * 100 + ".txt"
+    exact255 = "E" * 251 + ".txt"
+    longdir = "DIR" * 70
+    cmds = [
+        f"mkdir -p {work}/nest/a/b",
+        f"echo data-short > {work}/short.txt",
+        f"echo data-med > {work}/{med}",
+        f"echo data-255 > {work}/nest/a/{exact255}",
+        f"mkdir -p {work}/nest/{longdir}/sub",
+        f"echo nested > {work}/nest/{longdir}/sub/x.bin",
+    ]
+    for cmd in cmds:
+        client.exec_command(sudo=True, cmd=cmd)
+    client.exec_command(
+        sudo=True,
+        cmd=(
+            f"find {work} | sort > /tmp/src_tree.txt; "
+            f"find {work} -type f -print0 | xargs -0 sha256sum > /tmp/src_sha256.txt"
+        ),
+    )
+
+    # Backup + unlock source for export (cleartext paths visible)
+    alt_utils.set_mode_and_remount(ctx, backup=True)
+    alt_utils.unlock_enc(ctx, src, ctx["src_params"])
+    client.exec_command(
+        sudo=True, cmd="python3 -c 'import xattr' || pip3 install xattr", check_ec=False
+    )
+    export_py = f"""
+import os, json, shutil, base64, xattr
+src = "{work}"
+out = "{staging}"
+os.system("rm -rf " + out)
+os.makedirs(out + "/data", exist_ok=True)
+XATTRS = {FSCRYPT_XATTRS!r}
+meta = []
+n = 0
+for dirpath, dirnames, filenames in os.walk(src):
+    rel = os.path.relpath(dirpath, src).replace("\\\\", "/")
+    if rel != ".":
+        entry = {{"rel": rel, "is_dir": True, "xattrs": {{}}}}
+        for name in XATTRS:
+            try:
+                entry["xattrs"][name] = base64.b64encode(xattr.getxattr(dirpath, name)).decode()
+            except OSError:
+                pass
+        meta.append(entry)
+    for fn in filenames:
+        sp = os.path.join(dirpath, fn)
+        rel_path = fn if rel == "." else f"{{rel}}/{{fn}}"
+        data_file = f"data/{{n:04d}}.bin"
+        n += 1
+        shutil.copyfile(sp, os.path.join(out, data_file))
+        entry = {{"rel": rel_path, "is_dir": False, "data_file": data_file, "xattrs": {{}}}}
+        for name in XATTRS:
+            try:
+                entry["xattrs"][name] = base64.b64encode(xattr.getxattr(sp, name)).decode()
+            except OSError:
+                pass
+        meta.append(entry)
+open(os.path.join(out, "manifest.json"), "w").write(json.dumps(meta, indent=2))
+print("exported", len(meta))
+"""
+    client.exec_command(sudo=True, cmd=f"python3 - <<'PY'\n{export_py}\nPY")
+    out, _ = client.exec_command(sudo=True, cmd=f"cat {staging}/manifest.json | wc -c")
+    if int(out.strip() or "0") < 10:
+        log.error("Export manifest missing/empty")
+        return 1
+
+    # Import into target under Backup (unlock target so paths are writable with policy)
+    alt_utils.unlock_enc(ctx, tgt, ctx["tgt_params"])
+    tgt_work = f"{tgt}/e2e_tree"
+    import_py = f"""
+import os, json, base64, xattr
+tgt_root = "{tgt_work}"
+inp = "{staging}"
+meta = json.load(open(os.path.join(inp, "manifest.json")))
+assert meta, "empty manifest"
+os.system("rm -rf " + tgt_root)
+os.makedirs(tgt_root, exist_ok=True)
+for e in meta:
+    if e["is_dir"]:
+        path = os.path.join(tgt_root, e["rel"])
+        os.makedirs(path, exist_ok=True)
+        for n, b64 in e["xattrs"].items():
+            try:
+                xattr.setxattr(path, n, base64.b64decode(b64))
+            except OSError as ex:
+                print("setxattr dir warn", path, n, ex)
+for e in meta:
+    if e["is_dir"]:
+        continue
+    path = os.path.join(tgt_root, e["rel"])
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    open(path, "wb").write(open(os.path.join(inp, e["data_file"]), "rb").read())
+    for n, b64 in e["xattrs"].items():
+        try:
+            xattr.setxattr(path, n, base64.b64decode(b64))
+        except OSError as ex:
+            print("setxattr file warn", path, n, ex)
+print("imported", len(meta))
+"""
+    out, rc = client.exec_command(
+        sudo=True, cmd=f"python3 - <<'PY'\n{import_py}\nPY", check_ec=False
+    )
+    log.info(out)
+    if rc != 0 or "imported" not in out:
+        log.error("Import failed")
+        return 1
+
+    # Normal + unlock target, compare
+    alt_utils.set_mode_and_remount(ctx, backup=False)
+    alt_utils.unlock_enc(ctx, tgt, ctx["tgt_params"])
+    client.exec_command(
+        sudo=True,
+        cmd=(
+            f"find {tgt_work} | sort > /tmp/tgt_tree.txt; "
+            f"find {tgt_work} -type f -print0 | xargs -0 sha256sum > /tmp/tgt_sha256.txt; "
+            f"sed 's|.*/e2e_tree||' /tmp/src_tree.txt | sort > /tmp/src_rel.txt; "
+            f"sed 's|.*/e2e_tree||' /tmp/tgt_tree.txt | sort > /tmp/tgt_rel.txt"
+        ),
+    )
+    out, rc = client.exec_command(
+        sudo=True, cmd="diff -u /tmp/src_rel.txt /tmp/tgt_rel.txt", check_ec=False
+    )
+    if rc != 0:
+        log.error("TREE mismatch:\n%s", out)
+        return 1
+    client.exec_command(
+        sudo=True,
+        cmd=(
+            "awk '{print $1, $NF}' /tmp/src_sha256.txt | sed 's|.*/||' | sort > /tmp/src_h.txt; "
+            "awk '{print $1, $NF}' /tmp/tgt_sha256.txt | sed 's|.*/||' | sort > /tmp/tgt_h.txt"
+        ),
+    )
+    out, rc = client.exec_command(
+        sudo=True, cmd="diff -u /tmp/src_h.txt /tmp/tgt_h.txt", check_ec=False
+    )
+    if rc != 0:
+        log.error("HASH mismatch:\n%s", out)
+        return 1
+    log.info("Blind restore tree+hash compare succeeded")
+    return 0
+
+
+
+def tc_config_gate_single_flags(ctx):
+    """GAP-A-014 / TC-1.1 steps 3-4: each flag alone denies; both allow."""
+    client = ctx["mnt_client"]
+    enc = ctx["src_enc"]
+    path = f"{enc}/gate_single"
+    alt_utils.set_mode_and_remount(ctx, backup=False)
+    alt_utils.unlock_enc(ctx, enc, ctx["src_params"])
+    client.exec_command(sudo=True, cmd=f"echo x > {path}")
+    matrix = [
+        ("visible_only", dict(backup=False, fscrypt_as=True, alt_visible=True)),
+        ("fscrypt_as_only", dict(backup=False, fscrypt_as=False, alt_visible=False)),
+        ("backup_both", dict(backup=True)),
+    ]
+    for name, kwargs in matrix:
+        alt_utils.set_mode_and_remount(ctx, **kwargs)
+        rc = alt_utils.setfattr(client, path, f"v-{name}", check_ec=False)
+        val, grc = alt_utils.getfattr(client, path, check_ec=False)
+        if name == "backup_both":
+            if rc != 0 or (val or "").strip() != f"v-{name}":
+                log.error("%s failed rc=%s val=%s", name, rc, val)
+                return 1
+        else:
+            if rc == 0 or (grc == 0 and (val or "").strip()):
+                log.error("%s should deny set/get, rc=%s val=%s", name, rc, val)
+                return 1
+        log.info("%s OK", name)
+    return 0
+
+
+def tc_binary_nul_roundtrip(ctx):
+    """GAP-A-010: binary/NUL set->get via python os.setxattr on backup mount."""
+    client = ctx["mnt_client"]
+    enc = ctx["src_enc"]
+    alt_utils.set_mode_and_remount(ctx, backup=True)
+    alt_utils.unlock_enc(ctx, enc, ctx["src_params"])
+    cases = {
+        "nul_edges": bytes([0]) + b"pre" + bytes([0, 0]) + b"post" + bytes([0]),
+        "high_bit": bytes(range(128, 256)),
+        "single_nul": bytes([0]),
+        "all_nul_16": bytes(16),
+    }
+    for name, payload in cases.items():
+        path = f"{enc}/bin_{name}.dat"
+        client.exec_command(sudo=True, cmd=f"touch '{path}'")
+        hx = binascii.hexlify(payload).decode()
+        out, rc = alt_utils.setxattr_bytes(client, path, hx)
+        if rc != 0 or "OK" not in out:
+            log.error("binary case %s failed out=%s rc=%s", name, out, rc)
+            return 1
+        log.info("binary case %s OK", name)
+    return 0
+
+
+def tc_remount_mds_fail_persist(ctx):
+    """TC-2.4 / GAP-A-013: alternate_name survives remount + mds fail."""
+    client = ctx["mnt_client"]
+    enc = ctx["src_enc"]
+    path = f"{enc}/persist_blob"
+    alt_utils.set_mode_and_remount(ctx, backup=True)
+    alt_utils.unlock_enc(ctx, enc, ctx["src_params"])
+    client.exec_command(sudo=True, cmd=f"touch {path}")
+    if alt_utils.setfattr(client, path, "persist-test-blob"):
+        return 1
+    val, _ = alt_utils.getfattr(client, path)
+    if val.strip() != "persist-test-blob":
+        log.error("pre-remount get failed: %s", val)
+        return 1
+    alt_utils.remount_fuse(ctx)
+    val, rc = alt_utils.getfattr(client, path, check_ec=False)
+    if rc != 0 or val.strip() != "persist-test-blob":
+        log.error("post-remount get failed: %s rc=%s", val, rc)
+        return 1
+    client.exec_command(
+        sudo=True, cmd=f"ceph mds fail {ctx['fs_name']}:0", check_ec=False
+    )
+    time.sleep(15)
+    end = time.time() + 180
+    while time.time() < end:
+        out, _ = client.exec_command(
+            sudo=True, cmd=f"ceph fs status {ctx['fs_name']} -f json", check_ec=False
+        )
+        if '"state": "active"' in out or '"state":"active"' in out.replace(" ", ""):
+            break
+        time.sleep(5)
+    val, rc = alt_utils.getfattr(client, path, check_ec=False)
+    if rc != 0 or val.strip() != "persist-test-blob":
+        log.error("post-mds-fail get failed: %s rc=%s", val, rc)
+        return 1
+    log.info("persist across remount+MDS fail OK")
+    return 0
+
+
+def run(ceph_cluster, **kw):
+    ctx = setup_params = mount_details = None
+    default_fs = "cephfs"
+    cleanup = 1
+    try:
+        ctx, setup_params, mount_details, default_fs, cleanup = (
+            alt_utils.setup_encrypted_pair(ceph_cluster, kw)
+        )
+        config = kw.get("config") or {}
+        cases = [
+            "config_gate",
+            "config_gate_single_flags",
+            "short_vs_long",
+            "set_rules",
+            "binary_nul_roundtrip",
+            "hardlink_libcephfs",
+            "blind_restore_same_cluster",
+            "remount_mds_fail_persist",
+        ]
+        name = config.get("test_name", "all_tests")
+        if name in cases:
+            cases = [name]
+        runners = {
+            "config_gate": tc_config_gate,
+            "config_gate_single_flags": tc_config_gate_single_flags,
+            "short_vs_long": tc_short_vs_long,
+            "set_rules": tc_set_rules,
+            "binary_nul_roundtrip": tc_binary_nul_roundtrip,
+            "hardlink_libcephfs": tc_hardlink_libcephfs,
+            "blind_restore_same_cluster": tc_blind_restore_same_cluster,
+            "remount_mds_fail_persist": tc_remount_mds_fail_persist,
+        }
+        failed = alt_utils.run_cases(ctx, runners, cases)
+        return 1 if failed else 0
+    except Exception as e:
+        log.error(e)
+        log.error(traceback.format_exc())
+        return 1
+    finally:
+        if ctx:
+            alt_utils.cleanup_ctx(ctx, setup_params, mount_details, default_fs, cleanup)

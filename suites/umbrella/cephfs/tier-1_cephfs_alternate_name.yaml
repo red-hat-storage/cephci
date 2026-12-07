@@ -1,0 +1,169 @@
+---
+#=======================================================================================================================
+# Tier-level: 1
+# Test-Suite: tier-1_cephfs_alternate_name.yaml
+# Conf file : conf/umbrella/cephfs/tier-1_fs.yaml
+# Feature   : ceph.alternate_name get/set (fscrypt backup) — plan TC-1..3 + GAP sticky steps
+# Notes     : Daemon debug/crash via suite steps below — not inside util methods.
+#=======================================================================================================================
+tests:
+  - test:
+      abort-on-fail: true
+      desc: "Setup phase to deploy the required pre-requisites for running the tests."
+      module: install_prereq.py
+      name: "setup install pre-requisistes"
+  - test:
+      abort-on-fail: true
+      config:
+        steps:
+          - config:
+              args:
+                mon-ip: node1
+                orphan-initial-daemons: true
+                registry-url: registry.redhat.io
+                skip-monitoring-stack: true
+              base_cmd_args:
+                verbose: true
+              command: bootstrap
+              service: cephadm
+          - config:
+              args:
+                attach_ip_address: true
+                labels: apply-all-labels
+              command: add_hosts
+              service: host
+          - config:
+              args:
+                placement:
+                  label: mgr
+              command: apply
+              service: mgr
+          - config:
+              args:
+                placement:
+                  label: mon
+              command: apply
+              service: mon
+          - config:
+              args:
+                all-available-devices: true
+              command: apply
+              service: osd
+          - config:
+              command: shell
+              args:
+                - ceph
+                - fs
+                - volume
+                - create
+                - cephfs
+          - config:
+              command: apply
+              service: mds
+              base_cmd_args:
+                verbose: true
+              pos_args:
+                - cephfs
+              args:
+                placement:
+                  label: mds
+        verify_cluster_health: true
+      desc: "Execute the cluster deployment workflow."
+      destroy-cluster: false
+      module: test_cephadm.py
+      name: "cluster deployment"
+  - test:
+      abort-on-fail: true
+      config:
+        command: add
+        copy_admin_keyring: true
+        id: client.1
+        install_packages:
+          - ceph-common
+          - ceph-fuse
+          - attr
+        node: node8
+      desc: "Configure the Cephfs client system 1"
+      destroy-cluster: false
+      module: test_client.py
+      name: "configure client"
+  - test:
+      abort-on-fail: true
+      config:
+        command: add
+        copy_admin_keyring: true
+        id: client.2
+        install_packages:
+          - ceph-common
+          - ceph-fuse
+          - attr
+        node: node9
+      desc: "Configure the Cephfs client system 2"
+      destroy-cluster: false
+      module: test_client.py
+      name: "configure client"
+
+  ######################################################################################################################
+  # Instrumentation: Enable debug logs, log rotation, crash module
+  ######################################################################################################################
+  - test:
+      abort-on-fail: false
+      desc: "Enable ceph debug logs"
+      module: cephfs_logs_util.py
+      name: cephfs-enable-logs
+      config:
+        ENABLE_LOGS: 1
+        daemon_list: ['mds', 'mgr', 'client', 'osd', 'mon']
+        daemon_dbg_level: {'mds': 10, 'mgr': 5, 'client': 10, 'osd': 5, 'mon': 5}
+  - test:
+      abort-on-fail: false
+      desc: "Set size limit for log rotation"
+      name: size limit for log rotation
+      module: cephfs_logs_util.py
+      config:
+        LOG_ROTATE_SIZE: 1
+        log_size: '200M'
+  - test:
+      abort-on-fail: false
+      desc: "Setup Crash configuration"
+      module: cephfs_crash_util.py
+      name: cephfs-crash-setup
+      config:
+        crash_setup: 1
+        daemon_list: ['mds', 'osd', 'mgr', 'mon']
+
+  ######################################################################################################################
+  # Product tests — 2 Polarion IDs
+  ######################################################################################################################
+  - test:
+      abort-on-fail: false
+      desc: "Validate ceph.alternate_name get/set, blind replication and persistence"
+      module: cephfs_fscrypt.test_alternate_name_get_set_persist.py
+      name: alternate-name-get-set-persist
+      polarion-id: CEPH-83633210
+  - test:
+      abort-on-fail: false
+      desc: "Validate ceph.alternate_name security and fscrypt regression"
+      module: cephfs_fscrypt.test_alternate_name_security_fscrypt.py
+      name: alternate-name-security-fscrypt
+      polarion-id: CEPH-83633211
+
+  ######################################################################################################################
+  # Teardown instrumentation
+  ######################################################################################################################
+  - test:
+      abort-on-fail: false
+      desc: "Check for Crash"
+      module: cephfs_crash_util.py
+      name: cephfs-crash-check
+      config:
+        crash_check: 1
+        daemon_list: ['mds', 'osd', 'mgr', 'mon']
+  - test:
+      abort-on-fail: false
+      desc: "Disable ceph debug logs"
+      module: cephfs_logs_util.py
+      name: cephfs-disable-logs
+      config:
+        DISABLE_LOGS: 1
+        daemon_list: ['mds', 'mgr', 'client', 'osd', 'mon']
