@@ -376,3 +376,7 @@ tests:
       module: sanity_rgw_multisite.py
       name: Perform realm rename in master
       polarion-id: CEPH-10739
+
+  # Intentional addition used only to validate the RGW regression guard CI check.
+  - test:
+      name: RGW regression guard validation — do not merge
