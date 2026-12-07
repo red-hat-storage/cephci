@@ -68,7 +68,9 @@ def remount_fuse(ctx):
         sudo=True, cmd=f"fusermount -u {mnt_pt} || umount -l {mnt_pt}", check_ec=False
     )
     fscrypt_as = (
-        client.exec_command(sudo=True, cmd="ceph config get client client_fscrypt_as")[0]
+        client.exec_command(sudo=True, cmd="ceph config get client client_fscrypt_as")[
+            0
+        ]
         .strip()
         .lower()
     )
@@ -185,7 +187,9 @@ def setup_encrypted_pair(ceph_cluster, kw):
     # Sticky reuse: do not hard-fail on pre-existing HEALTH_WARN/ERR (leftover disposable FS).
     rc = common.wait_for_healthy_ceph(client, 60)
     if rc:
-        log.warning("cluster not HEALTH_OK after setup (rc=%s); continuing on sticky", rc)
+        log.warning(
+            "cluster not HEALTH_OK after setup (rc=%s); continuing on sticky", rc
+        )
 
     sv_name = [s for s in mount_details if "sv_def" in s][0]
     mnt_client = mount_details[sv_name]["fuse"]["mnt_client"]
@@ -196,9 +200,7 @@ def setup_encrypted_pair(ceph_cluster, kw):
         raise CommandFailed(f"fscrypt setup failed on {mnt_pt}")
 
     key_path = f"{mnt_pt}/altname_test.key"
-    mnt_client.exec_command(
-        sudo=True, cmd=f"head --bytes=32 /dev/urandom > {key_path}"
-    )
+    mnt_client.exec_command(sudo=True, cmd=f"head --bytes=32 /dev/urandom > {key_path}")
     src_enc = f"{mnt_pt}/encrypted_src"
     tgt_enc = f"{mnt_pt}/encrypted_tgt"
     mnt_client.exec_command(sudo=True, cmd=f"mkdir -p {src_enc} {tgt_enc}")

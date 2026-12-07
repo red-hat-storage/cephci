@@ -39,7 +39,9 @@ def _run_phase_with_progress(client, recovery, fs_name, ops, poll_secs=60):
         "links": "scan_links",
     }[ops]
     event = progress_utils.wait_for_event(client, name, timeout=120, event_type="all")
-    samples = progress_utils.poll_progress(client, name, duration=min(poll_secs, 60), interval=2)
+    samples = progress_utils.poll_progress(
+        client, name, duration=min(poll_secs, 60), interval=2
+    )
     progress_utils.wait_pid_exit(client, handle["pid"], timeout=3600)
     console = progress_utils.read_scan_log(client, handle["log"])
     completed = progress_utils.find_events(client, name, event_type="completed")
@@ -92,29 +94,27 @@ def _check_multi_worker(client, recovery, fs_name, worker_m=4):
                 pid_file=f"/tmp/ds_prog_w{n}.pid",
             )
         )
-    samples = progress_utils.poll_progress(client, "scan_extents", duration=45, interval=2)
+    samples = progress_utils.poll_progress(
+        client, "scan_extents", duration=45, interval=2
+    )
     events = progress_utils.find_events(client, "scan_extents", event_type="all")
     for handle in handles:
         if handle:
             progress_utils.wait_pid_exit(client, handle["pid"], timeout=3600)
     ids = {e.get("id") for e in events}
-    log.info(
-        f"multi-worker events={len(events)} ids={len(ids)} samples={len(samples)}"
-    )
+    log.info(f"multi-worker events={len(events)} ids={len(ids)} samples={len(samples)}")
     if len(ids) < worker_m and len(events) < worker_m:
-        return (
-            f"expected ~{worker_m} worker events, got {len(events)} ids={ids}"
-        )
+        return f"expected ~{worker_m} worker events, got {len(events)} ids={ids}"
     return None
 
 
 def _check_monotonic_inodes(client, recovery, fs_name):
     progress_utils.clear_progress_events(client)
-    handle = recovery.data_scan(
-        client, fs_name=fs_name, ops="inodes", background=True
-    )
+    handle = recovery.data_scan(client, fs_name=fs_name, ops="inodes", background=True)
     progress_utils.wait_for_event(client, "scan_inodes", timeout=90)
-    samples = progress_utils.poll_progress(client, "scan_inodes", duration=40, interval=1)
+    samples = progress_utils.poll_progress(
+        client, "scan_inodes", duration=40, interval=1
+    )
     if handle:
         progress_utils.wait_pid_exit(client, handle["pid"], timeout=3600)
     ok, detail = progress_utils.assert_monotonic(samples, max_back_pct=5.0)
@@ -141,12 +141,13 @@ def _check_alternate_pool(client, recovery, fs_name, data_pool):
     event = progress_utils.wait_for_event(client, "scan_extents", timeout=120)
     if handle:
         progress_utils.wait_pid_exit(client, handle["pid"], timeout=3600)
-    completed = progress_utils.find_events(client, "scan_extents", event_type="completed")
+    completed = progress_utils.find_events(
+        client, "scan_extents", event_type="completed"
+    )
     client.exec_command(
         sudo=True,
         cmd=(
-            f"ceph osd pool rm {alt_pool} {alt_pool} "
-            f"--yes-i-really-really-mean-it"
+            f"ceph osd pool rm {alt_pool} {alt_pool} " f"--yes-i-really-really-mean-it"
         ),
         check_ec=False,
     )

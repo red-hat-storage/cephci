@@ -68,7 +68,9 @@ def tc_locked_cipher_read(ctx):
         return 1
 
     # Only fscrypt_as=false
-    alt_utils.set_client_mode(ctx["client"], backup=False, fscrypt_as=False, alt_visible=False)
+    alt_utils.set_client_mode(
+        ctx["client"], backup=False, fscrypt_as=False, alt_visible=False
+    )
     alt_utils.remount_fuse(ctx)
     # Find newest regular file under enc (hashed cipher_read)
     out, _ = client.exec_command(
@@ -132,7 +134,7 @@ def tc_rename_long(ctx):
 
 
 # ---------------------------------------------------------------------------
-# 
+#
 def tc_oversized_errno(ctx):
     """GAP-A-015: oversized set -> ENAMETOOLONG/E2BIG; MDS stays up."""
     client = ctx["mnt_client"]

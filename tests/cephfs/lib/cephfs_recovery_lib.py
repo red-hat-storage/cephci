@@ -129,16 +129,15 @@ class FSRecovery(object):
                     cmd_str += f" --debug_client={kwargs['debug_client']} --debug_ms=1"
                 if kwargs.get("log_file"):
                     cmd_str += f" --log_file={kwargs['log_file']}"
-                if kwargs.get("worker_n") is not None and kwargs.get("worker_m") is not None:
-                    cmd_str += (
-                        f" --worker_n {kwargs['worker_n']} --worker_m {kwargs['worker_m']}"
-                    )
+                if (
+                    kwargs.get("worker_n") is not None
+                    and kwargs.get("worker_m") is not None
+                ):
+                    cmd_str += f" --worker_n {kwargs['worker_n']} --worker_m {kwargs['worker_m']}"
                 if kwargs.get("alternate_pool"):
                     cmd_str += f" --alternate-pool {kwargs['alternate_pool']}"
                 if kwargs.get("progress_update_interval") is not None:
-                    cmd_str += (
-                        f" --progress_update_interval {kwargs['progress_update_interval']}"
-                    )
+                    cmd_str += f" --progress_update_interval {kwargs['progress_update_interval']}"
                 for pool in kwargs.get("pools") or []:
                     cmd_str += f" {pool}"
                 return cmd_str
@@ -146,14 +145,14 @@ class FSRecovery(object):
             def run_cmd(cmd):
                 if kwargs.get("background"):
                     scan_log = kwargs.get(
-                        "scan_log", f"/tmp/cephfs-data-scan-{ops}-{int(time.time())}.log"
+                        "scan_log",
+                        f"/tmp/cephfs-data-scan-{ops}-{int(time.time())}.log",
                     )
                     pid_file = kwargs.get(
-                        "pid_file", f"/tmp/cephfs-data-scan-{ops}-{int(time.time())}.pid"
+                        "pid_file",
+                        f"/tmp/cephfs-data-scan-{ops}-{int(time.time())}.pid",
                     )
-                    bg = (
-                        f"nohup {cmd} > {scan_log} 2>&1 & echo $! > {pid_file}"
-                    )
+                    bg = f"nohup {cmd} > {scan_log} 2>&1 & echo $! > {pid_file}"
                     client.exec_command(sudo=True, cmd=bg)
                     out, _ = client.exec_command(sudo=True, cmd=f"cat {pid_file}")
                     handle = {

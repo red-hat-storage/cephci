@@ -57,7 +57,9 @@ def _tc_sigint_one_worker(client, recovery, fs_name, worker_m=4):
     log.info(f"SIGINT victim={victim['pid']} siblings_alive={alive}")
     if alive < 1 and worker_m > 1:
         ok_logs = sum(
-            1 for h in handles[1:] if progress_utils.read_scan_log(client, h["log"]).strip()
+            1
+            for h in handles[1:]
+            if progress_utils.read_scan_log(client, h["log"]).strip()
         )
         if ok_logs < 1:
             return "remaining workers did not continue after SIGINT"
@@ -67,9 +69,7 @@ def _tc_sigint_one_worker(client, recovery, fs_name, worker_m=4):
 def _tc_mgr_fail(client, recovery, common, fs_name):
     progress_utils.clear_progress_events(client)
     common.enable_mgr_module(client, "cli_api", conf_enabled="mgr/cli_api/enabled")
-    handle = recovery.data_scan(
-        client, fs_name=fs_name, ops="inodes", background=True
-    )
+    handle = recovery.data_scan(client, fs_name=fs_name, ops="inodes", background=True)
     progress_utils.wait_for_event(client, "scan_inodes", timeout=90)
     client.exec_command(sudo=True, cmd="ceph mgr fail", check_ec=False)
     time.sleep(8)
@@ -86,9 +86,7 @@ def _tc_mgr_fail(client, recovery, common, fs_name):
 def _tc_cli_api_disable(client, recovery, common, fs_name):
     progress_utils.clear_progress_events(client)
     common.enable_mgr_module(client, "cli_api", conf_enabled="mgr/cli_api/enabled")
-    handle = recovery.data_scan(
-        client, fs_name=fs_name, ops="extents", background=True
-    )
+    handle = recovery.data_scan(client, fs_name=fs_name, ops="extents", background=True)
     progress_utils.wait_for_event(client, "scan_extents", timeout=90)
     common.disable_mgr_module(client, "cli_api")
     progress_utils.poll_progress(client, "scan_extents", duration=15, interval=2)
@@ -112,7 +110,9 @@ def _tc_pool_unavailable_no_false_100(client, recovery, common, fs_name, data_po
         scan_log="/tmp/ds_fault_pool.log",
         pid_file="/tmp/ds_fault_pool.pid",
     )
-    progress_utils.wait_for_event(client, "scan_extents", timeout=120, event_type="progress")
+    progress_utils.wait_for_event(
+        client, "scan_extents", timeout=120, event_type="progress"
+    )
     time.sleep(5)
     client.exec_command(
         sudo=True, cmd=f"ceph fs rm {fs_name} --yes-i-really-mean-it", check_ec=False
@@ -127,7 +127,9 @@ def _tc_pool_unavailable_no_false_100(client, recovery, common, fs_name, data_po
     )
     progress_utils.wait_pid_exit(client, handle["pid"], timeout=600)
     console = progress_utils.read_scan_log(client, handle["log"])
-    completed = progress_utils.find_events(client, "scan_extents", event_type="completed")
+    completed = progress_utils.find_events(
+        client, "scan_extents", event_type="completed"
+    )
     _ = progress_utils.sample_progress_events(client)
     false_100 = [
         e

@@ -417,7 +417,6 @@ print("imported", len(meta))
     return 0
 
 
-
 def tc_config_gate_single_flags(ctx):
     """GAP-A-014 / TC-1.1 steps 3-4: each flag alone denies; both allow."""
     client = ctx["mnt_client"]
