@@ -649,13 +649,21 @@ class BootstrapMixin:
                             restore_err,
                         )
 
-        # The path to ssh public key mentioned in either output-pub-ssh-key or
-        # ssh-public-key options will be considered for distributing the ssh public key,
-        # if these are not specified, then the default ssh key path /etc/ceph/ceph.pub
-        # will be considered.
-        self.distribute_cephadm_gen_pub_key(
-            args.get("output-pub-ssh-key") or args.get("ssh-public-key")
-        )
+        # --skip-ssh does not write /etc/ceph/ceph.pub. A normal bootstrap
+        # distributes that key so later host adds can use it.
+        if args.get("skip-ssh"):
+            logger.info(
+                "skip-ssh bootstrap did not create /etc/ceph/ceph.pub; "
+                "not distributing the cephadm public key"
+            )
+        else:
+            # The path to ssh public key mentioned in either output-pub-ssh-key or
+            # ssh-public-key options will be considered for distributing the ssh
+            # public key. If these are not specified, the default path
+            # /etc/ceph/ceph.pub is used.
+            self.distribute_cephadm_gen_pub_key(
+                args.get("output-pub-ssh-key") or args.get("ssh-public-key")
+            )
 
         # Copy all the ceph configuration files to default path /etc/ceph
         # if they are already not present in the default path
