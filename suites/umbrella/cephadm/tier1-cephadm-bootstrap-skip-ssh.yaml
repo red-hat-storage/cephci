@@ -1,17 +1,17 @@
 # IBMCEPH-21010
 #
-# cephadm bootstrap --skip-ssh dies on IBM Ceph 9.2 GA 20.2.2-349 during
-# ceph orch accept-license with Error EINVAL: no hosts defined.
-# --skip-ssh never adds the host, and that build requires a host.
-# The same command succeeds on 20.2.2-379 and later.
+# Conf: conf/umbrella/cephadm/3node-no-client.yaml
 #
-# Conf: conf/compaction/bvt/bvt-3node-1client.yaml
-# Bootstrap runs on the installer (node1). No add_hosts or OSD deploy.
-# Those steps need the cephadm SSH key, which --skip-ssh does not install.
+# Runs, in order:
+#   1. Install prerequisites.
+#   2. Bootstrap the installer with --skip-ssh, --skip-dashboard,
+#      --skip-monitoring-stack, --skip-mon-network, --skip-firewalld,
+#      and --automatically-accept-license.
+#   3. Add node1, node2, and node3.
+#   4. Apply OSDs on all available devices.
 #
-# bootstrap.py appends --automatically-accept-license for IBM 9.1 and later
-# when the flag is absent. It is set here so the customer command is explicit.
-# A second copy is not added.
+# Every test has abort-on-fail: true. The first failure stops the suite,
+# and the tests after it do not run.
 
 tests:
   - test:
@@ -37,5 +37,34 @@ tests:
                 skip-mon-network: true
                 skip-firewalld: true
                 automatically-accept-license: true
+      destroy-cluster: false
+      abort-on-fail: true
+
+  - test:
+      name: Add hosts after skip-ssh bootstrap
+      desc: Add the cluster nodes once bootstrap --skip-ssh has completed
+      module: test_cephadm.py
+      config:
+        steps:
+          - config:
+              service: host
+              command: add_hosts
+              args:
+                attach_ip_address: true
+                labels: apply-all-labels
+      destroy-cluster: false
+      abort-on-fail: true
+
+  - test:
+      name: Apply OSDs after skip-ssh bootstrap
+      desc: Apply OSDs on all available devices after the hosts are added
+      module: test_cephadm.py
+      config:
+        steps:
+          - config:
+              service: osd
+              command: apply
+              args:
+                all-available-devices: true
       destroy-cluster: false
       abort-on-fail: true
