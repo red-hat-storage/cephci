@@ -1310,46 +1310,85 @@ class CG_snap_IO(object):
         try:
             dir_path = f"{mnt_pt}/cg_io/dd_dir"
             end_time = datetime.datetime.now() + datetime.timedelta(seconds=300)
-            cmd_pass = 0
-            files = []
+            # Write-side linux_cmds create/remove these; do not read them (ENOENT race).
+            transient_markers = (
+                "_copy",
+                "_renamed",
+                ".tar",
+                "testdir_",
+                "new_testdir_",
+            )
+
+            def _is_stable_read_target(name):
+                if not name or "dir" in name:
+                    return False
+                return not any(m in name for m in transient_markers)
+
             file_name = None
-            while datetime.datetime.now() < end_time and cmd_pass == 0:
+            last_listing = None
+            last_candidates = None
+            while datetime.datetime.now() < end_time and file_name is None:
                 try:
                     out, _ = client.exec_command(
                         sudo=True, cmd=f"ls {dir_path}", timeout=15
                     )
                     log.info(f"linux_cmds {io_type} cmd op : {out}")
-                    out = out.strip()
-                    files = out.split()
+                    files = [f for f in out.strip().split() if f]
+                    last_listing = files
                     if not files:
                         raise Exception(f"No files listed under {dir_path}")
-                    file_name = random.choice(files)
-                    cmd_pass = 1
+                    candidates = [f for f in files if _is_stable_read_target(f)]
+                    last_candidates = candidates
+                    if not candidates:
+                        log.info(
+                            f"linux_cmds {io_type}: only write-transient names under "
+                            f"{dir_path} ({files}); retry listing"
+                        )
+                        time.sleep(5)
+                        continue
+                    random.shuffle(candidates)
+                    for candidate in candidates:
+                        try:
+                            client.exec_command(
+                                sudo=True,
+                                cmd=f"ls {dir_path}/{candidate}",
+                                timeout=15,
+                            )
+                            file_name = candidate
+                            log.info(
+                                f"linux_cmds {io_type}: selected stable file "
+                                f"{dir_path}/{file_name}"
+                            )
+                            break
+                        except BaseException as ex:
+                            log.info(
+                                f"linux_cmds {io_type}: candidate "
+                                f"{dir_path}/{candidate} not usable: {ex}"
+                            )
+                    if file_name is None:
+                        log.info(
+                            f"linux_cmds {io_type}: no candidate survived ls probe "
+                            f"under {dir_path} (candidates={candidates}); retry"
+                        )
+                        time.sleep(5)
                 except BaseException as ex:
-                    log.info(ex)
+                    log.info(
+                        f"linux_cmds {io_type}: listing/select retry under "
+                        f"{dir_path}: {ex}"
+                    )
                     log.info(traceback.format_exc())
                     time.sleep(5)
-            if not files or file_name is None:
-                raise Exception(
-                    f"linux_cmds {io_type}: no files available under {dir_path}"
+            if file_name is None:
+                # No stable base file after retries — fail (do not soft-pass emptiness).
+                end_time = time.time()
+                log.error(
+                    f"linux_cmds {io_type} found no stable file under {dir_path} "
+                    f"within 300s; last_listing={last_listing}, "
+                    f"last_candidates={last_candidates}; failing "
+                    f"(end_time - {end_time})"
                 )
-            retry_cnt = 10
-            while retry_cnt > 0:
-                file_name = random.choice(files)
-                retry_cnt -= 1
-                cmd = f"ls {dir_path}/{file_name}"
-                file_exists = 0
-                try:
-                    out, _ = client.exec_command(sudo=True, cmd=cmd, timeout=15)
-                    file_exists = 1
-                except BaseException as ex:
-                    log.info(ex)
-                if (
-                    ("_copy" not in file_name)
-                    and ("dir" not in file_name)
-                    and file_exists
-                ):
-                    retry_cnt = 0
+                return (1, end_time)
+
             client_name = client.node.hostname
             client_name_1 = f"{client_name[0: -1]}"
             read_cmd_dict = {
@@ -1360,12 +1399,32 @@ class CG_snap_IO(object):
                 "ls -l": f"ls -l {mnt_pt}/cg_io/*",
             }
             for cmd in read_cmd_dict:
+                # Chosen name is a stable base; if it vanishes, keep FAIL (product signal).
+                if cmd in ("grep", "cat", "getfacl"):
+                    try:
+                        client.exec_command(
+                            sudo=True, cmd=f"ls {dir_path}/{file_name}", timeout=15
+                        )
+                    except BaseException as ex:
+                        log.error(
+                            f"linux_cmds {io_type}: stable file "
+                            f"{dir_path}/{file_name} gone before {cmd} on "
+                            f"{mnt_pt}: {ex}"
+                        )
+                        raise
                 log.info(
                     f"linux_cmds {io_type} cmd to run on {mnt_pt}: {read_cmd_dict[cmd]}"
                 )
-                out, _ = client.exec_command(
-                    sudo=True, cmd=read_cmd_dict[cmd], timeout=30
-                )
+                try:
+                    out, _ = client.exec_command(
+                        sudo=True, cmd=read_cmd_dict[cmd], timeout=30
+                    )
+                except BaseException as ex:
+                    log.error(
+                        f"linux_cmds {io_type}: {cmd} failed on {mnt_pt} "
+                        f"({read_cmd_dict[cmd]}): {ex}"
+                    )
+                    raise
                 log.info(
                     f"linux_cmds read passed on {mnt_pt} for {read_cmd_dict[cmd]} : {out}"
                 )
