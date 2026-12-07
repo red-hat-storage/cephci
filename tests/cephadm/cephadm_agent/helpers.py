@@ -74,9 +74,14 @@ def get_fsid(installer):
 
 
 def get_node_for_host(ceph_cluster, hostname):
-    """Find and return the CephNode matching hostname."""
+    """Find and return the CephNode matching hostname (or its shortname)."""
     for node in ceph_cluster.get_nodes():
         if node.hostname == hostname:
+            return node
+    # orch/daemon output can carry the short hostname while the conf carries
+    # the FQDN (or vice versa) -- fall back to the short form
+    for node in ceph_cluster.get_nodes():
+        if getattr(node, "shortname", "") == hostname:
             return node
     return None
 

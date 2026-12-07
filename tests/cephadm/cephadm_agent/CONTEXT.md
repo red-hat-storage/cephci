@@ -30,6 +30,86 @@ subnet `sn-jp-tok-N-rack-1-ceph`), SSH key
 is smaller. TC1 is the only case with `abort-on-fail`. TC7 (firewall) stays
 in the tier2 communication suite.
 
+TC2 and TC5 (mgr failover / failover loop) also **time `cephadm check-host`**
+after each failover — TC2 on the new active mgr host plus a sample of agent
+hosts (`check_host_sample`, default 3), TC5 on the new active mgr host per
+round — via `time_check_host_on_nodes()` in `scale_helpers.py`.
+
+## Single-burst scale suites (249 / 414 nodes)
+
+`suites/<release>/scale/agent/tier3-cephadm-agent-scale-{249,414}.yaml` with
+`conf/<release>/scale/agent/{249,414}-node-agent-scale.yaml` (3 zones; see the
+conf headers for the per-zone shape). One scenario, two sizes:
+
+- **TC-B1** `test_agent_scale_burst_deploy.py` — ALL non-client hosts added
+  with ONE `ceph orch apply -i` host spec (single burst, labels derived from
+  conf roles + zone), then mon/mgr (one pair per zone), OSD drivegroup
+  (`label: osd`, all devices) and the monitoring stack. Waits/times
+  host-add→online, →agents running, →OSDs up.
+- **TC-B2** `test_agent_scale_burst_services.py` — CephFS + 36 MDS with
+  `max_mds 18` + `allow_standby_replay` so half the daemons are `up:active`
+  and half `up:standby-replay`; RGW behind an explicit realm/zone whose
+  default placement writes bucket data into an **EC k=2 m=2 pool with
+  `fast_read` (fastEC 2+2)**; 5 NFS clusters, each single daemon pinned to
+  one zone (round-robin zone-1/2/3), each exporting its own subvolume.
+- **TC-B3** `test_agent_scale_burst_fill.py` — clients split half RGW / half
+  NFS per zone (deterministic allocation from the conf). Fill via S3 PUTs
+  (fastEC pool) and NFS file writes until `ceph df` shows ~20% raw used
+  (~10% stored at EC 2+2), then every client flips to a 70% read / 30%
+  write mix and keeps running (nohup + mode-file control) for the rest of
+  the suite. boto3 is installed for S3; without it the rgw clients fall
+  back to a `rados` transport against the EC pool.
+- **TC-B5** `test_agent_scale_burst_mgr_failover.py` — `ceph mgr fail` while
+  the client IO runs: waits for the new active mgr, checks agent status
+  post-failover (N/N daemons running, a zone-spread sample of agents
+  retargeted to the new mgr IP via their agent.json, CEPHADM_AGENT_DOWN
+  clears within `agent_down_clear_timeout`), then **times
+  `cephadm check-host`** on the new active mgr host plus one osd host per
+  zone (`check_host_per_zone`) — the host-management path cost after the
+  failover. Runs between TC-B3 and TC-B4 so the failover happens under IO.
+- **TC-B4** `test_agent_scale_burst_steady.py` — soaks under that IO with
+  the three suite-wide monitor threads (active mgr RSS via
+  `BackgroundMonitor`; every orchestration op timed via
+  `OrchestrationTimer`, plus orch probes under IO; `ceph cephadm
+  agent-stats` sampled via `AgentStatsSampler` — reports/pacing/request
+  latency/persistence/http-pool/ack+config-push fan-out, with soak-window
+  bookends), then stops the workers and enforces the final gates: no
+  `CEPHADM_AGENT_DOWN`, MDS still 18+18, observed read ratio within
+  tolerance of 70/30, per-client error budget, agent reports still flowing
+  with every host reporting. TC-B1/TC-B2 also take one-shot agent-stats
+  snapshots at their key moments (pacing + unique hosts after the burst;
+  config-push fan-out after the service wave). `agent-stats` budget gates
+  (`agent_stats_max_bad_metadata` / `agent_stats_max_handler_errors`,
+  0 = report only) run in the shared harness; builds without the CLI are
+  tolerated (`available: false` in the artifacts).
+
+**mgr RSS spike -> py-spy capture:** when an RSS sample is
+`mgr_rss_spike_threshold_pct` (default 20%) above the lowest sample seen so
+far in the case, the RSS monitor thread captures stack evidence on the
+active mgr host — `py-spy dump --pid <mgr pid>` plus
+`py-spy record --pid <mgr pid> --gil -d 60 -o gil.svg` — and copies both
+into the CephCI log dir (`mgr_pyspy_<host>_*`). Captures run in their own
+thread, are rate-limited (cooldown + max captures) and are best effort
+(py-spy is installed on the mgr host when missing; failures are recorded in
+the `mgr_rss_spike_captures` artifacts rather than failing the run). The
+mgr runs containerized under cephadm; py-spy attaches from the host as
+root, which works for podman-managed containers since the process is
+visible in the host PID namespace.
+
+Shared logic lives in `cephadm_agent/utils/scale_burst_ops.py`; the
+client-side worker pushed to each client is
+`cephadm_agent/utils/client_io_worker.py` (stdlib-only; boto3 only for the
+s3 transport). Pure-logic coverage (labels/spec, client allocation, worker
+state machine) is in `unittests/ceph/test_agent_scale_burst.py`.
+
+Topology numbers come from the cluster conf (roles + `location` zone
+labels); `scale.*` in the suite yaml only carries counts/knobs for
+verification and timeouts, so the 249 and 414 suites differ only in those
+numbers. Timing artifacts use the same collate helper as the regression
+suite (`agent_scale_timings*.json` / `.html`), including per-orch-op
+durations and mgr RSS summaries.
+
+
 ## Guest image
 
 Per-node `image-name` is omitted. The VM image comes from `--inventory`:

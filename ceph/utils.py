@@ -20,7 +20,7 @@ from packaging.version import Version
 
 from cli.utilities.configure import add_centos_epel_repo
 from compute.baremetal import CephBaremetalNode
-from compute.ibm_vpc import CephVMNodeIBM, get_ibm_service
+from compute.ibm_vpc import CephVMNodeIBM, get_ibm_service, retry_on_rate_limit
 from compute.onecloud import (
     CephVMNodeOneCloud,
     extra_disks_for_onecloud_vm,
@@ -115,7 +115,7 @@ def cleanup_ibmc_ceph_nodes(ibm_cred, pattern, custom_config=None):
     ibmc_client = get_ibm_service(
         access_key=ibmc["access-key"], service_url=service_url
     )
-    resp = ibmc_client.list_instances(vpc_name=vpc_name)
+    resp = retry_on_rate_limit(ibmc_client.list_instances, vpc_name=vpc_name)
     if resp.get_status_code() != 200:
         log.warning("Failed to retrieve instances")
         return 1
@@ -125,7 +125,9 @@ def cleanup_ibmc_ceph_nodes(ibm_cred, pattern, custom_config=None):
 
     while "next" in resp.get_result().keys():
         start = resp.get_result()["next"]["href"].split("start=")[-1]
-        resp = ibmc_client.list_instances(start=start, vpc_name=vpc_name)
+        resp = retry_on_rate_limit(
+            ibmc_client.list_instances, start=start, vpc_name=vpc_name
+        )
         if resp.get_status_code() != 200:
             log.warning("Failed to fetch instance details, breaking out.")
             break
@@ -134,11 +136,20 @@ def cleanup_ibmc_ceph_nodes(ibm_cred, pattern, custom_config=None):
         ]
         instances += instance_list
 
-    # Throttling removal otherwise Cloudflare will blacklist us
+    # Pace the removals at a constant interval with a bounded worker pool,
+    # using the same throttle knobs as provisioning. DNS record removal is
+    # the Cloudflare-sensitive part of a removal: Cloudflare throttles at
+    # the edge (connection blacklisting, not necessarily an IBM-API 429 with
+    # a Retry-After header), so the default interval keeps the historical
+    # one-removal-per-3s pacing rather than provisioning's 1s.
+    spawn_interval = platform.get("spawn_interval", 3.0)
+    max_workers = platform.get("max_workers", 50)
+
     counter = 0
-    with parallel() as p:
+    with parallel(max_workers=max_workers) as p:
         for instance in instances:
-            sleep(counter * 3)
+            if counter:
+                sleep(spawn_interval)
             vsi = CephVMNodeIBM(
                 os_cred_ibm={
                     "accesskey": ibmc["access-key"],
@@ -235,19 +246,65 @@ def process_ibmc_custom_config(custom_config):
     with platform_conf.open() as fh:
         platform_dict = yaml.safe_load(fh)
 
-    # Override vm-profile when a value is passed from command line
+    # Override vm-profile when a value is passed from command line. The flag
+    # keeps the CLI override the highest-precedence flavor source, ahead of
+    # per-node `flavor` keys in the cluster conf (see create_ibmc_ceph_nodes).
     if profile:
         platform_dict["profile"] = profile
+        platform_dict["profile_from_cli"] = True
+
+    # Provisioning throttle overrides (consumed by create_ibmc_ceph_nodes):
+    # the constant inter-spawn interval and the worker pool width.
+    if custom_config:
+        overrides = dict(
+            item.split("=") for item in custom_config if item.startswith("ibmc")
+        )
+        if "ibmc_spawn_interval" in overrides:
+            platform_dict["spawn_interval"] = float(overrides["ibmc_spawn_interval"])
+
+        if "ibmc_max_workers" in overrides:
+            platform_dict["max_workers"] = int(overrides["ibmc_max_workers"])
 
     # Pick one datacenter
     datacenter = random.choice(platform_dict["datacenters"])
     network = platform_dict["networks"][datacenter]
+
+    # Preserve the full zone topology for datacenter-affinity placement
+    # (per-node `location` in the cluster conf). The collapsed keys below
+    # keep their historical single-zone contract for existing callers.
+    platform_dict["available_datacenters"] = list(platform_dict["datacenters"])
+    platform_dict["networks_by_datacenter"] = dict(platform_dict["networks"])
 
     # Replace the values
     platform_dict["datacenters"] = datacenter
     platform_dict["networks"] = network
 
     return platform_dict
+
+
+def get_ibmc_datacenter_subnets(platform, datacenter):
+    """Return the candidate subnet names for a node placed in the datacenter.
+
+    The subnets are picked from the VPC conf's `subnet_catalog` when it has
+    an entry for the datacenter (the racks of the zone's "ceph" network),
+    falling back to the zone's entry in the `networks` mapping for VPC confs
+    without a catalog. Callers are expected to spread nodes across the
+    returned list.
+
+    Args:
+         platform (dict)     platform details of the target VPC
+         datacenter (str)    the zone the node must be placed in
+
+    Returns:
+         List of subnet names. Empty when the datacenter has no known subnet.
+    """
+    catalog = platform.get("subnet_catalog") or {}
+    subnets = (catalog.get(datacenter) or {}).get("ceph") or []
+    if subnets:
+        return list(subnets)
+
+    network = (platform.get("networks_by_datacenter") or {}).get(datacenter)
+    return [network] if network else []
 
 
 def create_ibmc_ceph_nodes(
@@ -330,13 +387,70 @@ def create_ibmc_ceph_nodes(
             key=lambda k: int(k[4:]),
         )
 
-        with parallel() as p:
+        # Provisioning throttle: a constant inter-spawn interval and a
+        # bounded worker pool keep the IBM API within its rate limits while
+        # avoiding a serial spawn delay that grows with the fleet size.
+        # Calls that do get rate limited (HTTP 429) are retried with backoff
+        # by compute/ibm_vpc.py. Override via --custom-config
+        # ibmc_spawn_interval=<secs> / ibmc_max_workers=<n>.
+        spawn_interval = platform.get("spawn_interval", 1.0)
+        max_workers = platform.get("max_workers", 50)
+
+        with parallel(max_workers=max_workers) as p:
             for node in node_keys:
                 node_dict = ceph_cluster.get(node)
                 node_params = params.copy()
                 node_params["role"] = RolesContainer(node_dict.get("role"))
                 node_params["id"] = node_dict.get("id") or node
-                node_params["location"] = node_dict.get("location")
+                node_location = node_dict.get("location")
+                if isinstance(node_location, dict):
+                    # environment-agnostic conf: per-cloud location mapping,
+                    # e.g. `location: {ibmc: zone-1, openstack: dc-a}`
+                    node_location = node_location.get("ibmc")
+                node_params["location"] = node_location
+
+                # Datacenter affinity: a node with a `location` is placed in
+                # the datacenter it resolves to -- either a datacenter name
+                # directly, or a canonical zone label (``zone-N``) mapped by
+                # the VPC conf's `zone_aliases` so cluster confs stay
+                # environment-agnostic. The node lands on one of the zone's
+                # subnets (round-robin across the subnet_catalog racks to
+                # spread the fleet). Nodes without a `location` keep the
+                # historical single-zone placement of the run.
+                if node_location:
+                    available = platform.get("available_datacenters") or []
+                    aliases = platform.get("zone_aliases") or {}
+                    datacenter = aliases.get(node_location, node_location)
+                    if datacenter not in available:
+                        raise NodeError(
+                            f"{node} has location '{node_location}' which does"
+                            f" not resolve to a datacenter of the target VPC"
+                            f" ({', '.join(available)})."
+                        )
+                    subnets = get_ibmc_datacenter_subnets(platform, datacenter)
+                    if not subnets:
+                        raise NodeError(
+                            f"No subnet found for datacenter '{datacenter}'"
+                            f" while placing {node}."
+                        )
+                    node_params["zone_id_model_name"] = datacenter
+                    node_params["network_name"] = subnets[node_count % len(subnets)]
+                    log.info(
+                        f"{node}: datacenter affinity to {datacenter}"
+                        f" on subnet {node_params['network_name']}"
+                    )
+
+                # Node-specific flavor (instance profile): either a plain
+                # profile name or an environment-agnostic mapping, e.g.
+                # `flavor: {ibmc: bx2-8x32}` -- mirroring `location`'s
+                # per-cloud form. Overrides the run-wide profile.
+                node_flavor = node_dict.get("flavor")
+                if isinstance(node_flavor, dict):
+                    node_flavor = node_flavor.get("ibmc")
+                if node_flavor and not platform.get("profile_from_cli"):
+                    node_params["profile"] = node_flavor
+                    log.info(f"{node}: using flavor {node_flavor}")
+
                 node_params["node-name"] = generate_node_name(
                     node_params.get("cluster-name", "ceph"),
                     instances_name,
@@ -358,8 +472,11 @@ def create_ibmc_ceph_nodes(
                 if node_dict.get("cloud-data"):
                     node_params["cloud-data"] = node_dict.get("cloud-data")
 
-                # Throttling the spawning of VSI's to avoid hammering of provisioner
-                sleep(node_count * 5)
+                # Pace the spawns at a constant interval instead of a delay
+                # that grows with the node count; the worker pool above
+                # bounds how many VMs are created concurrently.
+                if node_count:
+                    sleep(spawn_interval)
                 node_count += 1
 
                 p.spawn(setup_vm_node_ibm, node, ceph_nodes, **node_params)

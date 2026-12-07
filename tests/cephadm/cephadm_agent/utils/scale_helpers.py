@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
 import time
 from dataclasses import dataclass, field
@@ -77,7 +78,20 @@ class MgrRssSample:
 
 
 class BackgroundMonitor:
-    """Daemon thread that samples cluster health and/or active mgr RSS."""
+    """
+    Daemon thread that samples cluster health and/or active mgr RSS.
+
+    When ``spike_threshold_pct`` is set (> 0), an mgr RSS sample that is that
+    many percent above the lowest sample seen so far triggers a py-spy
+    capture on the active mgr host (best effort):
+
+        py-spy dump --pid <mgr pid>
+        py-spy record --pid <mgr pid> --gil -d <pyspy_record_duration> -o gil.svg
+
+    Captures run in their own thread (the 60s `record` must not stall the
+    sampling loop), are rate-limited by a cooldown and a max-capture budget,
+    and the artifacts are copied into ``artifact_dir`` when given.
+    """
 
     def __init__(
         self,
@@ -89,6 +103,13 @@ class BackgroundMonitor:
         watch_health: bool = True,
         watch_rss: bool = True,
         health_enabled: bool = False,
+        # mgr RSS spike -> py-spy capture (0 threshold = disabled)
+        spike_threshold_pct: float = 0.0,
+        spike_min_samples: int = 5,
+        spike_cooldown_sec: float = 900.0,
+        spike_max_captures: int = 3,
+        pyspy_record_duration: int = 60,
+        artifact_dir: Optional[str] = None,
     ):
         self.installer = installer
         self.ceph_cluster = ceph_cluster
@@ -96,12 +117,22 @@ class BackgroundMonitor:
         self.rss_interval = rss_interval
         self.watch_health = watch_health
         self.watch_rss = watch_rss
+        self.spike_threshold_pct = float(spike_threshold_pct or 0.0)
+        self.spike_min_samples = int(spike_min_samples)
+        self.spike_cooldown_sec = float(spike_cooldown_sec)
+        self.spike_max_captures = int(spike_max_captures)
+        self.pyspy_record_duration = int(pyspy_record_duration)
+        self.artifact_dir = artifact_dir
         self._health_enabled = threading.Event()
         if health_enabled:
             self._health_enabled.set()
         self._stop = threading.Event()
         self.health_samples: List[HealthSample] = []
         self.rss_samples: List[MgrRssSample] = []
+        self.spike_capture_events: List[Dict[str, Any]] = []
+        self._spike_captures = 0
+        self._last_spike_capture_ts = 0.0
+        self._capture_running = threading.Event()
         self._lock = threading.Lock()
         self._thread: Optional[threading.Thread] = None
 
@@ -274,6 +305,198 @@ class BackgroundMonitor:
                     active, hostname, rss_kb, pmem, active_addrs
                 )
             )
+            self._maybe_capture_spike(node, hostname, rss_kb)
+
+    # ------------------------------------------------------------------
+    # mgr RSS spike detection + py-spy capture
+    # ------------------------------------------------------------------
+
+    def _spike_baseline(self, prior: List[int]) -> Optional[int]:
+        """Lowest earlier RSS sample (robust against organic early growth)."""
+        return min(prior) if prior else None
+
+    def _spike_detected(self, rss_kb: int) -> bool:
+        """
+        True when rss_kb is spike_threshold_pct above the lowest earlier
+        sample and enough samples exist to trust the baseline. The current
+        sample must already be recorded (the caller appends it first) —
+        everything before it is the baseline. Pure on the recorded samples
+        (unit-tested); assumes the lock is held.
+        """
+        if self.spike_threshold_pct <= 0:
+            return False
+        prior = [s.rss_kb for s in self.rss_samples[:-1] if s.rss_kb is not None]
+        if len(prior) < self.spike_min_samples:
+            return False
+        baseline = self._spike_baseline(prior)
+        if baseline is None or baseline <= 0:
+            return False
+        return rss_kb >= baseline * (1.0 + self.spike_threshold_pct / 100.0)
+
+    def _maybe_capture_spike(self, node, hostname: str, rss_kb: int) -> None:
+        """Fire a py-spy capture when a spike is detected and budget allows."""
+        if node is None or not hostname:
+            return
+        fire = False
+        with self._lock:
+            if not self._spike_detected(rss_kb):
+                return
+            now = time.time()
+            if self._capture_running.is_set():
+                log.info("mgr RSS spike while a capture is running; skipping")
+                return
+            if self._spike_captures >= self.spike_max_captures:
+                return
+            if now - self._last_spike_capture_ts < self.spike_cooldown_sec:
+                return
+            prior = [s.rss_kb for s in self.rss_samples[:-1] if s.rss_kb is not None]
+            baseline = self._spike_baseline(prior) or 0
+            self._spike_captures += 1
+            self._last_spike_capture_ts = now
+            fire = True
+        if fire:
+            log.warning(
+                "MGR RSS SPIKE: rss_kb={0} is >= {1}% above baseline {2} kB "
+                "on {3} — starting py-spy capture ({4}/{5})".format(
+                    rss_kb,
+                    self.spike_threshold_pct,
+                    baseline,
+                    hostname,
+                    self._spike_captures,
+                    self.spike_max_captures,
+                )
+            )
+            thread = threading.Thread(
+                target=self._capture_pyspy,
+                args=(node, hostname, rss_kb, baseline),
+                name="mgr-pyspy-capture",
+                daemon=True,
+            )
+            thread.start()
+
+    def _capture_pyspy(
+        self, node, hostname: str, rss_kb: int, baseline_kb: int
+    ) -> None:
+        """
+        Run py-spy dump + `record --gil` against the active mgr on its host
+        and copy the artifacts into artifact_dir. Best effort: every failure
+        is recorded in spike_capture_events instead of raised.
+        """
+        self._capture_running.set()
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        remote_dir = "/tmp/agent_pyspy"
+        event: Dict[str, Any] = {
+            "ts": utc_now(),
+            "hostname": hostname,
+            "rss_kb": rss_kb,
+            "baseline_kb": baseline_kb,
+            "duration_sec": self.pyspy_record_duration,
+            "files": [],
+            "error": "",
+        }
+        try:
+            node.exec_command(
+                sudo=True,
+                cmd="mkdir -p {0}".format(remote_dir),
+                check_ec=False,
+            )
+            pyspy = self._ensure_pyspy(node)
+            if not pyspy:
+                event["error"] = "py-spy not installable on mgr host"
+                return
+            pid_out, _ = node.exec_command(
+                sudo=True,
+                cmd="pgrep -n -x ceph-mgr || true",
+                check_ec=False,
+            )
+            pid = (pid_out or "").strip().splitlines()[0] if pid_out.strip() else ""
+            if not pid:
+                event["error"] = "no ceph-mgr process found on {0}".format(hostname)
+                return
+            event["mgr_pid"] = pid
+
+            dump_remote = "{0}/mgr_pyspy_dump_{1}.txt".format(remote_dir, stamp)
+            node.exec_command(
+                sudo=True,
+                cmd="{0} dump --pid {1} > {2} 2>&1".format(pyspy, pid, dump_remote),
+                timeout=180,
+                check_ec=False,
+            )
+            event["files"].append(dump_remote)
+
+            svg_remote = "{0}/mgr_pyspy_gil_{1}.svg".format(remote_dir, stamp)
+            node.exec_command(
+                sudo=True,
+                cmd=("timeout {0} {1} record --pid {2} --gil -d {3} -o {4}").format(
+                    self.pyspy_record_duration + 60,
+                    pyspy,
+                    pid,
+                    self.pyspy_record_duration,
+                    svg_remote,
+                ),
+                timeout=self.pyspy_record_duration + 120,
+                check_ec=False,
+            )
+            event["files"].append(svg_remote)
+
+            if self.artifact_dir:
+                os.makedirs(self.artifact_dir, exist_ok=True)
+                for remote in (dump_remote, svg_remote):
+                    content, _ = node.exec_command(
+                        sudo=True,
+                        cmd="cat {0}".format(remote),
+                        check_ec=False,
+                    )
+                    if content:
+                        local = os.path.join(
+                            self.artifact_dir,
+                            "mgr_pyspy_{0}_{1}".format(
+                                hostname, os.path.basename(remote)
+                            ),
+                        )
+                        with open(local, "w", encoding="utf-8") as fh:
+                            fh.write(content)
+                        log.info("captured py-spy artifact: {0}".format(local))
+        except Exception as exc:
+            event["error"] = "{0}".format(exc)
+            log.warning("py-spy capture failed: {0}".format(exc))
+        finally:
+            with self._lock:
+                self.spike_capture_events.append(event)
+            self._capture_running.clear()
+
+    @staticmethod
+    def _ensure_pyspy(node) -> str:
+        """Path of a usable py-spy on the node, installing it if needed."""
+        out, _ = node.exec_command(
+            sudo=True, cmd="command -v py-spy || true", check_ec=False
+        )
+        found = out.strip().splitlines()[0] if out.strip() else ""
+        if found:
+            return found
+        node.exec_command(
+            sudo=True,
+            cmd=(
+                "python3 -m pip install py-spy >/dev/null 2>&1 || "
+                "pip3 install py-spy >/dev/null 2>&1 || "
+                "(dnf install -y python3-pip >/dev/null 2>&1 && "
+                "python3 -m pip install py-spy >/dev/null 2>&1) || true"
+            ),
+            timeout=900,
+            check_ec=False,
+        )
+        out, _ = node.exec_command(
+            sudo=True,
+            cmd=(
+                "command -v py-spy || ls $HOME/.local/bin/py-spy " "2>/dev/null || true"
+            ),
+            check_ec=False,
+        )
+        return out.strip().splitlines()[0] if out.strip() else ""
+
+    def spike_summary(self) -> List[Dict[str, Any]]:
+        with self._lock:
+            return [dict(e) for e in self.spike_capture_events]
 
 
 class WorkloadPump:
@@ -483,6 +706,61 @@ def wait_for_osds_up(
 def get_active_mgr_name(installer) -> str:
     out, _ = shell(installer, "ceph mgr dump -f json")
     return json.loads(out).get("active_name", "")
+
+
+def get_active_mgr_hostname(installer) -> str:
+    """Hostname of the node running the active mgr (via orch ps)."""
+    out, _ = shell(installer, "ceph orch ps --daemon-type mgr -f json")
+    mgrs = json.loads(out) if out.strip() else []
+    for mgr in mgrs:
+        if mgr.get("is_active"):
+            return mgr.get("hostname", "")
+    active = get_active_mgr_name(installer)
+    for mgr in mgrs:
+        daemon_id = mgr.get("daemon_id", "")
+        if daemon_id and (daemon_id == active or active.startswith(daemon_id)):
+            return mgr.get("hostname", "")
+    return ""
+
+
+def time_cephadm_check_host(
+    node, name: str = "cephadm_check_host", timeout: float = 600.0
+):
+    """
+    Wall-clock `cephadm check-host` on a node — the `time cephadm check-host`
+    measurement for the host-management path (podman, hostname, storage
+    layout, CEPHADM_* env). Runs locally on the node via sudo.
+
+    Returns (TimingRecord, stdout); the output carries the per-phase INFO
+    timings on builds with the check-host timing logs (#73854). Best effort:
+    a failing check-host is returned, not raised — the duration is the datum.
+    """
+    rec = TimingRecord(name=name, started_at=utc_now())
+    t0 = time.time()
+    out, _ = node.exec_command(
+        sudo=True, cmd="cephadm check-host", timeout=timeout, check_ec=False
+    )
+    rec.finish(t0, host=getattr(node, "hostname", ""))
+    return rec, out or ""
+
+
+def time_check_host_on_nodes(nodes, timings: List, name_prefix: str = "check_host"):
+    """
+    Time `cephadm check-host` on each node sequentially; appends one
+    TimingRecord per host to `timings` and returns [{host, seconds}].
+    """
+    results = []
+    for node in nodes:
+        hostname = getattr(node, "hostname", "")
+        rec, out = time_cephadm_check_host(
+            node, name="{0}_{1}".format(name_prefix, hostname)
+        )
+        timings.append(rec)
+        results.append({"host": hostname, "seconds": rec.seconds})
+        log.info("cephadm check-host on {0}: {1:.2f}s".format(hostname, rec.seconds))
+        for line in (out or "").strip().splitlines()[-5:]:
+            log.info("  check-host[{0}]: {1}".format(hostname, line))
+    return results
 
 
 def get_active_mgr_ip(installer) -> str:
