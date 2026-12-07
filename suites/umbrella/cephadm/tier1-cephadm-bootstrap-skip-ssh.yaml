@@ -1,0 +1,41 @@
+# IBMCEPH-21010
+#
+# cephadm bootstrap --skip-ssh dies on IBM Ceph 9.2 GA 20.2.2-349 during
+# ceph orch accept-license with Error EINVAL: no hosts defined.
+# --skip-ssh never adds the host, and that build requires a host.
+# The same command succeeds on 20.2.2-379 and later.
+#
+# Conf: conf/compaction/bvt/bvt-3node-1client.yaml
+# Bootstrap runs on the installer (node1). No add_hosts or OSD deploy.
+# Those steps need the cephadm SSH key, which --skip-ssh does not install.
+#
+# bootstrap.py appends --automatically-accept-license for IBM 9.1 and later
+# when the flag is absent. It is set here so the customer command is explicit.
+# A second copy is not added.
+
+tests:
+  - test:
+      name: Setup pre-requisites
+      desc: Setup packages and configuration for cluster deployment
+      module: install_prereq.py
+      abort-on-fail: true
+
+  - test:
+      name: Bootstrap with skip-ssh
+      desc: IBMCEPH-21010 bootstrap --mon-ip --skip-ssh --automatically-accept-license
+      module: test_cephadm.py
+      config:
+        steps:
+          - config:
+              service: cephadm
+              command: bootstrap
+              args:
+                mon-ip: node1
+                skip-ssh: true
+                skip-dashboard: true
+                skip-monitoring-stack: true
+                skip-mon-network: true
+                skip-firewalld: true
+                automatically-accept-license: true
+      destroy-cluster: false
+      abort-on-fail: true
