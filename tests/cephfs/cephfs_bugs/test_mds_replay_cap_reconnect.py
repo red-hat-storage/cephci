@@ -2,7 +2,8 @@
 CEPH-83633043 - Multi-client MDS replay cap reconnect (cap_imports assert).
 
 Port of upstream qa TestReplayCapReconnect.test_multi_client_replay_cap_reconnect
-(tracker #60014 / ceph PR #69920 / #72205) for CephCI / IBMCEPH-16365.
+(tracker #60014 / ceph PR #69920 / #72205) for CephCI /
+IBMCEPH-16365 / IBMCEPH-17490 / IBMCEPH-17491 / IBMCEPHQE-26517.
 """
 
 import json
@@ -129,7 +130,8 @@ def run(ceph_cluster, **kw):
       6. Assert no new crash (esp. cap_imports); mode is 600; R/W OK
 
     Config (optional):
-      trim_interval (default 3600000), chmod_wait_secs (default 10)
+      trim_interval (default 3600000), chmod_wait_secs (default 10),
+      fail_loops (default 1; Hotfix soak uses >=3 to mirror customer crash storms)
     """
     client1 = None
     fs_util = None
@@ -169,6 +171,7 @@ def run(ceph_cluster, **kw):
 
         trim_interval = str(config.get("trim_interval", "3600000"))
         chmod_wait_secs = int(config.get("chmod_wait_secs", 10))
+        fail_loops = max(1, int(config.get("fail_loops", 1)))
 
         log.info("Archiving pre-existing crash records")
         client1.exec_command(sudo=True, cmd="ceph crash archive-all", check_ec=False)
@@ -256,61 +259,91 @@ def run(ceph_cluster, **kw):
         )
         client1.exec_command(sudo=True, cmd=f"chmod +x {HOLD_SCRIPT}")
 
-        hold_a = _start_hold(client1, fuse_file, "/tmp/hold_fuse_opened")
-        hold_b = _start_hold(client1, kernel_file, "/tmp/hold_kernel_opened")
-        hold_pids = [hold_a, hold_b]
-
-        log.info("Pause MDS journal so chmod early-replies then stays unsafe")
-        _set_mds_config(client1, PAUSE_KEY, "true")
-        _tell_active_mds_config(client1, fs_util, default_fs, PAUSE_KEY, "true")
-        log_paused = True
-
-        out, _ = client1.exec_command(
-            sudo=True,
-            cmd=(
-                f"nohup timeout 180 chmod 600 '{fuse_file}' "
-                f">/tmp/chmod_reconnect.log 2>&1 & echo $!"
-            ),
-        )
-        chmod_pid = out.strip().splitlines()[-1].strip()
-        log.info(
-            "Started background chmod pid=%s; waiting %ss", chmod_pid, chmod_wait_secs
-        )
-        time.sleep(chmod_wait_secs)
-
-        active = fs_util.get_active_mdss(client1, fs_name=default_fs)
-        if not active:
-            raise CommandFailed("No active MDS to fail")
-        fail_target = active[0]
-        log.info("Failing MDS %s during deferred reconnect window", fail_target)
-        client1.exec_command(sudo=True, cmd=f"ceph mds fail {fail_target}")
-
-        try:
-            _set_mds_config(client1, PAUSE_KEY, "false")
-            log_paused = False
-        except Exception:
-            log.error(
-                "Failed to clear %s after MDS fail; finally will retry", PAUSE_KEY
+        for loop_idx in range(1, fail_loops + 1):
+            log.info(
+                "Replay-cap fail loop %s/%s (IBMCEPH-16365 / Hotfix soak)",
+                loop_idx,
+                fail_loops,
+            )
+            client1.exec_command(
+                sudo=True, cmd="ceph crash archive-all", check_ec=False
             )
 
-        log.info("Waiting for MDS to become active again")
-        retry_mds_status(client1, 1, vol_name=default_fs)
-        time.sleep(15)
+            for pid in hold_pids:
+                _stop_pid(client1, pid)
+            hold_pids = []
+            if chmod_pid:
+                _stop_pid(client1, chmod_pid)
+                chmod_pid = None
 
-        crashes = fs_util.get_crash_ls_new(client1)
-        log.info("crash ls-new after failover: %s", crashes)
-        if crashes:
-            _log_crash_details(client1, crashes)
-            raise CommandFailed(
-                f"Unexpected ceph crash(es) after replay cap reconnect: {crashes}"
+            # Reset mode so deferred chmod can re-apply 600 each loop
+            client1.exec_command(
+                sudo=True, cmd=f"chmod 644 '{fuse_file}'", check_ec=False
             )
 
-        mode, _ = client1.exec_command(sudo=True, cmd=f"stat -c '%a' '{fuse_file}'")
-        mode = (mode or "").strip()
-        log.info("Mode after reconnect: %s", mode)
-        if mode != "600":
-            log.error("Expected mode 600 after replayed chmod, got %s", mode)
-            return 1
+            hold_a = _start_hold(client1, fuse_file, "/tmp/hold_fuse_opened")
+            hold_b = _start_hold(client1, kernel_file, "/tmp/hold_kernel_opened")
+            hold_pids = [hold_a, hold_b]
+
+            log.info("Pause MDS journal so chmod early-replies then stays unsafe")
+            _set_mds_config(client1, PAUSE_KEY, "true")
+            _tell_active_mds_config(client1, fs_util, default_fs, PAUSE_KEY, "true")
+            log_paused = True
+
+            out, _ = client1.exec_command(
+                sudo=True,
+                cmd=(
+                    f"nohup timeout 180 chmod 600 '{fuse_file}' "
+                    f">/tmp/chmod_reconnect.log 2>&1 & echo $!"
+                ),
+            )
+            chmod_pid = out.strip().splitlines()[-1].strip()
+            log.info(
+                "Started background chmod pid=%s; waiting %ss",
+                chmod_pid,
+                chmod_wait_secs,
+            )
+            time.sleep(chmod_wait_secs)
+
+            active = fs_util.get_active_mdss(client1, fs_name=default_fs)
+            if not active:
+                raise CommandFailed("No active MDS to fail")
+            fail_target = active[0]
+            log.info("Failing MDS %s during deferred reconnect window", fail_target)
+            client1.exec_command(sudo=True, cmd=f"ceph mds fail {fail_target}")
+
+            try:
+                _set_mds_config(client1, PAUSE_KEY, "false")
+                log_paused = False
+            except Exception:
+                log.error(
+                    "Failed to clear %s after MDS fail; finally will retry",
+                    PAUSE_KEY,
+                )
+
+            log.info("Waiting for MDS to become active again")
+            retry_mds_status(client1, 1, vol_name=default_fs)
+            time.sleep(15)
+
+            crashes = fs_util.get_crash_ls_new(client1)
+            log.info("crash ls-new after failover loop %s: %s", loop_idx, crashes)
+            if crashes:
+                _log_crash_details(client1, crashes)
+                raise CommandFailed(
+                    f"Unexpected ceph crash(es) after replay cap reconnect "
+                    f"(loop {loop_idx}/{fail_loops}): {crashes}"
+                )
+
+            mode, _ = client1.exec_command(sudo=True, cmd=f"stat -c '%a' '{fuse_file}'")
+            mode = (mode or "").strip()
+            log.info("Mode after reconnect loop %s: %s", loop_idx, mode)
+            if mode != "600":
+                log.error(
+                    "Expected mode 600 after replayed chmod, got %s (loop %s)",
+                    mode,
+                    loop_idx,
+                )
+                return 1
 
         probe = f"{fuse_mounting_dir.rstrip('/')}/post_reconnect_probe"
         client1.exec_command(
@@ -323,8 +356,10 @@ def run(ceph_cluster, **kw):
         )
 
         log.info(
-            "TEST PASSED | %s | multi-client replay cap reconnect | no MDS crash",
+            "TEST PASSED | %s | multi-client replay cap reconnect | "
+            "fail_loops=%s | no MDS crash",
             tc,
+            fail_loops,
         )
         return 0
     except CommandFailed as e:

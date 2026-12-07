@@ -27,7 +27,7 @@ from test_osd_ecpool_inconsistency_scenario import (
     check_for_pg_scrub_state,
     get_inconsistent_count,
     get_pg_inconsistent_object_count,
-    print_parameter_messages,
+    log_case_parameters,
     set_ecpool_inconsistent_default_param_value,
     verify_pg_state,
 )
@@ -178,12 +178,12 @@ def run(ceph_cluster, **kw):
             )
             log.info("The osd_scrub_auto_repair value is set to true")
             scrub_obj.set_osd_flags("unset", "noscrub")
-            print_parameter_messages(
-                1,
+            log_case_parameters(
+                "case1",
                 scrub_error_count,
                 auto_repair_param_value,
-                auto_repair_value="True",
-                operation="scrub",
+                "True",
+                "scrub",
             )
 
             try:
@@ -237,12 +237,12 @@ def run(ceph_cluster, **kw):
                 f"The osd_scrub_auto_repair_num_errors value is set to {auto_repair_param_value}"
             )
             scrub_obj.set_osd_flags("unset", "noscrub")
-            print_parameter_messages(
-                2,
+            log_case_parameters(
+                "case2",
                 scrub_error_count,
                 auto_repair_param_value,
-                auto_repair_value="False",
-                operation="scrub",
+                "False",
+                "scrub",
             )
             try:
                 get_inconsistent_count(
@@ -289,12 +289,12 @@ def run(ceph_cluster, **kw):
                 section="osd", name="osd_scrub_auto_repair", value="true"
             )
             scrub_obj.set_osd_flags("unset", "noscrub")
-            print_parameter_messages(
-                3,
+            log_case_parameters(
+                "case3",
                 scrub_error_count,
                 auto_repair_param_value,
-                auto_repair_value="True",
-                operation="scrub",
+                "True",
+                "scrub",
             )
             try:
                 get_inconsistent_count(
@@ -344,12 +344,12 @@ def run(ceph_cluster, **kw):
             log.info(msg_repair_info)
             scrub_obj.set_osd_flags("unset", "nodeep-scrub")
             time.sleep(5)
-            print_parameter_messages(
-                4,
+            log_case_parameters(
+                "case4",
                 scrub_error_count,
                 auto_repair_param_value,
-                auto_repair_value="True",
-                operation="deep-scrub",
+                "True",
+                "deep-scrub",
             )
             try:
                 get_inconsistent_count(
@@ -399,12 +399,12 @@ def run(ceph_cluster, **kw):
             log.info(msg_auto_repair)
             scrub_obj.set_osd_flags("unset", "nodeep-scrub")
             time.sleep(5)
-            print_parameter_messages(
-                5,
+            log_case_parameters(
+                "case5",
                 scrub_error_count,
                 auto_repair_param_value,
-                auto_repair_value="False",
-                operation="deep-scrub",
+                "False",
+                "deep-scrub",
             )
             try:
                 get_inconsistent_count(
@@ -456,12 +456,12 @@ def run(ceph_cluster, **kw):
             )
             scrub_obj.set_osd_flags("unset", "nodeep-scrub")
             time.sleep(5)
-            print_parameter_messages(
-                6,
+            log_case_parameters(
+                "case6",
                 scrub_error_count,
                 auto_repair_param_value,
-                auto_repair_value="True",
-                operation="deep-scrub",
+                "True",
+                "deep-scrub",
             )
             try:
                 get_inconsistent_count(

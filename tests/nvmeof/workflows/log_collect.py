@@ -134,11 +134,12 @@ _GATEWAY_CONTENT_ERROR_RE = re.compile(
     r"core dumped|dumped core|FAILED ceph_assert|Caught signal \(Aborted\))"
 )
 
-# HA failover/failback: initiator reconnect noise (often journalctl -p err).
+# Expected initiator noise (HA reconnect + negative/reservation/ACL coverage).
 # Archive in Cluster Logs, but do NOT LOG.error / publish index Comments.
 HA_EXPECTED_INITIATOR_RE = re.compile(
     r"("
-    r"failed to connect socket:\s*-111|"
+    # HA / scale path flap (ECONNREFUSED=-111, EHOSTUNREACH=-113).
+    r"failed to connect socket:\s*-(111|113)|"
     r"Failed reconnect attempt\s+\d+/\d+|"
     r"Reconnecting in\s+\d+\s+seconds|"
     r"Successfully reconnected\s*\(attempt|"
@@ -146,20 +147,44 @@ HA_EXPECTED_INITIATOR_RE = re.compile(
     r"Keep-alive timer expired|"
     r"resetting controller|"
     r"reconnect attempt|"
-    r"reconnecting controller"
+    r"reconnecting controller|"
+    # Reservation conflict tests (NVMe status 0x83).
+    r"reservation conflict|" r"I/O Error \(sct 0x0\s*/\s*sc 0x83\)|" r"\bsc 0x83\b|"
+    # Host-NQN / ACL negative connects.
+    r"Connect for subsystem .+ is not allowed|" r"failed to connect queue:.*ret=388|"
+    # Filesystem tear-down / stale pagecache during disconnect (often out-of-window).
+    r"Buffer I/O error on dev nvme|"
+    r"JBD2: I/O error when updating journal superblock for nvme"
     r")",
     re.IGNORECASE,
 )
 
-# HA failover/failback: gateway host disconnect via keep-alive is the HA mechanism.
+# Expected gateway noise: HA keep-alive disconnects + negative ACL/QoS + clean stop.
 # Still archived in Cluster Logs; do not elevate to test-log ERROR / Comments.
 HA_EXPECTED_GATEWAY_RE = re.compile(
     r"("
     r"Disconnecting host .+ due to keep alive|"
     r"Host was disconnected from subsystem due to keep alive|"
-    r"keep.?alive.*(timeout|expir)"
-    r")",
+    r"keep.?alive.*(timeout|expir)|"
+    # Host-NQN ACL negative tests.
+    r"does not allow host|" r"nvmf_qpair_access_allowed|"
+    # QoS negative tests (namespace already gone).
+    r"Failure setting QOS limits|" r"Can'?t find namespace|"
+    # Intentional gateway stop / scale-down.
+    r"\bis going down\b" r")",
     re.IGNORECASE,
+)
+
+# Python stack frames alone are not a customer signature; keep only when a
+# substantive (non-frame) error remains after expected-noise filtering.
+_GATEWAY_TRACEBACK_FRAME_RE = re.compile(
+    r"("
+    r"Traceback \(most recent call last\)|"
+    r'^\s*File "|'
+    r"^\s*raise\b|"
+    r"^\s*During handling of the above exception"
+    r")",
+    re.IGNORECASE | re.MULTILINE,
 )
 
 # Path states customers treat as unhealthy after IO (nvme list-subsys).
@@ -172,13 +197,17 @@ CONFIG_JOURNAL_SINCE_KEY = "_nvmeof_test_start_time"
 CLUSTER_LOGS_SUBDIR = "ceph_logs"
 DMESG_ARTIFACT_SUBDIR = os.path.join(CLUSTER_LOGS_SUBDIR, "nvmeof_initiator_dmesg")
 JOURNAL_ARTIFACT_SUBDIR = os.path.join(CLUSTER_LOGS_SUBDIR, "nvmeof_gateway_journallog")
+# Clicking Comments "Cluster Logs" opens this triage page (not a bare directory).
+NVMEOF_ERROR_INDEX_NAME = "nvmeof_error_index.html"
+NVMEOF_ERROR_INDEX_REL = os.path.join(CLUSTER_LOGS_SUBDIR, NVMEOF_ERROR_INDEX_NAME)
 SAVEALLLOGS_KEY = "savealllogs"
 
 # Per-node merged artifact basenames (stable so later windows rewrite/merge in).
 GATEWAY_MERGED_FILENAME = "{hostname}_all_gateway_journals_merged.log"
 INITIATOR_MERGED_FILENAME = "{hostname}_all_initiator_dmesg_merged.log"
 
-# index.html Comments: top unique signatures + a few sample lines.
+# index.html Comments stay short (kind + Cluster Logs link). Full lines live
+# only in the merged artifact under ceph_logs/.
 COMMENT_TOP_N_SIGNATURES = 5
 COMMENT_SAMPLE_LINES = 3
 
@@ -199,7 +228,13 @@ _JOURNALS_LOCK = threading.Lock()
 # via run.py → config["artifacts"] → tc["comments"].
 _ACTIVE_CONFIG = None
 _ACTIVE_CONFIG_LOCK = threading.Lock()
-_COMMENT_LINES = []
+# Suite-level findings → one Comments line + triage HTML on flush.
+_SUITE_FINDING_KINDS: List[str] = []
+_SUITE_FINDING_KIND_SET = set()
+# Per-host/detail rows for nvmeof_error_index.html (source, host, kind, samples, rel).
+_SUITE_FINDING_ENTRIES: List[dict] = []
+_SUITE_WRITE_FAILED = False
+_SUITE_COLLECTION_FAILED = False
 # Initiator Comments dedupe: (hostname, since, until) windows already published.
 _PUBLISHED_INITIATOR_WINDOWS: List[Tuple[str, str, str]] = []
 
@@ -239,7 +274,7 @@ def bind_test_config(config, *, force_reset: bool = False) -> None:
     with _ACTIVE_CONFIG_LOCK:
         new_cfg = config if isinstance(config, dict) else None
         if force_reset or new_cfg is not _ACTIVE_CONFIG:
-            _COMMENT_LINES.clear()
+            _reset_suite_findings()
             _PUBLISHED_INITIATOR_WINDOWS.clear()
             with _OPEN_INITIATOR_LOCK:
                 _OPEN_INITIATOR_WINDOWS.clear()
@@ -296,41 +331,314 @@ def _cluster_logs_relpath(artifact_path: Optional[str]) -> str:
         return artifact_path
 
 
-def publish_index_comment(line: str) -> None:
-    """Append a short summary for index.html Comments (via config['artifacts']).
+def _reset_suite_findings() -> None:
+    """Clear suite-level Comment accumulator for a new test bind."""
+    global _SUITE_WRITE_FAILED, _SUITE_COLLECTION_FAILED
+    _SUITE_FINDING_KINDS.clear()
+    _SUITE_FINDING_KIND_SET.clear()
+    _SUITE_FINDING_ENTRIES.clear()
+    _SUITE_WRITE_FAILED = False
+    _SUITE_COLLECTION_FAILED = False
 
-    Call only for:
-      - real ERROR content (dmesg / journalctl -p err)
-      - customer-critical markers (keep-alive disconnect, SPDK terminate, etc.)
-      - hard failure to write Cluster Logs
+
+def record_suite_finding(kind: str) -> None:
+    """Record a real-issue kind for the single suite-level Comment."""
+    text = (kind or "").strip()
+    if not text:
+        return
+    with _ACTIVE_CONFIG_LOCK:
+        if text not in _SUITE_FINDING_KIND_SET:
+            _SUITE_FINDING_KIND_SET.add(text)
+            _SUITE_FINDING_KINDS.append(text)
+
+
+def _normalize_finding_samples(samples: Optional[List[str]], limit: int) -> List[str]:
+    """Dedupe/truncate sample lines for triage HTML."""
+    sample_list: List[str] = []
+    for line in samples or []:
+        text = _raw_line_key(line)
+        text = re.sub(r"\s+", " ", text).strip()
+        if text and text not in sample_list:
+            sample_list.append(text[:400])
+        if len(sample_list) >= limit:
+            break
+    return sample_list
+
+
+def _finding_kind_priority(kind: str) -> int:
+    """Higher wins when merging per-host triage rows."""
+    text = (kind or "").lower()
+    if "abort" in text or "coredump" in text or "ceph_assert" in text:
+        return 100
+    if "omap" in text:
+        return 90
+    if "segfault" in text:
+        return 80
+    if "keep-alive" in text or "i/o" in text:
+        return 50
+    return 10
+
+
+def record_suite_finding_entry(
+    *,
+    source: str,
+    hostname: str,
+    kind: str,
+    samples: Optional[List[str]] = None,
+    rel: Optional[str] = None,
+    stats: Optional[str] = None,
+) -> None:
+    """Record a per-host finding row for the Cluster Logs triage page."""
+    record_suite_finding(kind)
+    host = (hostname or "?").strip() or "?"
+    src = (source or "unknown").strip() or "unknown"
+    sample_list = _normalize_finding_samples(samples, COMMENT_SAMPLE_LINES)
+    entry = {
+        "source": src,
+        "hostname": host,
+        "kind": (kind or "errors").strip() or "errors",
+        "samples": sample_list,
+        "rel": rel or "",
+        "stats": (stats or "").strip(),
+    }
+    with _ACTIVE_CONFIG_LOCK:
+        # One row per source+host; merge samples so later windows do not erase
+        # earlier evidence from the same host.
+        for idx, existing in enumerate(_SUITE_FINDING_ENTRIES):
+            if existing.get("source") != src or existing.get("hostname") != host:
+                continue
+            merged_samples = _normalize_finding_samples(
+                list(existing.get("samples") or []) + sample_list,
+                limit=max(COMMENT_SAMPLE_LINES * 2, 6),
+            )
+            old_kind = existing.get("kind") or ""
+            new_kind = entry["kind"]
+            if _finding_kind_priority(new_kind) > _finding_kind_priority(old_kind):
+                chosen_kind = new_kind
+            elif old_kind and new_kind and new_kind not in old_kind:
+                # Keep both labels when severity ties / differs only by wording.
+                chosen_kind = (
+                    old_kind
+                    if _finding_kind_priority(old_kind)
+                    >= _finding_kind_priority(new_kind)
+                    else new_kind
+                )
+                if new_kind != old_kind and _finding_kind_priority(new_kind) == (
+                    _finding_kind_priority(old_kind)
+                ):
+                    chosen_kind = f"{old_kind}; {new_kind}"
+            else:
+                chosen_kind = old_kind or new_kind
+            _SUITE_FINDING_ENTRIES[idx] = {
+                "source": src,
+                "hostname": host,
+                "kind": chosen_kind,
+                "samples": merged_samples,
+                "rel": entry["rel"] or existing.get("rel") or "",
+                "stats": entry["stats"] or existing.get("stats") or "",
+            }
+            return
+        _SUITE_FINDING_ENTRIES.append(entry)
+
+
+def record_suite_write_failure() -> None:
+    """Note Cluster Logs write failure for the suite-level Comment."""
+    global _SUITE_WRITE_FAILED
+    with _ACTIVE_CONFIG_LOCK:
+        _SUITE_WRITE_FAILED = True
+
+
+def record_suite_collection_failure(exc: Optional[Exception] = None) -> None:
+    """Note collector hard-failure for the suite-level Comment."""
+    global _SUITE_COLLECTION_FAILED
+    _ = exc
+    with _ACTIVE_CONFIG_LOCK:
+        _SUITE_COLLECTION_FAILED = True
+
+
+def _html_escape(text: str) -> str:
+    return (
+        (text or "")
+        .replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace('"', "&quot;")
+    )
+
+
+def _build_nvmeof_error_index_html(
+    kinds: List[str],
+    entries: List[dict],
+    write_failed: bool,
+    collect_failed: bool,
+) -> str:
+    """Human triage page opened from Comments → Cluster Logs."""
+    summary_parts = list(kinds)
+    if write_failed:
+        summary_parts.append("Cluster Logs write failure")
+    if collect_failed:
+        summary_parts.append("journal collection failure")
+    summary = "; ".join(summary_parts) if summary_parts else "errors"
+
+    rows = []
+    for i, entry in enumerate(entries, start=1):
+        host = _html_escape(entry.get("hostname") or "?")
+        kind = _html_escape(entry.get("kind") or "errors")
+        source = _html_escape(entry.get("source") or "unknown")
+        stats = _html_escape(entry.get("stats") or "")
+        rel = entry.get("rel") or ""
+        # Links inside ceph_logs/ → strip leading ceph_logs/ for relative href.
+        href = rel
+        if href.startswith(CLUSTER_LOGS_SUBDIR + "/"):
+            href = href[len(CLUSTER_LOGS_SUBDIR) + 1 :]
+        elif href.startswith("./" + CLUSTER_LOGS_SUBDIR + "/"):
+            href = href[len("./" + CLUSTER_LOGS_SUBDIR) + 1 :]
+        log_link = (
+            f'<a href="{_html_escape(href)}">open full log</a>'
+            if href
+            else "<em>log not archived</em>"
+        )
+        samples = entry.get("samples") or []
+        if samples:
+            sample_html = (
+                "<pre>" + "\n".join(_html_escape(s) for s in samples) + "</pre>"
+            )
+        else:
+            sample_html = "<em>(no sample lines)</em>"
+        stats_html = f" <span class='stats'>({stats})</span>" if stats else ""
+        rows.append(
+            f"<section id='finding-{i}'>\n"
+            f"  <h3>[{source}] {host}: {kind}{stats_html}</h3>\n"
+            f"  <p>{log_link}</p>\n"
+            f"  <h4>Sample</h4>\n"
+            f"  {sample_html}\n"
+            f"</section>"
+        )
+
+    toc_items = []
+    for i, entry in enumerate(entries, start=1):
+        toc_items.append(
+            f"<li><a href='#finding-{i}'>"
+            f"[{_html_escape(entry.get('source') or '')}] "
+            f"{_html_escape(entry.get('hostname') or '?')}: "
+            f"{_html_escape(entry.get('kind') or 'errors')}"
+            f"</a></li>"
+        )
+    if write_failed:
+        toc_items.append("<li>Cluster Logs write failure</li>")
+    if collect_failed:
+        toc_items.append("<li>journal collection failure</li>")
+
+    body_rows = (
+        "\n".join(rows) if rows else "<p><em>No per-host samples recorded.</em></p>"
+    )
+    toc = (
+        "<ul>\n" + "\n".join(toc_items) + "\n</ul>"
+        if toc_items
+        else "<p><em>(none)</em></p>"
+    )
+    generated = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>NVMeoF error triage</title>
+  <style>
+    body {{ font-family: arial, sans-serif; margin: 16px; }}
+    h1 {{ margin-bottom: 4px; }}
+    .summary {{ color: #b00020; font-weight: bold; }}
+    .stats {{ color: #555; font-weight: normal; font-size: 0.9em; }}
+    pre {{
+      background: #f6f8fa; border: 1px solid #ddd; padding: 8px;
+      white-space: pre-wrap; word-break: break-word;
+    }}
+    section {{ border-top: 1px solid #ddd; padding-top: 8px; margin-top: 16px; }}
+    a {{ color: #0645ad; }}
+  </style>
+</head>
+<body>
+  <h1>NVMeoF error triage</h1>
+  <p>Generated: { _html_escape(generated) }</p>
+  <p class="summary">Real errors: { _html_escape(summary) }</p>
+  <p>This page lists only elevated findings. Full journals/dmesg are linked below.</p>
+  <h2>Findings</h2>
+  {toc}
+  {body_rows}
+  <h2>Raw directories</h2>
+  <ul>
+    <li><a href="nvmeof_gateway_journallog/">nvmeof_gateway_journallog/</a></li>
+    <li><a href="nvmeof_initiator_dmesg/">nvmeof_initiator_dmesg/</a></li>
+  </ul>
+</body>
+</html>
+"""
+
+
+def _write_nvmeof_error_index() -> Optional[str]:
+    """Persist triage HTML under Cluster Logs; return run-relative path or None."""
+    with _ACTIVE_CONFIG_LOCK:
+        kinds = list(_SUITE_FINDING_KINDS)
+        entries = [dict(e) for e in _SUITE_FINDING_ENTRIES]
+        write_failed = _SUITE_WRITE_FAILED
+        collect_failed = _SUITE_COLLECTION_FAILED
+    if not kinds and not entries and not write_failed and not collect_failed:
+        return None
+    html = _build_nvmeof_error_index_html(kinds, entries, write_failed, collect_failed)
+    path = _write_artifact(CLUSTER_LOGS_SUBDIR, NVMEOF_ERROR_INDEX_NAME, html)
+    # Do not advertise a broken triage link when the write failed.
+    return _cluster_logs_relpath(path) if path else None
+
+
+def _format_suite_comment() -> Optional[str]:
+    """One suite-level HTML Comment linking to the triage page (no error dump)."""
+    with _ACTIVE_CONFIG_LOCK:
+        kinds = list(_SUITE_FINDING_KINDS)
+        write_failed = _SUITE_WRITE_FAILED
+        collect_failed = _SUITE_COLLECTION_FAILED
+        has_entries = bool(_SUITE_FINDING_ENTRIES)
+    if not kinds and not write_failed and not collect_failed and not has_entries:
+        return None
+    parts = list(kinds)
+    if write_failed:
+        parts.append("Cluster Logs write failure")
+    if collect_failed:
+        parts.append("journal collection failure")
+    summary = "; ".join(parts) if parts else "errors"
+    # Prefer triage page; fall back to ceph_logs directory (never a missing file).
+    index_rel = _write_nvmeof_error_index() or CLUSTER_LOGS_SUBDIR
+    anchor = _comment_log_anchor(index_rel, label="Cluster Logs")
+    # Escape summary: kinds may include operator text; Comments use |safe in HTML.
+    return f"[NVMeoF] Real errors: {_html_escape(summary)} — {anchor}"
+
+
+def publish_index_comment(line: str) -> None:
+    """Deprecated path: prefer ``record_suite_finding`` + flush.
+
+    Kept for rare hard-fail call sites; folds into the suite-level Comment.
     """
     text = (line or "").strip()
     if not text:
         return
-    with _ACTIVE_CONFIG_LOCK:
-        if text not in _COMMENT_LINES:
-            _COMMENT_LINES.append(text)
-        cfg = _ACTIVE_CONFIG
-    if not isinstance(cfg, dict):
-        return
-    existing = cfg.get("artifacts") or ""
-    if text in existing:
-        return
-    cfg["artifacts"] = f"{existing}\n{text}".strip() if existing else text
+    # Map legacy publish calls into suite findings instead of multi-line dumps.
+    if "write FAILED" in text or "write failure" in text.lower():
+        record_suite_write_failure()
+    elif "collection FAILED" in text or "collection failed" in text.lower():
+        record_suite_collection_failure()
+    else:
+        # Best-effort: keep a short token, never the full line.
+        record_suite_finding("gateway/initiator errors")
+    flush_nvmeof_log_comments()
 
 
 def flush_nvmeof_log_comments(config=None) -> None:
-    """Ensure accumulated comment lines are on the given (or bound) test config."""
+    """Write the single suite-level Comment onto the bound test config."""
     with _ACTIVE_CONFIG_LOCK:
-        lines = list(_COMMENT_LINES)
         cfg = config if isinstance(config, dict) else _ACTIVE_CONFIG
-    if not isinstance(cfg, dict) or not lines:
+    if not isinstance(cfg, dict):
         return
-    existing = cfg.get("artifacts") or ""
-    for line in lines:
-        if line not in existing:
-            existing = f"{existing}\n{line}".strip() if existing else line
-    cfg["artifacts"] = existing
+    text = _format_suite_comment()
+    # Replace (do not append) so Comments stay one suite-level line.
+    cfg["artifacts"] = text or ""
 
 
 def _node_key(node) -> str:
@@ -429,79 +737,61 @@ def _top_error_signatures(
     return [(sig, counts[sig]) for sig in ranked[:top_n]]
 
 
-def _format_initiator_comment(
-    hostname: str,
-    since: str,
-    until: str,
-    error_lines: List[str],
-    rel: Optional[str],
-    window_label: str = "session",
-) -> str:
-    """One-line plain-text Comment (HTML collapses newlines in the Comments cell)."""
-    top = _top_error_signatures(error_lines)
-    top_txt = "; ".join(f"{sig} (x{cnt})" for sig, cnt in top) if top else "(none)"
-    samples = []
-    for line in error_lines:
-        sample = _raw_line_key(line)
-        if sample and sample not in samples:
-            samples.append(sample)
-        if len(samples) >= COMMENT_SAMPLE_LINES:
-            break
-    sample_txt = " | ".join(samples) if samples else "(none)"
-    parts = [
-        f"[Initiator/{window_label}] {hostname} [{since} -> {until}] "
-        f"count={len(error_lines)}",
-        f"top: {top_txt}",
-        f"sample: {sample_txt}",
-    ]
-    if rel:
-        parts.append(f"logs: {rel}")
-    return " | ".join(parts)
+def _comment_log_anchor(rel: Optional[str], label: str = "Cluster Logs") -> str:
+    """HTML link to a Cluster Logs artifact (same relative style as Status)."""
+    if not rel:
+        return ""
+    href = rel if rel.startswith(("./", "/", "http://", "https://")) else f"./{rel}"
+    return (
+        f'<a style="color: blue;" href="{_html_escape(href)}">'
+        f"{_html_escape(label)}</a>"
+    )
 
 
-def _format_gateway_comment(
-    hostname: str,
-    unit: str,
-    since: str,
-    until: str,
-    err_lines: List[str],
-    critical_hits: List[str],
-    rel: Optional[str],
-) -> str:
-    """One-line plain-text Comment (HTML collapses newlines in the Comments cell)."""
-    # Prefer customer-critical signatures (OMAP lock / state failures) in top:
-    # so they are not buried under noisier -p err volume.
-    crit_unique = _dedupe_prefixed(critical_hits)
-    err_unique = _dedupe_prefixed(err_lines)
-    top_crit = _top_error_signatures(crit_unique, top_n=COMMENT_TOP_N_SIGNATURES)
-    remaining = max(0, COMMENT_TOP_N_SIGNATURES - len(top_crit))
-    crit_sigs = {sig for sig, _ in top_crit}
-    top_err = [
-        (sig, cnt)
-        for sig, cnt in _top_error_signatures(
-            err_unique, top_n=COMMENT_TOP_N_SIGNATURES
-        )
-        if sig not in crit_sigs
-    ][:remaining]
-    top = top_crit + top_err
-    top_txt = "; ".join(f"{sig} (x{cnt})" for sig, cnt in top) if top else "(none)"
-    samples = []
-    for line in list(crit_unique) + list(err_unique):
-        sample = _raw_line_key(line)
-        if sample and sample not in samples:
-            samples.append(sample)
-        if len(samples) >= COMMENT_SAMPLE_LINES:
-            break
-    sample_txt = " | ".join(samples) if samples else "(none)"
-    parts = [
-        f"[Gateway] {hostname} ({unit}) [{since} -> {until}] "
-        f"err={len(err_lines)} critical={len(critical_hits)}",
-        f"top: {top_txt}",
-        f"sample: {sample_txt}",
-    ]
-    if rel:
-        parts.append(f"logs: {rel}")
-    return " | ".join(parts)
+def _gateway_issue_kind(err_lines: List[str], critical_hits: List[str]) -> str:
+    """Short operator-facing label for gateway Comments (no full log dump)."""
+    text = "\n".join(list(critical_hits) + list(err_lines))
+    kinds = []
+    if re.search(
+        r"FAILED ceph_assert|Caught signal \(Aborted\)|dumped core|core dumped|"
+        r"Gateway subprocess terminated|exit_code=-6",
+        text,
+        re.IGNORECASE,
+    ):
+        kinds.append("monitor-client abort/coredump")
+    if re.search(
+        r"Failed to lock OMAP|Unable to lock OMAP|No such lock|"
+        r"Failure while getting state",
+        text,
+        re.IGNORECASE,
+    ):
+        kinds.append("OMAP lock/state failure")
+    if re.search(r"Segmentation fault", text, re.IGNORECASE):
+        kinds.append("segfault")
+    if not kinds:
+        # Keep Comment kinds stable/safe; raw signatures live in triage samples.
+        if critical_hits:
+            kinds.append("gateway critical errors")
+        elif err_lines:
+            kinds.append("gateway errors")
+        else:
+            kinds.append("gateway issues")
+    return ", ".join(kinds)
+
+
+def _initiator_issue_kind(error_lines: List[str]) -> str:
+    """Short operator-facing label for initiator Comments (no full log dump)."""
+    text = "\n".join(error_lines or [])
+    kinds = []
+    if re.search(r"\bOops\b|\bBUG:|NULL pointer|soft lockup|Call Trace", text, re.I):
+        kinds.append("kernel fault")
+    if re.search(r"I/O error|blk_update_request", text, re.I):
+        kinds.append("I/O errors")
+    if re.search(r"Keep-alive timer expired|keep.?alive.*(expir|timeout)", text, re.I):
+        kinds.append("keep-alive expiry")
+    if not kinds:
+        kinds.append("initiator kernel/dmesg errors")
+    return ", ".join(kinds)
 
 
 def publish_initiator_index_comment(
@@ -512,7 +802,8 @@ def publish_initiator_index_comment(
     rel: Optional[str],
     window_label: str = "session",
 ) -> None:
-    """Publish initiator Comments with host+time window containment dedupe."""
+    """Record initiator findings for the suite Comment + triage page."""
+    _ = window_label
     if not error_lines:
         return
     if _initiator_window_already_covered(hostname, since, until):
@@ -524,11 +815,16 @@ def publish_initiator_index_comment(
             until,
         )
         return
-    text = _format_initiator_comment(
-        hostname, since, until, error_lines, rel, window_label=window_label
+    kind = _initiator_issue_kind(error_lines)
+    record_suite_finding_entry(
+        source="initiator",
+        hostname=hostname,
+        kind=kind,
+        samples=error_lines,
+        rel=rel,
+        stats=f"count={len(error_lines)}",
     )
     _register_initiator_window(hostname, since, until)
-    publish_index_comment(text)
 
 
 def has_open_initiator_window(node) -> bool:
@@ -930,7 +1226,7 @@ def _build_merged_content(hostname: str, kind: str, chunks: List[dict]) -> str:
         ha_suppressed = chunk.get("ha_crit_suppressed") or []
         if ha_suppressed:
             meta_sections.append(
-                f"--- HA-expected gateway keep-alive noise suppressed from "
+                f"--- expected gateway noise suppressed from "
                 f"Comments (count={len(ha_suppressed)}) ---"
             )
             meta_sections.extend(ha_suppressed)
@@ -1039,12 +1335,12 @@ def _match_initiator_issue_lines(text: str) -> List[str]:
 
 
 def _is_ha_expected_initiator_line(line: str) -> bool:
-    """True for HA path-flap reconnect noise (do not elevate to Comments/ERROR)."""
+    """True for expected HA/negative-test initiator noise (not Comments/ERROR)."""
     return bool(HA_EXPECTED_INITIATOR_RE.search(line or ""))
 
 
 def _filter_comment_errors(lines: Iterable[str]) -> List[str]:
-    """Keep only non-HA-expected lines for LOG.error / index Comments."""
+    """Keep only non-expected lines for LOG.error / index Comments."""
     return [
         ln
         for ln in lines
@@ -1070,8 +1366,30 @@ def _is_gateway_journal_noise(line: str) -> bool:
 
 
 def _is_ha_expected_gateway_line(line: str) -> bool:
-    """True for HA keep-alive host-disconnect noise on the gateway journal."""
+    """True for expected HA/negative-test / clean-stop gateway noise."""
     return bool(HA_EXPECTED_GATEWAY_RE.search(line or ""))
+
+
+def _is_gateway_traceback_frame_line(line: str) -> bool:
+    """True for bare Python traceback frames (need a substantive error beside them)."""
+    text = _raw_line_key(line or "")
+    # Strip journalctl host/unit prefix so ^ anchors can match frame lines.
+    text = re.sub(
+        r"^\d{4}-\d{2}-\d{2}T\S+\s+\S+\s+\S+(?:\[\d+\])?:\s*",
+        "",
+        text,
+    )
+    text = re.sub(r"^\[\d{2}-[A-Za-z]{3}-\d{4}[^\]]*\]\s*", "", text)
+    return bool(_GATEWAY_TRACEBACK_FRAME_RE.search(text))
+
+
+def _drop_orphan_gateway_traceback(lines: List[str]) -> List[str]:
+    """If only traceback frames remain, drop them (intentional stop noise)."""
+    if not lines:
+        return lines
+    if any(not _is_gateway_traceback_frame_line(ln) for ln in lines):
+        return lines
+    return []
 
 
 def _filter_gateway_err_content(lines: Iterable[str]) -> List[str]:
@@ -1086,11 +1404,11 @@ def _filter_gateway_err_content(lines: Iterable[str]) -> List[str]:
             ln
         ):
             out.append(ln)
-    return out
+    return _drop_orphan_gateway_traceback(out)
 
 
 def _filter_gateway_critical_hits(lines: Iterable[str]) -> List[str]:
-    """Customer-critical hits minus config INFO / SPDK XXX / HA keep-alive noise."""
+    """Customer-critical hits minus INFO / SPDK XXX / expected HA/negative noise."""
     return _dedupe(
         [
             ln
@@ -1258,17 +1576,14 @@ def collect_initiator_kernel_logs(
             tagged = f"{tag_prefix} {line}"
             archive_lines.append(tagged)
             merge_lines.append(line)
-            # Comments: err-level dumps are already filtered; full savealllogs
-            # dumps only elevate critical/customer markers.
-            if save_all or unfiltered:
-                if re.search(
-                    r"(I/O error|Keep-alive timer expired|keep.?alive.*(expir|timeout)|"
-                    r"\bOops\b|\bBUG:|Call Trace|NULL pointer|soft lockup)",
-                    line,
-                    re.IGNORECASE,
-                ):
-                    comment_error_lines.append(tagged)
-            else:
+            # Comments: only elevate issue/critical signatures (never every dmesg
+            # line). Expected HA/reservation/ACL noise is stripped later.
+            if INITIATOR_ISSUE_RE.search(line) or re.search(
+                r"(I/O error|Keep-alive timer expired|keep.?alive.*(expir|timeout)|"
+                r"\bOops\b|\bBUG:|Call Trace|NULL pointer|soft lockup)",
+                line,
+                re.IGNORECASE,
+            ):
                 comment_error_lines.append(tagged)
 
     path_info = {
@@ -1346,10 +1661,7 @@ def collect_initiator_kernel_logs(
                 until,
             )
             if publish_comments:
-                publish_index_comment(
-                    f"[Initiator] Cluster Logs write FAILED on {hostname} "
-                    f"[{since} -> {until}]"
-                )
+                record_suite_write_failure()
             # Force-save latch already on; keep scanning future windows.
             _enable_persist_artifacts()
 
@@ -1375,7 +1687,7 @@ def collect_initiator_kernel_logs(
             )
     else:
         extra = (
-            f"; HA reconnect noise scanned={ha_noise_count}"
+            f"; expected initiator noise scanned={ha_noise_count}"
             if ha_noise_count > 0
             else ""
         )
@@ -1401,6 +1713,9 @@ def collect_initiator_kernel_logs(
                 until,
                 extra,
             )
+
+    if publish_comments:
+        flush_nvmeof_log_comments(cfg)
 
     return {
         "hostname": hostname,
@@ -1704,10 +2019,7 @@ def collect_nvmeof_service_journals(
                     hostname,
                     unit,
                 )
-                publish_index_comment(
-                    f"[Gateway] Cluster Logs write FAILED on {hostname} ({unit}) "
-                    f"[{since} -> {until}]"
-                )
+                record_suite_write_failure()
                 _enable_persist_artifacts()
 
         rel = _cluster_logs_relpath(artifact) if artifact else None
@@ -1725,16 +2037,15 @@ def collect_nvmeof_service_journals(
                 len(body_lines),
                 rel or "(pending/not archived)",
             )
-            publish_index_comment(
-                _format_gateway_comment(
-                    hostname,
-                    unit,
-                    since,
-                    until,
-                    err_lines,
-                    critical_hits,
-                    rel,
-                )
+            kind = _gateway_issue_kind(err_lines, critical_hits)
+            samples = list(critical_hits) + list(err_lines)
+            record_suite_finding_entry(
+                source="gateway",
+                hostname=hostname,
+                kind=kind,
+                samples=samples,
+                rel=rel,
+                stats=(f"critical={len(critical_hits)}, err={len(err_lines)}"),
             )
         elif artifact:
             LOG.info(
@@ -1805,8 +2116,12 @@ def safe_collect_nvmeof_service_journals(**kwargs) -> dict:
             global _ACTIVE_CONFIG
             with _ACTIVE_CONFIG_LOCK:
                 if cfg is not _ACTIVE_CONFIG:
-                    _COMMENT_LINES.clear()
+                    _reset_suite_findings()
                     _PUBLISHED_INITIATOR_WINDOWS.clear()
+                    # Match bind_test_config: drop prior-test open windows so
+                    # drain below cannot pollute this test's Comments/logs.
+                    with _OPEN_INITIATOR_LOCK:
+                        _OPEN_INITIATOR_WINDOWS.clear()
                     _reset_artifact_buffers()
                 _ACTIVE_CONFIG = cfg
         # Fallback: collect initiator logs when no disconnect ran.
@@ -1819,5 +2134,6 @@ def safe_collect_nvmeof_service_journals(**kwargs) -> dict:
         return result
     except Exception as exc:
         LOG.error("NVMeoF journal collection failed: %s", exc)
-        publish_index_comment(f"[Gateway] journal collection FAILED: {exc}")
+        record_suite_collection_failure(exc)
+        flush_nvmeof_log_comments(kwargs.get("config"))
         return {"skipped": False, "error": str(exc), "results": []}

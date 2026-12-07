@@ -24,6 +24,7 @@
   # CEPH-83609202 - Verify data scan works on missing non-immediate dir frags and FS recovery suceeds
   # CEPH-83633040 - Empty _omap_commit_ops under multi-rank pinned metadata soak
   # CEPH-83633041 - CDir::mark_dirty / get_version() < pv under concurrent cap/metadata stress
+  # CEPH-83633043 - Multi-client replay cap reconnect (cap_imports assert) / IBMCEPH-16365 Hotfix
 #=======================================================================================================================
 ---
 tests:
@@ -301,3 +302,25 @@ tests:
         workers: 12
         dirs: 24
       abort-on-fail: false
+  - test:
+      name: mds_replay_cap_reconnect
+      module: cephfs_bugs.test_mds_replay_cap_reconnect.py
+      polarion-id: CEPH-83633043
+      desc: Multi-client MDS replay cap reconnect without cap_imports assert crash
+      config:
+        trim_interval: "3600000"
+        chmod_wait_secs: 10
+        fail_loops: 3
+      abort-on-fail: false
+  - test:
+      name: mds_exportdir_cap_revoke_progress
+      module: cephfs_bugs.test_mds_exportdir_cap_revoke_progress.py
+      polarion-id: CEPH-83633540
+      desc: Subtree exportdir clears after client eviction during cap revoke wait
+      config:
+        session_autoclose: "30"
+        stuck_age_sec: 60
+        settle_sec: 90
+        export_warmup_sec: 5
+      abort-on-fail: false
+

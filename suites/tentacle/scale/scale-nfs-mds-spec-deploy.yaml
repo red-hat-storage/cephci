@@ -459,7 +459,7 @@ tests:
         spec:
           enable_rdma: false
           grpc_certificate_source: cephadm-signed
-          port: 2049
+          port: 2051
           monitoring_port: 19003
       - service_type: nfs
         service_id: nfsc4
@@ -472,7 +472,7 @@ tests:
         spec:
           enable_rdma: false
           grpc_certificate_source: cephadm-signed
-          port: 2050
+          port: 2052
           monitoring_port: 19004
       - service_type: nfs
         service_id: nfsc5
@@ -483,9 +483,9 @@ tests:
           - nfsc5_z2
           - nfsc5_z3
         spec:
-          grpc_certificate_source: cephadm-signed
-          port: 2049
           enable_rdma: false
+          grpc_certificate_source: cephadm-signed
+          port: 2053
           monitoring_port: 19005
       - service_type: nfs
         service_id: nfsc6
@@ -496,9 +496,9 @@ tests:
           - nfsc6_z2
           - nfsc6_z3
         spec:
-          grpc_certificate_source: cephadm-signed
-          port: 2050
           enable_rdma: false
+          grpc_certificate_source: cephadm-signed
+          port: 2054
           monitoring_port: 19006
 - test:
     name: Apply subvolume and NFS export manifest

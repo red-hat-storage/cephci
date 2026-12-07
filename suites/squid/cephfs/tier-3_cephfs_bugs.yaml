@@ -326,4 +326,29 @@ tests:
       config:
         trim_interval: "3600000"
         chmod_wait_secs: 10
+        fail_loops: 3
+      abort-on-fail: false
+  - test:
+      name: mds_exportdir_cap_revoke_progress
+      module: cephfs_bugs.test_mds_exportdir_cap_revoke_progress.py
+      polarion-id: CEPH-83633540
+      desc: Subtree exportdir clears after client eviction during cap revoke wait
+      config:
+        session_autoclose: "30"
+        stuck_age_sec: 60
+        settle_sec: 90
+        export_warmup_sec: 5
+      abort-on-fail: false
+
+
+  # IBMCEPH-18497 / IBMCEPHQE-26518 — CEPH-83633539
+  - test:
+      name: mds_exportdir_cap_revoke_evict
+      module: cephfs_bugs.test_mds_exportdir_cap_revoke_evict.py
+      polarion-id: CEPH-83633539
+      desc: exportdir/peer_request clears after cap-revoke stall and client eviction
+      config:
+        session_autoclose: "30"
+        clear_deadline_sec: 180
+        pin_settle_sec: 20
       abort-on-fail: false

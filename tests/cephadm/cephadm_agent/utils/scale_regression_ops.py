@@ -53,6 +53,9 @@ def merge_scale_cfg(config: Dict[str, Any]) -> Dict[str, Any]:
         "mgr_failover_timeout": 180,
         "retarget_timeout": 1800,
         "retarget_sample_limit": 0,  # 0 = all agents
+        # hosts to time `cephadm check-host` on after a mgr failover
+        # (first the new active mgr host, then agent hosts)
+        "check_host_sample": 3,
         "health_poll_sec": 30,
         "mgr_rss_poll_sec": 30,
         "fail_on_agent_down": True,

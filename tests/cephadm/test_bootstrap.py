@@ -28,14 +28,20 @@ class BootStrapValidationFailure(Exception):
     pass
 
 
+def _dashboard_login_failure(status_code, body):
+    """Raise when the dashboard answers the login call and rejects it."""
+    raise BootStrapValidationFailure(f"Status code: {status_code}\nResponse: {body}")
+
+
 def verify_dashboard_login(url, data):
-    """Verify Ceph dashboard login using API call.
+    """Verify Ceph dashboard login using API call from the test runner.
 
     Args:
         url: server url path
         data: credentials data in dict
     Returns:
-        boolean
+        boolean. False when the runner cannot connect. An HTTP error response
+        raises BootStrapValidationFailure.
     """
     try:
         session = requests.Session()
@@ -44,17 +50,97 @@ def verify_dashboard_login(url, data):
             "content-type": "application/json",
         }
 
-        resp = session.post(url, data=data, verify=False)
+        resp = session.post(url, data=data, verify=False, timeout=15)
         if not resp.ok:
-            raise BootStrapValidationFailure(
-                f"Status code: {resp.status_code}\nResponse: {resp.text}"
-            )
+            _dashboard_login_failure(resp.status_code, resp.text)
         log.info(
             "Dashboard API login is successful, status code : %s" % resp.status_code
         )
         return True
-    except requests.exceptions.ConnectionError:
-        log.info("connection timeout.. try again")
+    except (requests.exceptions.ConnectionError, requests.exceptions.Timeout) as err:
+        log.error("Dashboard API login from runner failed for %s: %s", url, err)
+    return False
+
+
+def verify_dashboard_login_on_node(node, port, data):
+    """Verify dashboard login with curl on the node that serves the dashboard.
+
+    The test runner often cannot open the dashboard port. The bootstrap
+    password is written to a file on the node so it is not placed on the
+    curl command line.
+
+    Args:
+        node: dashboard host
+        port: dashboard HTTPS port
+        data: JSON credentials
+    Returns:
+        boolean. False when the node cannot connect. An HTTP error response
+        raises BootStrapValidationFailure.
+    """
+    body_path = "/tmp/cephci-dashboard-auth.json"
+    out_path = "/tmp/cephci-dashboard-auth.out"
+    targets = [f"https://127.0.0.1:{port}/api/auth"]
+    node_ip = getattr(node, "ip_address", None)
+    if node_ip and node_ip not in ("127.0.0.1", "::1"):
+        targets.append(f"https://{node_ip}:{port}/api/auth")
+
+    remote = node.remote_file(sudo=True, file_name=body_path, file_mode="w")
+    remote.write(data)
+    remote.flush()
+    remote.close()
+    node.exec_command(cmd=f"chmod 600 {body_path}", sudo=True, check_ec=False)
+
+    try:
+        for url in targets:
+            cmd = (
+                f"curl -k -sS -m 15 -o {out_path} -w '%{{http_code}}' -X POST "
+                "-H 'accept: application/vnd.ceph.api.v1.0+json' "
+                "-H 'content-type: application/json' "
+                f"--data-binary @{body_path} {url}"
+            )
+            try:
+                status, err = node.exec_command(cmd=cmd, sudo=True, check_ec=False)
+            except CommandFailed as err:
+                log.error(
+                    "Dashboard API login from %s failed for %s: %s",
+                    node.hostname,
+                    url,
+                    err,
+                )
+                continue
+
+            code = (status or "").strip()
+            exit_status = getattr(node, "exit_status", 0)
+            if exit_status or not code.isdigit() or code == "000":
+                log.error(
+                    "Dashboard API login from %s failed for %s: %s",
+                    node.hostname,
+                    url,
+                    (err or "").strip() or f"exit {exit_status} status {code}",
+                )
+                continue
+
+            if 200 <= int(code) < 300:
+                log.info(
+                    "Dashboard API login from %s is successful, status code : %s",
+                    node.hostname,
+                    code,
+                )
+                return True
+
+            body = ""
+            try:
+                body, _ = node.exec_command(
+                    cmd=f"cat {out_path}", sudo=True, check_ec=False
+                )
+            except CommandFailed:
+                body = ""
+            _dashboard_login_failure(code, body)
+    finally:
+        node.exec_command(
+            cmd=f"rm -f {body_path} {out_path}", sudo=True, check_ec=False
+        )
+
     return False
 
 
@@ -127,9 +213,9 @@ def validate_dashboard(cls, out, user=None, password=None, port=None):
         str_ = r"%s:\s(.+)" % string
         return re.search(str_, db_log_part).group(1)
 
-    host = parse("URL")
-    user_ = parse("User")
-    passwd_ = parse("Password")
+    host = parse("URL").strip()
+    user_ = parse("User").strip()
+    passwd_ = parse("Password").strip()
 
     if user:
         log.info("custom username: %s, configured username: %s" % (user, user_))
@@ -149,8 +235,10 @@ def validate_dashboard(cls, out, user=None, password=None, port=None):
         if port_ != port:
             raise BootStrapValidationFailure("SSL dashboard port did not match")
 
+    dashboard_node = None
     for node in cls.cluster.get_nodes():
         if host_ in node.hostname:
+            dashboard_node = node
             host = host.replace(host_, node.ip_address)
             break
     else:
@@ -166,9 +254,17 @@ def validate_dashboard(cls, out, user=None, password=None, port=None):
     while end_time > datetime.now():
         if verify_dashboard_login(url=url_, data=data):
             break
+        # IBMCEPHQE-19638: the runner often cannot open the dashboard port.
+        # The same login from the dashboard node still proves the API is up.
+        if verify_dashboard_login_on_node(dashboard_node, port_, data):
+            break
         sleep(interval)
     else:
-        raise BootStrapValidationFailure("Ceph dashboard API Login call failed....")
+        raise BootStrapValidationFailure(
+            "Ceph dashboard API Login call failed.... "
+            f"Runner could not reach {url_}, and login on "
+            f"{dashboard_node.hostname} via https://127.0.0.1:{port_}/api/auth failed."
+        )
 
 
 def validate_dashboard_user(cls, user: str, out: str):
