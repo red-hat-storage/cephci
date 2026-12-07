@@ -139,7 +139,7 @@ tests:
   - test:
       name: S3CMD object header size check
       desc: S3CMD object header size check
-      polarion-id: CEPH-83574691
+      polarion-id: CEPH-83574691, CEPH-83574692
       module: sanity_rgw.py
       config:
         script-name: ../s3cmd/test_header_size.py

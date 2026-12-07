@@ -450,7 +450,7 @@ tests:
   - test:
       name: suspend bucket versioning on primary
       desc: test_versioning_objects_suspend on secondary
-      polarion-id: CEPH-14263
+      polarion-id: CEPH-14263, CEPH-9192
       module: sanity_rgw_multisite.py
       clusters:
         ceph-sec:

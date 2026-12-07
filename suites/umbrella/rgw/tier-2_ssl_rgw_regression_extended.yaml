@@ -78,7 +78,7 @@ tests:
       abort-on-fail: true
       name: Deploy ingress with SSL passthrough
       desc: Deploy HAProxy ingress in TCP passthrough mode with floating VIP
-      polarion-id: CEPH-10363
+      polarion-id: CEPH-10363, CEPH-83574607
       module: test_ssl_ingress_deploy.py
       config:
         backend_service: rgw.rgw.ssl
@@ -232,7 +232,7 @@ tests:
   - test:
       name: Test NFS cluster and export create
       desc: Test NFS cluster and export create
-      polarion-id: CEPH-83574597
+      polarion-id: CEPH-83574597, CEPH-10882
       module: sanity_rgw.py
       config:
         run-on-rgw: true
@@ -242,7 +242,7 @@ tests:
       abort-on-fail: true
       name: Test NFS V4 mount
       desc: Test NFS V4 mount
-      polarion-id: CEPH-83574598
+      polarion-id: CEPH-83574598, CEPH-10915
       comments: known issue in 9.2-IBMCEPH-16569
       module: sanity_rgw.py
       config:

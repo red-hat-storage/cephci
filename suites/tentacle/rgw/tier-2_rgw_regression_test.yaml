@@ -141,7 +141,7 @@ tests:
   - test:
       name: Swift bulk delete operation
       desc: Swift bulk delete operation
-      polarion-id: CEPH-9753
+      polarion-id: CEPH-9753, CEPH-9754
       module: sanity_rgw.py
       config:
         script-name: test_swift_bulk_delete.py
@@ -206,7 +206,7 @@ tests:
   - test:
       name: Test suspension of versioning
       desc: test versioning suspend
-      polarion-id: CEPH-14263
+      polarion-id: CEPH-14263, CEPH-9192
       module: sanity_rgw.py
       config:
         script-name: test_versioning_with_objects.py
@@ -215,7 +215,7 @@ tests:
   - test:
       name: Test overwrite by another user of versioned objects
       desc: check to test to overwrite objects suspend from another user
-      polarion-id: CEPH-9199
+      polarion-id: CEPH-9199, CEPH-9192
       module: sanity_rgw.py
       config:
         script-name: test_versioning_with_objects.py
@@ -234,7 +234,7 @@ tests:
   - test:
       name: Test deleting the current version of the object
       desc: Deleting the current version of the object
-      polarion-id: CEPH-10647
+      polarion-id: CEPH-10647, CEPH-9198
       module: sanity_rgw.py
       config:
         script-name: test_versioning_with_objects.py
@@ -249,6 +249,15 @@ tests:
       config:
         script-name: test_versioning_copy_objects.py
         config-file-name: test_copy_version_object_to_version_bucket.yaml
+
+  - test:
+      name: Versioning with copy objects
+      desc: Copy an object between a versioned bucket and a non-versioned bucket
+      polarion-id: CEPH-9221, CEPH-10643
+      module: sanity_rgw.py
+      config:
+        script-name: test_versioning_copy_objects.py
+        config-file-name: test_versioning_copy_objects.yaml
 
   - test:
       name: Test Write modify and read objects in the versioned bucket
@@ -327,7 +336,7 @@ tests:
   - test:
       name: test bucket policy for object torrent
       desc: Same tenant and cross tenanted user access to object torrent
-      polarion-id: CEPH-11209
+      polarion-id: CEPH-11209, CEPH-83574614
       module: sanity_rgw.py
       config:
         script-name: test_policy_torrent.py
@@ -382,7 +391,7 @@ tests:
   - test:
       name: Modify lifecycle configuration on a given bucket
       desc: Modify lifecycle configuration on a given bucket
-      polarion-id: CEPH-11120
+      polarion-id: CEPH-11120, CEPH-11200
       module: sanity_rgw.py
       config:
         script-name: test_bucket_lifecycle_config_ops.py
@@ -392,7 +401,7 @@ tests:
   - test:
       name: bucket request payer
       desc: Basic test for bucket request payer
-      polarion-id: CEPH-10344 # also applies to CEPH-10346 and CEPH-10351
+      polarion-id: CEPH-10344, CEPH-10350 # also applies to CEPH-10346 and CEPH-10351
       module: sanity_rgw.py
       config:
         script-name: test_bucket_request_payer.py
@@ -402,7 +411,7 @@ tests:
   - test:
       name: Basic ACLs Test
       desc: Test basic acls
-      polarion-id: CEPH-14239
+      polarion-id: CEPH-14239, CEPH-10486
       module: sanity_rgw.py
       config:
         test-version: v2
@@ -435,7 +444,7 @@ tests:
   - test:
       name: test acls on all users
       desc: Test acls on all users
-      polarion-id: CEPH-14240 # also applies to CEPH-14241, CEPH-10487, CEPH-10488
+      polarion-id: CEPH-14240, CEPH-14241, CEPH-10487, CEPH-10488
       module: sanity_rgw.py
       config:
         test-version: v2
@@ -447,7 +456,7 @@ tests:
   - test:
       name: multipart upload cancel reupload
       desc: Test multipart upload cancel reupload
-      polarion-id: CEPH-14266
+      polarion-id: CEPH-14266, CEPH-9802
       module: sanity_rgw.py
       config:
         test-version: v2
@@ -485,3 +494,32 @@ tests:
       module: sanity_rgw.py
       name: test_sse_kms_kmip_gklm_per_bucket_encryption_multipart_object_upload
       polarion-id: CEPH-83592485
+
+  - test:
+      name: GC with resharding, no PUT failure
+      desc: Create 30 buckets with 20 objects while GC and resharding are enabled
+      polarion-id: CEPH-83574873
+      module: sanity_rgw.py
+      config:
+        script-name: test_gc_with_resharding.py
+        config-file-name: test_gc_resharding_bucket.yaml
+        timeout: 21600
+
+  - test:
+      name: GC with resharding on a versioned bucket
+      desc: Create 30 buckets with 30 objects and 5 versions while GC and resharding are enabled
+      polarion-id: CEPH-83574873
+      module: sanity_rgw.py
+      config:
+        script-name: test_gc_with_resharding.py
+        config-file-name: test_gc_resharding_versioned_bucket.yaml
+        timeout: 28800
+
+  - test:
+      name: RGW anonymous user cache access
+      desc: List a public-read bucket without credentials and check the anonymous user in the RGW log
+      polarion-id: CEPH-83573607
+      module: sanity_rgw.py
+      config:
+        script-name: test_anonymous_user_cache.py
+        config-file-name: test_anonymous_user_cache.yaml

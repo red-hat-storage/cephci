@@ -289,7 +289,7 @@ tests:
   - test:
       name: delete buckets and objects on primary
       desc: test_Mbuckets_with_Nobjects_delete on primary
-      polarion-id: CEPH-14237
+      polarion-id: CEPH-14237, CEPH-83575119
       module: sanity_rgw_multisite.py
       clusters:
         ceph-pri:
@@ -300,7 +300,7 @@ tests:
   - test:
       name: test sharding on primary
       desc: test_Mbuckets_with_Nobjects_sharding on primary
-      polarion-id: CEPH-83573597 # also applies to CEPH-83573593
+      polarion-id: CEPH-83573597, CEPH-10490, CEPH-9245 # also applies to CEPH-83573593
       module: sanity_rgw_multisite.py
       clusters:
         ceph-pri:
@@ -322,7 +322,7 @@ tests:
   - test:
       name: enable bucket versioning on primary
       desc: test_versioning_enable on secondary
-      polarion-id: CEPH-9199
+      polarion-id: CEPH-9199, CEPH-9178
       module: sanity_rgw_multisite.py
       clusters:
         ceph-pri:

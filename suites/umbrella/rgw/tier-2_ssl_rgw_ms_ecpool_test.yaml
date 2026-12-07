@@ -409,7 +409,7 @@ tests:
 
   - test:
       name: enabling bucket versioning and uploading objects on secondary
-      polarion-id: CEPH-14261 # also applies to CEPH-9222 and CEPH-10652
+      polarion-id: CEPH-14261, CEPH-9352, CEPH-9180 # also applies to CEPH-9222 and CEPH-10652
       desc: test_versioning_objects_enable on secondary
       module: sanity_rgw_multisite.py
       clusters:

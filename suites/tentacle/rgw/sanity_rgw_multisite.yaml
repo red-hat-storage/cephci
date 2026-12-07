@@ -429,7 +429,7 @@ tests:
   - test:
       name: Basic ACLs Test
       desc: Test basic acls
-      polarion-id: CEPH-14241
+      polarion-id: CEPH-14241, CEPH-10486
       module: sanity_rgw_multisite.py
       clusters:
         ceph-pri:
