@@ -7,7 +7,6 @@ from pathlib import Path
 
 import yaml
 
-
 SUITE_NAMES = (
     "tier-2_rgw_test_using_s3cmd.yaml",
     "tier-2_rgw_3_way_multisite.yaml",
@@ -67,7 +66,9 @@ def added_tests(base_revision):
             continue
 
         current_contents = suite_path.read_text(encoding="utf-8")
-        previous_count = len(tests_from_yaml(base_contents, f"{base_revision}:{suite_path}"))
+        previous_count = len(
+            tests_from_yaml(base_contents, f"{base_revision}:{suite_path}")
+        )
         current_count = len(tests_from_yaml(current_contents, suite_path))
         if current_count > previous_count:
             additions.append((suite_path, previous_count, current_count))
