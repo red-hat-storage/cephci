@@ -110,6 +110,18 @@ When no suitable instance type exists, pass explicit resources instead of a prof
 
 It also sets `domain.resources` requests/limits to guest CPU +1 and guest memory +2Gi (KubeVirt overhead). Before creating any PVCs/VMs, cephci checks that the bumped values fit under the namespace LimitRange **max** and fails early with a clear error if not.
 
+### Pre-create ResourceQuota checks
+
+Before any DataVolume or VirtualMachine is created, cephci also checks namespace `ResourceQuota` and OpenShift `AppliedClusterResourceQuota` (`status.total`) and fails early if remaining allowance is too low:
+
+| Resource | What is charged | Quota keys |
+|----------|-----------------|------------|
+| PVC count | `(1 root + extra volumes) × nodes × 2` (CDI scratch headroom) | `persistentvolumeclaims` |
+| Storage | `(2 × root_disk_size + 1 × blank disks) × nodes` — only root gets CDI 2× | `<storage_class>.storageclass.storage.k8s.io/requests.storage`, and unscoped `requests.storage` when present |
+| CPU / memory | One virt-launcher per node. Custom (`ocpvirt_cpu`/`ocpvirt_memory`): guest +1 CPU / +2Gi (same as `domain.resources`). Profile (`ocpvirt_profile`): instance-type guest only (no `domain.resources` bump) | `requests.cpu` / `limits.cpu`, `requests.memory` / `limits.memory` when present |
+
+Absent keys are skipped. Other hard entries (for example `limits.ephemeral-storage: 0`) are ignored. One error lists every shortfall. Quotas scoped only to `Terminating` pods (for example `ceph-jenkins--terminating`) are ignored, because virt-launcher pods are `NotTerminating`; CPU/memory come from `*-notterminating` / unscoped quotas.
+
 ```bash
 # both required; mutually exclusive with ocpvirt_profile
 --custom-config ocpvirt_cpu=4 \

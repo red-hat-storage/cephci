@@ -8,11 +8,17 @@ from compute.openshift import (
     KUBEVIRT_CLUSTER_INSTANCETYPE_KIND,
     OCPVIRT_RESOURCE_CPU_BUMP,
     OCPVIRT_RESOURCE_MEMORY_BUMP_GI,
+    _format_cpu_millicores,
     _memory_gib,
     _ocpvirt_domain_resources,
+    _quantity_to_bytes,
     apply_ocpvirt_vm_profile,
     build_virtualmachine_cr,
     datavolume_names_from_vm,
+    ensure_namespace_quota,
+    estimate_compute_requirement,
+    estimate_pvc_requirement,
+    estimate_storage_requirement_bytes,
     get_namespace_resource_max,
     load_ocpvirt_namespace_config,
     process_ocpvirt_custom_config,
@@ -443,3 +449,182 @@ def test_datavolume_names_from_vm_includes_root_and_precreated():
     assert "ceph-test-node-root" in names
     assert "ceph-test-node-vol-0" in names
     assert "ceph-test-node-vol-1" in names
+
+
+def test_ocpvirt_quota_estimates():
+    """PVC 2x; storage 2x root + 1x blanks; custom bumps, profile guest-only."""
+    cluster = {
+        "node1": {"role": ["osd"], "no-of-volumes": 2, "disk-size": 15},
+        "node2": {"role": ["mon"], "no-of-volumes": 2},  # blank size defaults to 15Gi
+    }
+    assert estimate_pvc_requirement(cluster) == 12  # 2*(1+2)*2
+    assert estimate_storage_requirement_bytes(cluster, "80Gi") == (
+        2 * (2 * _quantity_to_bytes("80Gi") + 2 * _quantity_to_bytes("15Gi"))
+    )
+
+    custom = estimate_compute_requirement(cluster, cpu=4, memory="16Gi")
+    assert custom["cpu_millicores"] == 2 * 5 * 1000
+    assert custom["memory_bytes"] == 2 * _quantity_to_bytes("18Gi")
+
+    api = MagicMock()
+    api.get_cluster_custom_object.return_value = {
+        "spec": {"cpu": {"guest": 2}, "memory": {"guest": "8Gi"}}
+    }
+    profile = estimate_compute_requirement(
+        cluster, instancetype_name="o1.large", custom_api=api
+    )
+    # Profile VMs do not set domain.resources bump.
+    assert profile["cpu_millicores"] == 2 * 2 * 1000
+    assert profile["memory_bytes"] == 2 * _quantity_to_bytes("8Gi")
+    # Log/error text stays in cores for both whole and fractional remainings.
+    assert _format_cpu_millicores(3000) == "3"
+    assert _format_cpu_millicores(1015090) == "1015.09"
+
+
+@patch("compute.openshift.get_k8s_clients")
+def test_ensure_namespace_quota_storage_class_and_shortfalls(mock_clients):
+    """RDU3-shaped ACRQ: class storage key, ignore other SC / ephemeral 0."""
+    used = 14993193959822
+    hard = "15Ti"
+    remaining = _quantity_to_bytes(hard) - used
+    core = MagicMock()
+    core.list_namespaced_resource_quota.return_value = MagicMock(items=[])
+    custom = MagicMock()
+    custom.list_namespaced_custom_object.return_value = {
+        "items": [
+            {
+                "metadata": {"name": "ceph-sys-test--general"},
+                "status": {
+                    "total": {
+                        "hard": {
+                            "persistentvolumeclaims": "1200",
+                            "aws-ebs.storageclass.storage.k8s.io/requests.storage": (
+                                "500Gi"
+                            ),
+                            "rh-restricted-nfs.storageclass.storage.k8s.io/"
+                            "requests.storage": hard,
+                            "limits.ephemeral-storage": "0",
+                            "requests.cpu": "4",
+                            "requests.memory": "8Gi",
+                        },
+                        "used": {
+                            "persistentvolumeclaims": "561",
+                            "rh-restricted-nfs.storageclass.storage.k8s.io/"
+                            "requests.storage": str(used),
+                            "limits.ephemeral-storage": "0",
+                            "requests.cpu": "3",
+                            "requests.memory": "7Gi",
+                        },
+                    }
+                },
+            }
+        ]
+    }
+    mock_clients.return_value = (custom, core)
+
+    # Under remaining storage, absent limits.* skipped — must pass.
+    ensure_namespace_quota(
+        "ceph-sys-test--runtime-int",
+        pvc_needed=10,
+        ocp_cred=OCP_CRED,
+        storage_needed_bytes=remaining - _quantity_to_bytes("1Gi"),
+        cpu_needed_millicores=500,
+        memory_needed_bytes=_quantity_to_bytes("512Mi"),
+    )
+
+    with pytest.raises(NodeError, match="Insufficient quota") as exc:
+        ensure_namespace_quota(
+            "ceph-sys-test--runtime-int",
+            pvc_needed=700,
+            ocp_cred=OCP_CRED,
+            storage_needed_bytes=remaining + _quantity_to_bytes("1Gi"),
+            cpu_needed_millicores=2000,
+            memory_needed_bytes=_quantity_to_bytes("2Gi"),
+        )
+    msg = str(exc.value)
+    assert "PVC count" in msg
+    assert "storage" in msg
+    assert "rh-restricted-nfs.storageclass.storage.k8s.io/requests.storage" in msg
+    assert "requests.cpu" in msg
+    assert "requests.memory" in msg
+
+
+@patch("compute.openshift.get_k8s_clients")
+def test_ensure_namespace_quota_skips_terminating_scope(mock_clients):
+    """Terminating-only ACRQ must not gate NotTerminating virt-launcher pods."""
+    core = MagicMock()
+    core.list_namespaced_resource_quota.return_value = MagicMock(items=[])
+    custom = MagicMock()
+    custom.list_namespaced_custom_object.return_value = {
+        "items": [
+            {
+                "metadata": {"name": "ceph-jenkins--general"},
+                "spec": {"quota": {"scopes": []}},
+                "status": {
+                    "total": {
+                        "hard": {
+                            "persistentvolumeclaims": "1200",
+                            "rh-restricted-nfs.storageclass.storage.k8s.io/"
+                            "requests.storage": "22Ti",
+                        },
+                        "used": {
+                            "persistentvolumeclaims": "99",
+                            "rh-restricted-nfs.storageclass.storage.k8s.io/"
+                            "requests.storage": "5000Gi",
+                        },
+                    }
+                },
+            },
+            {
+                "metadata": {"name": "ceph-jenkins--terminating"},
+                "spec": {"quota": {"scopes": ["Terminating"]}},
+                "status": {
+                    "total": {
+                        "hard": {
+                            "requests.cpu": "40",
+                            "requests.memory": "24Gi",
+                            "limits.cpu": "40",
+                            "limits.memory": "24Gi",
+                        },
+                        "used": {
+                            "requests.cpu": "32",
+                            "requests.memory": "16Gi",
+                            "limits.cpu": "8",
+                            "limits.memory": "8Gi",
+                        },
+                    }
+                },
+            },
+            {
+                "metadata": {"name": "ceph-jenkins--notterminating"},
+                "spec": {"quota": {"scopes": ["NotTerminating"]}},
+                "status": {
+                    "total": {
+                        "hard": {
+                            "requests.cpu": "1100",
+                            "requests.memory": "1700Gi",
+                            "limits.cpu": "1100",
+                            "limits.memory": "1700Gi",
+                        },
+                        "used": {
+                            "requests.cpu": "85",
+                            "requests.memory": "356Gi",
+                            "limits.cpu": "89",
+                            "limits.memory": "415Gi",
+                        },
+                    }
+                },
+            },
+        ]
+    }
+    mock_clients.return_value = (custom, core)
+
+    # Would fail if terminating (8Gi remaining requests.memory) were considered.
+    ensure_namespace_quota(
+        "ceph-jenkins--runtime-int",
+        pvc_needed=14,
+        ocp_cred=OCP_CRED,
+        storage_needed_bytes=_quantity_to_bytes("250Gi"),
+        cpu_needed_millicores=3000,
+        memory_needed_bytes=_quantity_to_bytes("10Gi"),
+    )

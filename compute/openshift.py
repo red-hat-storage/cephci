@@ -12,6 +12,7 @@ from typing import Any, Dict, List, Optional
 
 import yaml
 from kubernetes import client
+from kubernetes.utils.quantity import parse_quantity
 
 from ceph.parallel import parallel
 from ceph.waiter import WaitUntil
@@ -484,6 +485,21 @@ def build_virtualmachine_cr(
     }
 
 
+def _iter_cluster_nodes(ceph_cluster: dict):
+    """Yield (node_key, node_dict) for consecutive node1..nodeN entries."""
+    for idx in range(1, 100):
+        node_key = f"node{idx}"
+        node = ceph_cluster.get(node_key)
+        if not node:
+            break
+        yield node_key, node
+
+
+def count_cluster_nodes(ceph_cluster: dict) -> int:
+    """Return the number of consecutive nodeN entries in a ceph-cluster layout."""
+    return sum(1 for _ in _iter_cluster_nodes(ceph_cluster))
+
+
 def estimate_pvc_requirement(ceph_cluster: dict) -> int:
     """
     Estimate PersistentVolumeClaims needed for the cluster layout.
@@ -493,55 +509,217 @@ def estimate_pvc_requirement(ceph_cluster: dict) -> int:
     so the peak requirement is about 2x the final PVC count.
     """
     final = 0
-    for idx in range(1, 100):
-        node = ceph_cluster.get(f"node{idx}")
-        if not node:
-            break
+    for _, node in _iter_cluster_nodes(ceph_cluster):
         final += 1 + int(node.get("no-of-volumes") or 0)
     # Peak during CDI import (DV PVC + temporary prime/scratch)
     return final * 2
 
 
-def _quota_remaining_pvcs(status: dict) -> Optional[int]:
-    """Return remaining PVC slots from a quota status, or None if not limited."""
+def _quantity_to_bytes(value: Any) -> int:
+    """Parse a Kubernetes quantity (or raw byte count) to integer bytes."""
+    try:
+        return int(parse_quantity(str(value)))
+    except Exception as exc:
+        raise NodeError(f"Unable to parse quota quantity {value!r}") from exc
+
+
+def _quantity_to_millicores(value: Any) -> int:
+    """Parse a Kubernetes CPU quantity to integer millicores."""
+    try:
+        return _cpu_to_millicores(value)
+    except Exception as exc:
+        raise NodeError(f"Unable to parse CPU quota quantity {value!r}") from exc
+
+
+def _format_bytes_gib(num_bytes: int) -> str:
+    """Format byte counts for quota error messages."""
+    gib = num_bytes / float(1024**3)
+    if abs(gib - round(gib)) < 1e-9:
+        return f"{int(round(gib))}Gi"
+    return f"{gib:.2f}Gi"
+
+
+def _format_cpu_millicores(millicores: int) -> str:
+    """Format millicores as cores for quota logs (e.g. 3, 1015.09)."""
+    if millicores % 1000 == 0:
+        return str(millicores // 1000)
+    return f"{millicores / 1000.0:.3f}".rstrip("0").rstrip(".")
+
+
+def estimate_storage_requirement_bytes(
+    ceph_cluster: dict, root_disk_size: Any = None
+) -> int:
+    """
+    Estimate peak storage bytes charged against StorageClass quota.
+
+    Root disks may temporarily need a CDI clone/scratch copy (2x). Blank
+    non-root DataVolumes do not, so they are charged once.
+    """
+    root_bytes = _quantity_to_bytes(
+        _disk_size_str(root_disk_size, DEFAULT_OCPVIRT_ROOT_DISK_SIZE)
+    )
+    total = 0
+    for _, node in _iter_cluster_nodes(ceph_cluster):
+        total += 2 * root_bytes
+        n_vols = int(node.get("no-of-volumes") or 0)
+        if n_vols <= 0:
+            continue
+        disk_size = node.get("disk-size")
+        if disk_size is None or disk_size == "" or disk_size == 0:
+            disk_size = 15
+        total += n_vols * _quantity_to_bytes(_disk_size_str(disk_size, "15Gi"))
+    return total
+
+
+def get_cluster_instancetype(custom_api, profile_name: str) -> dict:
+    """Fetch a VirtualMachineClusterInstancetype object by name."""
+    try:
+        return custom_api.get_cluster_custom_object(
+            group=INSTANCETYPE_GROUP,
+            version=INSTANCETYPE_VERSION,
+            plural="virtualmachineclusterinstancetypes",
+            name=profile_name,
+        )
+    except Exception as exc:
+        raise NodeError(
+            f"Failed to get VirtualMachineClusterInstancetype {profile_name!r}"
+        ) from exc
+
+
+def estimate_compute_requirement(
+    ceph_cluster: dict,
+    *,
+    cpu: Optional[int] = None,
+    memory: Optional[str] = None,
+    instancetype_name: Optional[str] = None,
+    ocp_cred: Optional[dict] = None,
+    custom_api=None,
+) -> Dict[str, int]:
+    """
+    Estimate virt-launcher CPU (millicores) and memory (bytes) for all nodes.
+
+    Custom sizing charges guest + launcher bump (same as
+    ``_ocpvirt_domain_resources`` / ``domain.resources``): CPU +1, memory +2Gi.
+    Instance types charge guest only: ``build_virtualmachine_cr`` does not set
+    ``domain.resources`` for ``ocpvirt_profile`` VMs.
+    """
+    n_nodes = count_cluster_nodes(ceph_cluster)
+    if n_nodes <= 0:
+        return {"cpu_millicores": 0, "memory_bytes": 0}
+
+    if cpu is not None and memory is not None:
+        requests = _ocpvirt_domain_resources(int(cpu), str(memory))["requests"]
+        per_cpu = _quantity_to_millicores(requests["cpu"])
+        per_mem = _quantity_to_bytes(requests["memory"])
+    elif instancetype_name:
+        api = custom_api
+        if api is None:
+            api, _ = get_k8s_clients(ocp_cred)
+        inst = get_cluster_instancetype(api, instancetype_name)
+        spec = inst.get("spec") or {}
+        guest_cpu = (spec.get("cpu") or {}).get("guest")
+        guest_mem = (spec.get("memory") or {}).get("guest")
+        if guest_cpu is None or guest_mem is None:
+            raise NodeError(
+                f"VirtualMachineClusterInstancetype {instancetype_name!r} is "
+                "missing spec.cpu.guest or spec.memory.guest; cannot estimate "
+                "CPU/memory quota"
+            )
+        # No domain.resources bump on the profile path.
+        per_cpu = _quantity_to_millicores(guest_cpu)
+        per_mem = _quantity_to_bytes(guest_mem)
+    else:
+        raise NodeError(
+            "estimate_compute_requirement requires either cpu+memory or "
+            "instancetype_name"
+        )
+
+    return {
+        "cpu_millicores": per_cpu * n_nodes,
+        "memory_bytes": per_mem * n_nodes,
+    }
+
+
+def _storage_class_quota_key(storage_class: str) -> str:
+    """Return the scoped requests.storage key for a StorageClass."""
+    return f"{storage_class}.storageclass.storage.k8s.io/requests.storage"
+
+
+def _quota_remaining_for_key(status: dict, key: str, *, kind: str) -> Optional[int]:
+    """
+    Return remaining quota for ``key``, or None if the key is not limited.
+
+    ``kind`` is ``count``, ``bytes``, or ``cpu``. Raises NodeError when the
+    key is present but the hard/used quantity cannot be parsed.
+    """
     hard = (status or {}).get("hard") or {}
     used = (status or {}).get("used") or {}
-    if "persistentvolumeclaims" not in hard:
+    if key not in hard:
         return None
-    try:
-        hard_n = int(hard["persistentvolumeclaims"])
-        used_n = int(used.get("persistentvolumeclaims") or 0)
-    except (TypeError, ValueError):
-        return None
-    return hard_n - used_n
+    hard_v = hard[key]
+    used_v = used.get(key) or 0
+    if kind == "count":
+        try:
+            return int(hard_v) - int(used_v)
+        except (TypeError, ValueError) as exc:
+            raise NodeError(
+                f"Unable to parse quota count for {key}: hard={hard_v!r} "
+                f"used={used_v!r}"
+            ) from exc
+    if kind == "cpu":
+        return _quantity_to_millicores(hard_v) - _quantity_to_millicores(used_v)
+    return _quantity_to_bytes(hard_v) - _quantity_to_bytes(used_v)
 
 
-def ensure_namespace_quota(
-    namespace: str, pvc_needed: int, ocp_cred: Optional[dict] = None
-) -> None:
+def _quota_scopes_from_object(obj: Any) -> List[str]:
     """
-    Fail fast when namespace ResourceQuota / AppliedClusterResourceQuota cannot
-    satisfy the estimated PVC requirement.
+    Return ResourceQuota scope names from a core RQ object or ACRQ dict.
 
-    Raises:
-        NodeError: if remaining PVC quota is below pvc_needed.
+    Core ``ResourceQuota`` exposes ``spec.scopes``; OpenShift
+    ``AppliedClusterResourceQuota`` nests them under ``spec.quota.scopes``.
     """
-    if pvc_needed <= 0:
-        return
+    if isinstance(obj, dict):
+        quota_spec = (obj.get("spec") or {}).get("quota") or {}
+        scopes = quota_spec.get("scopes") or (obj.get("spec") or {}).get("scopes") or []
+        return [str(s) for s in scopes if s is not None]
 
+    spec = getattr(obj, "spec", None)
+    scopes = getattr(spec, "scopes", None) or []
+    return [str(getattr(s, "value", s)) for s in scopes if s is not None]
+
+
+def _is_terminating_only_quota(scopes: List[str]) -> bool:
+    """
+    True when the quota only matches Terminating pods.
+
+    Virt-launcher pods are NotTerminating, so Terminating-scoped tenant
+    ACRQs (e.g. ``ceph-jenkins--terminating``) must not gate VM create.
+    Unscoped / NotTerminating / mixed scopes are kept.
+    """
+    normalized = {str(s).split(".")[-1] for s in scopes}
+    return bool(normalized) and normalized == {"Terminating"}
+
+
+def _collect_quota_statuses(namespace: str, ocp_cred: Optional[dict]) -> List[tuple]:
+    """Return [(quota_label, status_dict), ...] from RQ and ACRQ sources."""
     custom_api, core_api = get_k8s_clients(ocp_cred)
-    remaining_values: List[tuple] = []
+    statuses: List[tuple] = []
 
     try:
         for rq in core_api.list_namespaced_resource_quota(namespace).items:
+            label = f"ResourceQuota/{rq.metadata.name}"
+            scopes = _quota_scopes_from_object(rq)
+            if _is_terminating_only_quota(scopes):
+                LOG.info(
+                    "Skipping %s for quota pre-check (Terminating scope only)",
+                    label,
+                )
+                continue
             status = rq.status.to_dict() if rq.status else {}
-            rem = _quota_remaining_pvcs(status)
-            if rem is not None:
-                remaining_values.append((f"ResourceQuota/{rq.metadata.name}", rem))
+            statuses.append((label, status))
     except Exception as exc:
-        LOG.warning(f"Unable to list ResourceQuota in {namespace}: {exc}")
+        LOG.warning("Unable to list ResourceQuota in %s: %s", namespace, exc)
 
-    # OpenShift AppliedClusterResourceQuota (tenant PVC caps)
     try:
         resp = custom_api.list_namespaced_custom_object(
             group="quota.openshift.io",
@@ -551,28 +729,155 @@ def ensure_namespace_quota(
         )
         for item in resp.get("items") or []:
             name = (item.get("metadata") or {}).get("name", "unknown")
+            label = f"AppliedClusterResourceQuota/{name}"
+            scopes = _quota_scopes_from_object(item)
+            if _is_terminating_only_quota(scopes):
+                LOG.info(
+                    "Skipping %s for quota pre-check (Terminating scope only)",
+                    label,
+                )
+                continue
             total = (item.get("status") or {}).get("total") or {}
-            rem = _quota_remaining_pvcs(total)
-            if rem is not None:
-                remaining_values.append((f"AppliedClusterResourceQuota/{name}", rem))
+            statuses.append((label, total))
     except Exception as exc:
-        LOG.debug(f"AppliedClusterResourceQuota not available or failed: {exc}")
+        LOG.debug("AppliedClusterResourceQuota not available or failed: %s", exc)
 
-    if not remaining_values:
-        LOG.info(f"No PVC ResourceQuota found in {namespace}; skipping quota pre-check")
+    return statuses
+
+
+def ensure_namespace_quota(
+    namespace: str,
+    pvc_needed: int = 0,
+    ocp_cred: Optional[dict] = None,
+    storage_needed_bytes: int = 0,
+    cpu_needed_millicores: int = 0,
+    memory_needed_bytes: int = 0,
+) -> None:
+    """
+    Fail fast when ResourceQuota / AppliedClusterResourceQuota cannot satisfy
+    estimated PVC count, storage, CPU, or memory needs.
+
+    Storage is checked against
+    ``<storage_class>.storageclass.storage.k8s.io/requests.storage`` and, when
+    present, unscoped ``requests.storage``. CPU/memory are checked against
+    requests and limits keys when those keys exist. Keys that are absent are
+    skipped. Only these explicit keys are evaluated (other hard entries such as
+    ``limits.ephemeral-storage: 0`` are ignored).
+
+    Quotas scoped only to ``Terminating`` pods are ignored: virt-launcher
+    pods are ``NotTerminating``, so tenant ACRQs like
+    ``*-terminating`` must not block create when ``*-notterminating`` /
+    unscoped quotas still have headroom.
+
+    Raises:
+        NodeError: if any checked remaining quota is below the estimated need.
+    """
+    if (
+        pvc_needed <= 0
+        and storage_needed_bytes <= 0
+        and cpu_needed_millicores <= 0
+        and memory_needed_bytes <= 0
+    ):
         return
 
-    # Binding constraint is the tightest remaining allowance
-    quota_name, remaining = min(remaining_values, key=lambda x: x[1])
-    LOG.info(
-        f"PVC quota check: need {pvc_needed}, remaining {remaining} ({quota_name})"
-    )
-    if remaining < pvc_needed:
+    storage_class = (ocp_cred or {}).get("storage_class") or ""
+    checks: List[Dict[str, Any]] = []
+    if pvc_needed > 0:
+        checks.append(
+            {
+                "label": "PVC count",
+                "keys": ["persistentvolumeclaims"],
+                "kind": "count",
+                "needed": pvc_needed,
+                "format": lambda n: f"{n} PVCs",
+            }
+        )
+    if storage_needed_bytes > 0:
+        storage_keys = []
+        if storage_class:
+            storage_keys.append(_storage_class_quota_key(storage_class))
+        storage_keys.append("requests.storage")
+        checks.append(
+            {
+                "label": "storage",
+                "keys": storage_keys,
+                "kind": "bytes",
+                "needed": storage_needed_bytes,
+                "format": _format_bytes_gib,
+            }
+        )
+    if cpu_needed_millicores > 0:
+        for key in ("requests.cpu", "limits.cpu"):
+            checks.append(
+                {
+                    "label": key,
+                    "keys": [key],
+                    "kind": "cpu",
+                    "needed": cpu_needed_millicores,
+                    "format": _format_cpu_millicores,
+                }
+            )
+    if memory_needed_bytes > 0:
+        for key in ("requests.memory", "limits.memory"):
+            checks.append(
+                {
+                    "label": key,
+                    "keys": [key],
+                    "kind": "bytes",
+                    "needed": memory_needed_bytes,
+                    "format": _format_bytes_gib,
+                }
+            )
+
+    statuses = _collect_quota_statuses(namespace, ocp_cred)
+    if not statuses:
+        LOG.info(
+            "No ResourceQuota / AppliedClusterResourceQuota found in %s; "
+            "skipping quota pre-check",
+            namespace,
+        )
+        return
+
+    shortfalls: List[str] = []
+    for check in checks:
+        remaining_values: List[tuple] = []
+        for quota_name, status in statuses:
+            for key in check["keys"]:
+                rem = _quota_remaining_for_key(status, key, kind=check["kind"])
+                if rem is not None:
+                    remaining_values.append((quota_name, key, rem))
+
+        if not remaining_values:
+            LOG.info(
+                "No %s quota found in %s; skipping that pre-check",
+                check["label"],
+                namespace,
+            )
+            continue
+
+        quota_name, key, remaining = min(remaining_values, key=lambda x: x[2])
+        needed = check["needed"]
+        fmt = check["format"]
+        LOG.info(
+            "%s quota check (%s): need %s, remaining %s (%s)",
+            check["label"],
+            key,
+            fmt(needed),
+            fmt(remaining),
+            quota_name,
+        )
+        if remaining < needed:
+            shortfalls.append(
+                f"{check['label']} ({key}): need {fmt(needed)}, "
+                f"only {fmt(remaining)} remaining under {quota_name}"
+            )
+
+    if shortfalls:
         raise NodeError(
-            f"Insufficient PVC quota in namespace {namespace}: "
-            f"need {pvc_needed} PVCs (including CDI import headroom), "
-            f"but only {remaining} remaining under {quota_name}. "
-            f"Reduce node/volume count in --global-conf or free PVCs, then retry."
+            f"Insufficient quota in namespace {namespace}: "
+            + "; ".join(shortfalls)
+            + ". Reduce node/volume count or sizing in --global-conf / "
+            "--custom-config, or free resources, then retry."
         )
 
 
