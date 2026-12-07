@@ -312,3 +312,15 @@ tests:
         chmod_wait_secs: 10
         fail_loops: 3
       abort-on-fail: false
+  - test:
+      name: mds_exportdir_cap_revoke_progress
+      module: cephfs_bugs.test_mds_exportdir_cap_revoke_progress.py
+      polarion-id: CEPH-83633540
+      desc: Subtree exportdir clears after client eviction during cap revoke wait
+      config:
+        session_autoclose: "30"
+        stuck_age_sec: 60
+        settle_sec: 90
+        export_warmup_sec: 5
+      abort-on-fail: false
+
