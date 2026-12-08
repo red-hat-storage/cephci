@@ -7,8 +7,10 @@
 #   2. Bootstrap the installer with --skip-ssh, --skip-dashboard,
 #      --skip-monitoring-stack, --skip-mon-network, --skip-firewalld,
 #      and --automatically-accept-license.
-#   3. Add node1, node2, and node3.
-#   4. Apply OSDs on all available devices.
+#   3. Generate an orchestrator SSH key, install it on the nodes, and
+#      register it with the mgr. --skip-ssh does not create this key.
+#   4. Add node1, node2, and node3.
+#   5. Apply OSDs on all available devices.
 #
 # Every test has abort-on-fail: true. The first failure stops the suite,
 # and the tests after it do not run.
@@ -37,6 +39,18 @@ tests:
                 skip-mon-network: true
                 skip-firewalld: true
                 automatically-accept-license: true
+      destroy-cluster: false
+      abort-on-fail: true
+
+  - test:
+      name: Register SSH key after skip-ssh bootstrap
+      desc: Generate an orchestrator key and install it on the nodes
+      module: test_cephadm.py
+      config:
+        steps:
+          - config:
+              service: cephadm
+              command: register_ssh_key
       destroy-cluster: false
       abort-on-fail: true
 
