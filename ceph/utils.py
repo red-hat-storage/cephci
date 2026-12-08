@@ -36,12 +36,15 @@ from compute.onecloud import (
     verify_onecloud_extra_disks,
 )
 from compute.openshift import (
+    DEFAULT_OCPVIRT_ROOT_DISK_SIZE,
     CephVMNodeOCP,
     apply_ocpvirt_vm_profile,
     cleanup_precreated_datavolumes,
     create_blank_datavolume,
     ensure_namespace_quota,
+    estimate_compute_requirement,
     estimate_pvc_requirement,
+    estimate_storage_requirement_bytes,
     non_root_datavolume_names,
     process_ocpvirt_custom_config,
     resolve_ocpvirt_credentials,
@@ -1288,7 +1291,31 @@ def create_ocpvirt_ceph_nodes(
     params["cluster-name"] = ceph_cluster.get("name")
 
     pvc_needed = estimate_pvc_requirement(ceph_cluster)
-    ensure_namespace_quota(params["namespace"], pvc_needed, ocp_cred)
+    root_disk_size = ocp_cred.get("root_disk_size") or DEFAULT_OCPVIRT_ROOT_DISK_SIZE
+    storage_needed_bytes = estimate_storage_requirement_bytes(
+        ceph_cluster, root_disk_size
+    )
+    try:
+        compute_needed = estimate_compute_requirement(
+            ceph_cluster,
+            cpu=params.get("cpu"),
+            memory=params.get("memory"),
+            instancetype_name=params.get("instancetype"),
+            ocp_cred=ocp_cred,
+        )
+    except NodeError as exc:
+        # Best-effort: profile was already validated via list; a failed get
+        # must not abort provision. PVC/storage checks still run.
+        log.warning("Skipping CPU/memory quota pre-check: %s", exc)
+        compute_needed = {"cpu_millicores": 0, "memory_bytes": 0}
+    ensure_namespace_quota(
+        params["namespace"],
+        pvc_needed,
+        ocp_cred,
+        storage_needed_bytes=storage_needed_bytes,
+        cpu_needed_millicores=compute_needed["cpu_millicores"],
+        memory_needed_bytes=compute_needed["memory_bytes"],
+    )
 
     node_work = []
     precreated_by_node = {}
