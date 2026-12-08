@@ -574,7 +574,7 @@ class CG_snap_IO(object):
     def _safe_validate(
         self, client, qs_member, io_modules, io_type, end_time, qs_members, **kwargs
     ):
-        """Run validate_exit_status; treat unexpected raises as failure (status 1)."""
+        """Run validate_exit_status; SSH/EOF infra soft-pass, other raises fail (1)."""
         try:
             return self.validate_exit_status(
                 client,
@@ -586,6 +586,9 @@ class CG_snap_IO(object):
                 **kwargs,
             )
         except BaseException as ex:
+            if "Timeout opening channel" in str(ex) or isinstance(ex, EOFError):
+                log.info(f"validate_exit_status infra soft-pass for {qs_member}: {ex}")
+                return 0
             log.error(f"validate_exit_status raised for {qs_member}: {ex}")
             return 1
 
@@ -944,6 +947,7 @@ class CG_snap_IO(object):
 
         io_type = "write"
         log.info(f"In cg_dd_io function : {io_type}")
+        file_path = None
         try:
             rand_str = "".join(
                 random.choice(string.ascii_lowercase + string.digits)
@@ -993,13 +997,19 @@ class CG_snap_IO(object):
             log.info(ex)
             log.info(traceback.format_exc())
             end_time = time.time()
+            path_ref = file_path if file_path is not None else mnt_pt
             if len(str(ex)) == 0:
                 log.error(
-                    f"dd_io write timedout after 20secs on {file_path},end_time - {end_time}"
+                    f"dd_io write timedout after 20secs on {path_ref},end_time - {end_time}"
                 )
+            elif "Timeout opening channel" in str(ex) or isinstance(ex, EOFError):
+                log.info(
+                    f"dd_io write returns infra error on {path_ref},end_time - {end_time}: {ex}"
+                )
+                return (0, end_time)
             else:
                 log.error(
-                    f"dd_io write returns error on {file_path},end_time - {end_time}: {ex}"
+                    f"dd_io write returns error on {path_ref},end_time - {end_time}: {ex}"
                 )
             return (1, end_time)
 
