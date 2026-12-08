@@ -170,6 +170,9 @@ tests:
 
   ######################################################################################################################
   # Product tests — 2 Polarion IDs
+  # Known issue IBMCEPHQE-27012: after offline data-scan recovery, `joinable true`
+  # can make MDS abort in EMetaBlob::replay on the inotable version assertion.
+  # Keep the telemetry test enabled to verify the product fix.
   ######################################################################################################################
   - test:
       abort-on-fail: false
@@ -181,6 +184,9 @@ tests:
         num_files: 4000
         file_size_kb: 64
         num_dirs: 4
+  # Known issue IBMCEPH-23037: a mid-scan data-pool loss can still publish a
+  # successful Completed / 100% mgr progress event. Keep this fault-injection
+  # test enabled to verify the product fix.
   - test:
       abort-on-fail: false
       desc: "Validate offline tools fault injection"
