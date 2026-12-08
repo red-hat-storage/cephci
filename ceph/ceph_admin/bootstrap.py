@@ -760,3 +760,38 @@ class BootstrapMixin:
                 )
 
         return out, err
+
+    def register_ssh_key(self, config: Dict = None):
+        """Create an orchestrator SSH key and install it on the cluster nodes.
+
+        bootstrap --skip-ssh does not write /etc/ceph/ceph.pub and does not
+        store a private key on the mgr. ceph orch host add uses that key
+        (CephadmOrchestrator.tkey), so it has to be created and placed in
+        authorized_keys before the host add.
+        """
+        priv = "/etc/ceph/cephadm-ssh"
+        pub = f"{priv}.pub"
+        logger.info("Generating orchestrator SSH key at %s", priv)
+        self.installer.exec_command(
+            sudo=True,
+            cmd=(
+                f"rm -f {priv} {pub} && "
+                f"ssh-keygen -t ed25519 -N '' -f {priv} && "
+                f"chmod 600 {priv}"
+            ),
+        )
+        self.distribute_cephadm_gen_pub_key(ssh_key_path=pub)
+        # cephadm shell uses the cluster config directory as /etc/ceph, so the
+        # host key is not visible there. Mount each file in explicitly.
+        for host_path, container_path, kind in (
+            (priv, "/mnt/cephadm-ssh", "priv-key"),
+            (pub, "/mnt/cephadm-ssh.pub", "pub-key"),
+        ):
+            self.installer.exec_command(
+                sudo=True,
+                cmd=(
+                    f"cephadm shell --mount {host_path}:{container_path} -- "
+                    f"ceph cephadm set-{kind} -i {container_path}"
+                ),
+            )
+        logger.info("Orchestrator SSH key is registered and installed on the nodes")
