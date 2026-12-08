@@ -1,6 +1,7 @@
 from smb_operations import create_vol_smb_subvol
 
 from cli.exceptions import ConfigError, OperationFailedError
+from cli.utilities.utils import generate_random_string
 from tests.smb.smb_byok_tools import (
     deploy_samba_service_with_byok,
     ensure_fresh_gklm_kmip_client,
@@ -88,7 +89,7 @@ def run(ceph_cluster, **kw):
     gklm_user = gklm_params["gklm_user"]
     gklm_hostname = gklm_params["gklm_hostname"]
 
-    gkml_client_name = "SMBBYOK1"
+    gkml_client_name = "SMBBYOK1" + generate_random_string(len=3)
     gklm_cert_alias = "smb"
 
     # Check mandatory parameter file_type
