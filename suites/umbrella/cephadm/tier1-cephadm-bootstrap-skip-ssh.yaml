@@ -1,4 +1,5 @@
 # IBMCEPH-21010
+# IBMCEPH-21884
 #
 # Conf: conf/umbrella/cephadm/3node-no-client.yaml
 #
@@ -24,7 +25,7 @@ tests:
 
   - test:
       name: Bootstrap with skip-ssh
-      desc: IBMCEPH-21010 bootstrap --mon-ip --skip-ssh --automatically-accept-license
+      desc: IBMCEPH-21010 IBMCEPH-21884 bootstrap --mon-ip --skip-ssh --automatically-accept-license
       module: test_cephadm.py
       config:
         steps:
