@@ -1147,7 +1147,7 @@ tests:
 # Spec: Multi-AZ NFS regression §1 (see test_scale_nfs_mds_regression.py docstring)
 # ---------------------------------------------------------------------------
 - test:
-    name: "Section1 Case 9 — NFS service deploy ladder"
+    name: "Section1 Case 9 NFS service deploy ladder"
     desc: Verify nfsc1–nfsc6 clusters exist with published backends at density
     module: test_scale_nfs_mds_regression.py
     abort-on-fail: true
@@ -1157,7 +1157,7 @@ tests:
       filesystem: densityfs
       nfs_cluster: nfsc5
 - test:
-    name: "Section1 Case 10 — Protocol host packing stability"
+    name: "Section1 Case 10 Protocol host packing stability"
     desc: Expect 3 backends per nfsc* service
     module: test_scale_nfs_mds_regression.py
     abort-on-fail: true
@@ -1167,7 +1167,7 @@ tests:
       filesystem: densityfs
       nfs_cluster: nfsc5
 - test:
-    name: "Section1 Case 11 — Idle MDS baseline at density"
+    name: "Section1 Case 11 Idle MDS baseline at density"
     desc: max_mds active ranks plus standby-replay
     module: test_scale_nfs_mds_regression.py
     abort-on-fail: true
@@ -1178,7 +1178,7 @@ tests:
       max_mds: 6
       require_standby_replay: true
 - test:
-    name: "Section1 Case 12 — Same-zone peer NFS checksum"
+    name: "Section1 Case 12 Same-zone peer NFS checksum"
     desc: Two Ganesha backends, one export, matching file digests
     module: test_scale_nfs_mds_regression.py
     abort-on-fail: true
@@ -1194,7 +1194,7 @@ tests:
 # Spec: Multi-AZ NFS regression §2 (see test_scale_nfs_mds_regression.py docstring)
 # ---------------------------------------------------------------------------
 - test:
-    name: "Section2 Case 13 — Parent snapshot delete under clone NFS I/O"
+    name: "Section2 Case 13 Parent snapshot delete under clone NFS IO"
     desc: Delete parent snap while clone NFS writer runs; clone data intact
     module: test_scale_nfs_mds_regression.py
     abort-on-fail: true
@@ -1205,7 +1205,7 @@ tests:
       nfs_cluster: nfsc5
       nfs_version: "4.1"
 - test:
-    name: "Section2 Case 14 — Cascaded snap→clone chain with checksums"
+    name: "Section2 Case 14 Cascaded snap-clone chain with checksums"
     desc: snap→clone→snap→clone depth 3 with inherited and unique markers
     module: test_scale_nfs_mds_regression.py
     abort-on-fail: true
@@ -1217,7 +1217,7 @@ tests:
       nfs_version: "4.1"
       cascade_depth: 3
 - test:
-    name: "Section2 Case 15 — BYOK independent enctag on clone (skip without GKLM)"
+    name: "Section2 Case 15 BYOK independent enctag on clone skip without GKLM"
     desc: Skipped unless config.byok_enabled; needs GKLM/--enctag
     module: test_scale_nfs_mds_regression.py
     abort-on-fail: false
@@ -1230,7 +1230,7 @@ tests:
 # Snap/clone bug pack (lab findings) — assert correct behavior; do not abort suite
 # ---------------------------------------------------------------------------
 - test:
-    name: "BUG — CephFS clone loses group ACL vs source snapshot"
+    name: "BUG CephFS clone loses group ACL vs source snapshot"
     desc: "BUG-cephfs-clone-loses-group-acl — snap group ACL must match clone"
     module: test_scale_nfs_mds_regression.py
     abort-on-fail: false
@@ -1242,7 +1242,7 @@ tests:
       acl_uid: 14020
       acl_user: nfsacluser
 - test:
-    name: "BUG — NFS snap delete stale listing"
+    name: "BUG NFS snap delete stale listing"
     desc: "BUG-nfs-snap-delete-stale-listing — no phantom .snap name after rm"
     module: test_scale_nfs_mds_regression.py
     abort-on-fail: false
@@ -1254,7 +1254,7 @@ tests:
       nfs_version: "4.1"
       stale_window: 15
 - test:
-    name: "BUG — CephFS snap still readable after delete"
+    name: "BUG CephFS snap still readable after delete"
     desc: "BUG-snap-delete-still-readable — kernel must not serve deleted snap"
     module: test_scale_nfs_mds_regression.py
     abort-on-fail: false
@@ -1264,7 +1264,7 @@ tests:
       filesystem: densityfs
       stale_window: 15
 - test:
-    name: "BUG — NFS same-name snap wrong generation"
+    name: "BUG NFS same-name snap wrong generation"
     desc: "BUG-nfs-same-name-snap-wrong-generation — existing mount must see new gen"
     module: test_scale_nfs_mds_regression.py
     abort-on-fail: false
