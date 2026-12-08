@@ -332,54 +332,15 @@ class CG_snap_IO(object):
            READ IO passed, read_proc_check_status.value = 0, return 0
         """
         log.info("In cg_read_io_subvol function")
-        io_modules = {}
-        fs_name = kwargs.get("fs_name", "cephfs")
-        read_status, end_time = self.cg_linux_cmds_read(write_client, mnt_pt)
+        try:
+            io_modules = {}
+            fs_name = kwargs.get("fs_name", "cephfs")
+            read_status, end_time = self.cg_linux_cmds_read(write_client, mnt_pt)
 
-        log.info(f"linux_cmds read end_time:{end_time}")
-        io_modules.update({"cg_linux_cmds_read": read_status})
-        log.info(f"io_modules:{io_modules}")
-        lc_status = self.validate_exit_status(
-            write_client,
-            qs_member,
-            io_modules,
-            "read",
-            end_time,
-            qs_members,
-            fs_name=fs_name,
-            client_name=write_client.node.hostname,
-        )
-        log.info(
-            f"cg_linux_cmds_read, read_status:{read_status},read_io_validate_status : {lc_status}"
-        )
-        io_modules.clear()
-        """
-        BZ 2280603 : FIO Tool Read op not suceeding when subvolume in quiesced state.
-        Not running FIO Read until BZ is resolved or read op blocked issue is analyzed and concluded
-        if lc_status == 0:
-            read_status, end_time = self.cg_fio_io_read(write_client, mnt_pt)
-            log.info(
-                f"{qs_member},{mnt_pt}-fio_read end_time:{end_time},fio_read status:{read_status}"
-            )
-            io_modules.update({"cg_fio_io_read": read_status})
+            log.info(f"linux_cmds read end_time:{end_time}")
+            io_modules.update({"cg_linux_cmds_read": read_status})
             log.info(f"io_modules:{io_modules}")
-            fio_status = self.validate_exit_status(
-                write_client, qs_member, io_modules, "read", end_time, qs_members
-            )
-            log.info(
-                f"cg_fio_io_read, read_status:{read_status},read_io_validate_status : {fio_status}"
-            )
-            io_modules.clear()
-        """
-        fio_status = 0
-        if lc_status == 0 and fio_status == 0:
-            read_status, end_time = self.cg_smallfile_io_read(write_client, mnt_pt)
-            log.info(
-                f"{qs_member},{mnt_pt}-smallfile read end_time:{end_time},smallfile read status:{read_status}"
-            )
-            io_modules.update({"cg_smallfile_io_read": read_status})
-            log.info(f"io_modules:{io_modules}")
-            sf_status = self.validate_exit_status(
+            lc_status = self._safe_validate(
                 write_client,
                 qs_member,
                 io_modules,
@@ -390,22 +351,70 @@ class CG_snap_IO(object):
                 client_name=write_client.node.hostname,
             )
             log.info(
-                f"cg_smallfile_io_read, read_status:{read_status},read_io_validate_status : {sf_status}"
+                f"cg_linux_cmds_read, read_status:{read_status},read_io_validate_status : {lc_status}"
             )
             io_modules.clear()
+            """
+            BZ 2280603 : FIO Tool Read op not suceeding when subvolume in quiesced state.
+            Not running FIO Read until BZ is resolved or read op blocked issue is analyzed and concluded
+            if lc_status == 0:
+                read_status, end_time = self.cg_fio_io_read(write_client, mnt_pt)
+                log.info(
+                    f"{qs_member},{mnt_pt}-fio_read end_time:{end_time},fio_read status:{read_status}"
+                )
+                io_modules.update({"cg_fio_io_read": read_status})
+                log.info(f"io_modules:{io_modules}")
+                fio_status = self._safe_validate(
+                    write_client, qs_member, io_modules, "read", end_time, qs_members
+                )
+                log.info(
+                    f"cg_fio_io_read, read_status:{read_status},read_io_validate_status : {fio_status}"
+                )
+                io_modules.clear()
+            """
+            fio_status = 0
+            sf_status = 0
+            if lc_status == 0 and fio_status == 0:
+                read_status, end_time = self.cg_smallfile_io_read(write_client, mnt_pt)
+                log.info(
+                    f"{qs_member},{mnt_pt}-smallfile read end_time:{end_time},smallfile read status:{read_status}"
+                )
+                io_modules.update({"cg_smallfile_io_read": read_status})
+                log.info(f"io_modules:{io_modules}")
+                sf_status = self._safe_validate(
+                    write_client,
+                    qs_member,
+                    io_modules,
+                    "read",
+                    end_time,
+                    qs_members,
+                    fs_name=fs_name,
+                    client_name=write_client.node.hostname,
+                )
+                log.info(
+                    f"cg_smallfile_io_read, read_status:{read_status},read_io_validate_status : {sf_status}"
+                )
+                io_modules.clear()
 
-        log.info(
-            f"cg_read_io_subvol {qs_member} read_proc_check_status before update : {read_proc_check_status.value}"
-        )
-        if lc_status == 1 or fio_status == 1 or sf_status == 1:
+            log.info(
+                f"cg_read_io_subvol {qs_member} read_proc_check_status "
+                f"before update : {read_proc_check_status.value}"
+            )
+            if lc_status == 1 or fio_status == 1 or sf_status == 1:
+                read_proc_check_status.value = 1
+            else:
+                read_proc_check_status.value = 0
+
+            log.info(
+                f"cg_read_io_subvol {qs_member} read_proc_check_status "
+                f"after update : {read_proc_check_status.value}"
+            )
+            return read_proc_check_status.value
+        except BaseException as ex:
+            log.error(f"cg_read_io_subvol raised for {qs_member} on {mnt_pt}: {ex}")
+            log.error(traceback.format_exc())
             read_proc_check_status.value = 1
-        else:
-            read_proc_check_status.value = 0
-
-        log.info(
-            f"cg_read_io_subvol {qs_member} read_proc_check_status after update : {read_proc_check_status.value}"
-        )
-        return read_proc_check_status.value
+            return 1
 
     def cg_write_io_subvol(
         self, write_proc_check_status, client, qs_member, mnt_pt, qs_members, **kwargs
@@ -428,35 +437,20 @@ class CG_snap_IO(object):
         """
 
         log.info("In cg_write_io_subvol function")
-        io_modules = {}
-        fs_name = kwargs.get("fs_name", "cephfs")
-        write_status, end_time = self.cg_dd_io_write(client, mnt_pt)
+        try:
+            io_modules = {}
+            fs_name = kwargs.get("fs_name", "cephfs")
+            dd_status = 0
+            fio_status = 0
+            sf_status = 0
+            lc_status = 0
+            crefi_status = 0
+            write_status, end_time = self.cg_dd_io_write(client, mnt_pt)
 
-        log.info(f"dd write end_time:{end_time}")
-        io_modules.update({"cg_dd_io_write": write_status})
-        log.info(f"io_modules:{io_modules}")
-        dd_status = self.validate_exit_status(
-            client,
-            qs_member,
-            io_modules,
-            "write",
-            end_time,
-            qs_members,
-            fs_name=fs_name,
-            client_name=client.node.hostname,
-        )
-        log.info(
-            f"cg_dd_io_write, write_status:{write_status},write_io_validate_status : {dd_status}"
-        )
-
-        if dd_status == 0:
-            io_modules.clear()
-            write_status, end_time = self.cg_fio_io_write(client, mnt_pt)
-
-            log.info(f"fio write end_time:{end_time}")
-            io_modules.update({"cg_fio_io_write": write_status})
+            log.info(f"dd write end_time:{end_time}")
+            io_modules.update({"cg_dd_io_write": write_status})
             log.info(f"io_modules:{io_modules}")
-            fio_status = self.validate_exit_status(
+            dd_status = self._safe_validate(
                 client,
                 qs_member,
                 io_modules,
@@ -467,87 +461,133 @@ class CG_snap_IO(object):
                 client_name=client.node.hostname,
             )
             log.info(
-                f"cg_fio_io_write, write_status:{write_status},write_io_validate_status : {fio_status}"
+                f"cg_dd_io_write, write_status:{write_status},write_io_validate_status : {dd_status}"
             )
-        if dd_status == 0 and fio_status == 0:
-            io_modules.clear()
-            write_status, end_time = self.cg_smallfile_io_write(client, mnt_pt)
 
-            log.info(f"smallfile write end_time:{end_time}")
-            io_modules.update({"cg_smallfile_io_write": write_status})
-            log.info(f"io_modules:{io_modules}")
-            sf_status = self.validate_exit_status(
-                client,
-                qs_member,
-                io_modules,
-                "write",
-                end_time,
-                qs_members,
-                fs_name=fs_name,
-                client_name=client.node.hostname,
-            )
+            if dd_status == 0:
+                io_modules.clear()
+                write_status, end_time = self.cg_fio_io_write(client, mnt_pt)
+
+                log.info(f"fio write end_time:{end_time}")
+                io_modules.update({"cg_fio_io_write": write_status})
+                log.info(f"io_modules:{io_modules}")
+                fio_status = self._safe_validate(
+                    client,
+                    qs_member,
+                    io_modules,
+                    "write",
+                    end_time,
+                    qs_members,
+                    fs_name=fs_name,
+                    client_name=client.node.hostname,
+                )
+                log.info(
+                    f"cg_fio_io_write, write_status:{write_status},write_io_validate_status : {fio_status}"
+                )
+            if dd_status == 0 and fio_status == 0:
+                io_modules.clear()
+                write_status, end_time = self.cg_smallfile_io_write(client, mnt_pt)
+
+                log.info(f"smallfile write end_time:{end_time}")
+                io_modules.update({"cg_smallfile_io_write": write_status})
+                log.info(f"io_modules:{io_modules}")
+                sf_status = self._safe_validate(
+                    client,
+                    qs_member,
+                    io_modules,
+                    "write",
+                    end_time,
+                    qs_members,
+                    fs_name=fs_name,
+                    client_name=client.node.hostname,
+                )
+                log.info(
+                    f"cg_smallfile_io_write, write_status:{write_status},write_io_validate_status : {sf_status}"
+                )
+            if dd_status == 0 and fio_status == 0 and sf_status == 0:
+                io_modules.clear()
+                write_status, end_time = self.cg_linux_cmds_write(client, mnt_pt)
+
+                log.info(f"linux_cmds write end_time:{end_time}")
+                io_modules.update({"cg_linux_cmds_write": write_status})
+                log.info(f"io_modules:{io_modules}")
+                lc_status = self._safe_validate(
+                    client,
+                    qs_member,
+                    io_modules,
+                    "write",
+                    end_time,
+                    qs_members,
+                    fs_name=fs_name,
+                    client_name=client.node.hostname,
+                )
+                log.info(
+                    f"cg_linux_cmds_write, write_status:{write_status},write_io_validate_status : {lc_status}"
+                )
+            if dd_status == 0 and fio_status == 0 and sf_status == 0 and lc_status == 0:
+                io_modules.clear()
+                write_status, end_time = self.cg_crefi_io(client, mnt_pt)
+
+                log.info(f"crefi write end_time:{end_time}")
+                io_modules.update({"cg_crefi_io": write_status})
+                log.info(f"io_modules:{io_modules}")
+                crefi_status = self._safe_validate(
+                    client,
+                    qs_member,
+                    io_modules,
+                    "write",
+                    end_time,
+                    qs_members,
+                    fs_name=fs_name,
+                    client_name=client.node.hostname,
+                )
+                log.info(
+                    f"cg_crefi_io, write_status:{write_status},write_io_validate_status : {crefi_status}"
+                )
+
             log.info(
-                f"cg_smallfile_io_write, write_status:{write_status},write_io_validate_status : {sf_status}"
+                f"cg_write_io_subvol {qs_member} write_proc_check_status "
+                f"before update : {write_proc_check_status.value}"
             )
-        if dd_status == 0 and fio_status == 0 and sf_status == 0:
-            io_modules.clear()
-            write_status, end_time = self.cg_linux_cmds_write(client, mnt_pt)
+            if (
+                dd_status == 1
+                or fio_status == 1
+                or sf_status == 1
+                or lc_status == 1
+                or crefi_status == 1
+            ):
+                write_proc_check_status.value = 1
+            else:
+                write_proc_check_status.value = 0
 
-            log.info(f"linux_cmds write end_time:{end_time}")
-            io_modules.update({"cg_linux_cmds_write": write_status})
-            log.info(f"io_modules:{io_modules}")
-            lc_status = self.validate_exit_status(
-                client,
-                qs_member,
-                io_modules,
-                "write",
-                end_time,
-                qs_members,
-                fs_name=fs_name,
-                client_name=client.node.hostname,
-            )
             log.info(
-                f"cg_linux_cmds_write, write_status:{write_status},write_io_validate_status : {lc_status}"
+                f"cg_write_io_subvol {qs_member} write_proc_check_status "
+                f"after update : {write_proc_check_status.value}"
             )
-        if dd_status == 0 and fio_status == 0 and sf_status == 0 and lc_status == 0:
-            io_modules.clear()
-            write_status, end_time = self.cg_crefi_io(client, mnt_pt)
-
-            log.info(f"crefi write end_time:{end_time}")
-            io_modules.update({"cg_crefi_io": write_status})
-            log.info(f"io_modules:{io_modules}")
-            crefi_status = self.validate_exit_status(
-                client,
-                qs_member,
-                io_modules,
-                "write",
-                end_time,
-                qs_members,
-                fs_name=fs_name,
-                client_name=client.node.hostname,
-            )
-            log.info(
-                f"cg_crefi_io, write_status:{write_status},write_io_validate_status : {crefi_status}"
-            )
-
-        log.info(
-            f"cg_write_io_subvol {qs_member} write_proc_check_status before update : {write_proc_check_status.value}"
-        )
-        if (
-            dd_status == 1
-            or fio_status == 1
-            or sf_status == 1
-            or lc_status == 1
-            or crefi_status == 1
-        ):
+            return write_proc_check_status.value
+        except BaseException as ex:
+            log.error(f"cg_write_io_subvol raised for {qs_member} on {mnt_pt}: {ex}")
+            log.error(traceback.format_exc())
             write_proc_check_status.value = 1
-        else:
-            write_proc_check_status.value = 0
+            return 1
 
-        log.info(
-            f"cg_write_io_subvol {qs_member} write_proc_check_status after update : {write_proc_check_status.value}"
-        )
-        return write_proc_check_status.value
+    def _safe_validate(
+        self, client, qs_member, io_modules, io_type, end_time, qs_members, **kwargs
+    ):
+        """Run validate_exit_status; treat unexpected raises as failure (status 1)."""
+        try:
+            return self.validate_exit_status(
+                client,
+                qs_member,
+                io_modules,
+                io_type,
+                end_time,
+                qs_members,
+                **kwargs,
+            )
+        except BaseException as ex:
+            log.error(f"validate_exit_status raised for {qs_member}: {ex}")
+            return 1
 
     def validate_exit_status(
         self, client, qs_member, io_modules, io_type, end_time, qs_members, **kwargs
@@ -1309,35 +1349,25 @@ class CG_snap_IO(object):
 
         try:
             dir_path = f"{mnt_pt}/cg_io/dd_dir"
-            end_time = datetime.datetime.now() + datetime.timedelta(seconds=300)
-            # Write-side linux_cmds create/remove these; do not read them (ENOENT race).
-            transient_markers = (
-                "_copy",
-                "_renamed",
-                ".tar",
-                "testdir_",
-                "new_testdir_",
-            )
-
-            def _is_stable_read_target(name):
-                if not name or "dir" in name:
-                    return False
-                return not any(m in name for m in transient_markers)
-
+            # Write-side linux_cmds create/remove *_copy* / *dir* names; do not read them.
+            deadline = datetime.datetime.now() + datetime.timedelta(seconds=300)
             file_name = None
             last_listing = None
             last_candidates = None
-            while datetime.datetime.now() < end_time and file_name is None:
+            while datetime.datetime.now() < deadline and file_name is None:
                 try:
                     out, _ = client.exec_command(
-                        sudo=True, cmd=f"ls {dir_path}", timeout=15
+                        sudo=True, cmd=f"ls '{dir_path}'", timeout=15
                     )
                     log.info(f"linux_cmds {io_type} cmd op : {out}")
                     files = [f for f in out.strip().split() if f]
                     last_listing = files
                     if not files:
                         raise Exception(f"No files listed under {dir_path}")
-                    candidates = [f for f in files if _is_stable_read_target(f)]
+                    # Stable base: exclude write-transient *_copy* and dir names.
+                    candidates = [
+                        f for f in files if "dir" not in f and "_copy" not in f
+                    ]
                     last_candidates = candidates
                     if not candidates:
                         log.info(
@@ -1351,7 +1381,7 @@ class CG_snap_IO(object):
                         try:
                             client.exec_command(
                                 sudo=True,
-                                cmd=f"ls {dir_path}/{candidate}",
+                                cmd=f"ls '{dir_path}/{candidate}'",
                                 timeout=15,
                             )
                             file_name = candidate
@@ -1361,6 +1391,10 @@ class CG_snap_IO(object):
                             )
                             break
                         except BaseException as ex:
+                            if "Timeout opening channel" in str(ex) or isinstance(
+                                ex, EOFError
+                            ):
+                                raise
                             log.info(
                                 f"linux_cmds {io_type}: candidate "
                                 f"{dir_path}/{candidate} not usable: {ex}"
@@ -1372,6 +1406,8 @@ class CG_snap_IO(object):
                         )
                         time.sleep(5)
                 except BaseException as ex:
+                    if "Timeout opening channel" in str(ex) or isinstance(ex, EOFError):
+                        raise
                     log.info(
                         f"linux_cmds {io_type}: listing/select retry under "
                         f"{dir_path}: {ex}"
@@ -1381,37 +1417,31 @@ class CG_snap_IO(object):
             if file_name is None:
                 # No stable base file after retries — fail (do not soft-pass emptiness).
                 end_time = time.time()
+                reason = (
+                    "ls never succeeded (infra?)"
+                    if last_listing is None
+                    else "no stable candidate"
+                )
                 log.error(
-                    f"linux_cmds {io_type} found no stable file under {dir_path} "
-                    f"within 300s; last_listing={last_listing}, "
-                    f"last_candidates={last_candidates}; failing "
-                    f"(end_time - {end_time})"
+                    f"linux_cmds {io_type}: {reason} under {dir_path} within 300s; "
+                    f"last_listing={last_listing}, last_candidates={last_candidates}; "
+                    f"failing (end_time - {end_time})"
                 )
                 return (1, end_time)
 
             client_name = client.node.hostname
             client_name_1 = f"{client_name[0: -1]}"
             read_cmd_dict = {
-                "grep": f"grep -m 2 -H {client_name_1} {dir_path}/{file_name}",
-                "cat": f"touch /tmp/cg_dd_io_cmds.log;cat {dir_path}/{file_name} > /tmp/cg_dd_io_cmds.log",
-                "getfacl": f"getfacl {dir_path}/{file_name}",
-                "dir": f"dir {dir_path}",
+                "grep": f"grep -m 2 -H {client_name_1} '{dir_path}/{file_name}'",
+                "cat": (
+                    f"touch /tmp/cg_dd_io_cmds.log;"
+                    f"cat '{dir_path}/{file_name}' > /tmp/cg_dd_io_cmds.log"
+                ),
+                "getfacl": f"getfacl '{dir_path}/{file_name}'",
+                "dir": f"dir '{dir_path}'",
                 "ls -l": f"ls -l {mnt_pt}/cg_io/*",
             }
             for cmd in read_cmd_dict:
-                # Chosen name is a stable base; if it vanishes, keep FAIL (product signal).
-                if cmd in ("grep", "cat", "getfacl"):
-                    try:
-                        client.exec_command(
-                            sudo=True, cmd=f"ls {dir_path}/{file_name}", timeout=15
-                        )
-                    except BaseException as ex:
-                        log.error(
-                            f"linux_cmds {io_type}: stable file "
-                            f"{dir_path}/{file_name} gone before {cmd} on "
-                            f"{mnt_pt}: {ex}"
-                        )
-                        raise
                 log.info(
                     f"linux_cmds {io_type} cmd to run on {mnt_pt}: {read_cmd_dict[cmd]}"
                 )
@@ -1440,7 +1470,7 @@ class CG_snap_IO(object):
                 log.error(
                     f"linux_cmds {io_type} timedout after 30secs on {mnt_pt},end_time - {end_time} : {ex}"
                 )
-            elif "Timeout opening channel" in str(ex):
+            elif "Timeout opening channel" in str(ex) or isinstance(ex, EOFError):
                 log.info(
                     f"linux_cmds {io_type} returns infra error on {mnt_pt},end_time - {end_time} : {ex}"
                 )
