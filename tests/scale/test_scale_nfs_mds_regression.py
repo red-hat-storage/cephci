@@ -500,40 +500,119 @@ def run(ceph_cluster, **kw):
         return 0
 
     def bug_cephfs_snap_still_readable():
-        """After snap rm, kernel CephFS must not still read snap content."""
+        """After snap rm, CephFS must not still list/read snap content (kernel + fuse)."""
+        ensure_pkgs()
+        client_run("dnf -y install ceph-fuse 2>/dev/null || true", timeout=600)
         sv = uniq("snfs-read")
         snap = "r1"
         path = create_subvol(sv)
-        kroot = f"/mnt/{sv}-kern"
-        try:
-            secret = ceph("auth", "get-key", "client.admin").strip()
-            mons = ",".join(n.ip_address for n in ceph_cluster.get_nodes(role="mon")[:3])
-            client_run(f"mkdir -p {shlex.quote(kroot)}")
-            client_run(f"umount -f {shlex.quote(kroot)}", check=False)
+        secret = ceph("auth", "get-key", "client.admin").strip()
+        mons = ",".join(n.ip_address for n in ceph_cluster.get_nodes(role="mon")[:3])
+        kern = f"/mnt/{sv}-kern"
+        fuse = f"/mnt/{sv}-fuse"
+        # Immediate check, then again after short window (default 5s).
+        stale_window = int(cfg.get("stale_window", 5))
+        failures = []
+
+        def mount_kernel(mnt):
+            client_run(f"mkdir -p {shlex.quote(mnt)}")
+            client_run(f"umount -f {shlex.quote(mnt)}", check=False)
             client_run(
-                f"mount -t ceph {shlex.quote(mons + ':' + path)} {shlex.quote(kroot)} "
+                f"mount -t ceph {shlex.quote(mons + ':' + path)} {shlex.quote(mnt)} "
                 f"-o name=admin,secret={shlex.quote(secret)}"
             )
-            client_run(f"echo STILL > {shlex.quote(kroot + '/x.txt')}")
-            ceph("fs", "subvolume", "snapshot", "create", fs, sv, snap)
-            time.sleep(1)
-            snaps = client_run(f"ls {shlex.quote(kroot + '/.snap')}").split()
-            sname = [s for s in snaps if "r1" in s][0]
-            ceph("fs", "subvolume", "snapshot", "rm", fs, sv, snap)
-            time.sleep(int(cfg.get("stale_window", 15)))
-            listing = client_run(f"ls {shlex.quote(kroot + '/.snap')}", check=False)
-            read_out = client_run(
-                f"cat {shlex.quote(kroot + '/.snap/' + sname + '/x.txt')}",
+
+        def try_mount_fuse(mnt):
+            client_run(f"mkdir -p {shlex.quote(mnt)}")
+            client_run(f"umount -f {shlex.quote(mnt)}", check=False)
+            # Drop minimal conf on client (scale clients often lack /etc/ceph).
+            conf = (
+                "[global]\\n"
+                f"mon host = {mons}\\n"
+                "[client.admin]\\n"
+                f"key = {secret}\\n"
+            )
+            client_run(
+                "mkdir -p /etc/ceph; "
+                f"printf '%b' {shlex.quote(conf)} > /etc/ceph/ceph.conf"
+            )
+            client_run(
+                f"ceph-fuse -n client.admin -c /etc/ceph/ceph.conf "
+                f"-r {shlex.quote(path)} {shlex.quote(mnt)} 2>&1",
                 check=False,
             )
-            if "STILL" in read_out or (sname in listing.split() and "No such" not in read_out):
+            mounted = client_run(
+                f"mountpoint -q {shlex.quote(mnt)} && echo YES || echo NO",
+                check=False,
+            )
+            return "YES" in mounted
+
+        def check_stale(kind, mnt, sname):
+            for wait in (0, stale_window):
+                if wait:
+                    time.sleep(wait)
+                listing = client_run(f"ls {shlex.quote(mnt + '/.snap')}", check=False)
+                read_out = client_run(
+                    f"cat {shlex.quote(mnt + '/.snap/' + sname + '/x.txt')}",
+                    check=False,
+                )
+                stale_read = "STILL" in read_out
+                listed = sname in listing.split()
+                enoent = ("No such file" in read_out) or (
+                    "No such file or directory" in read_out
+                )
+                if stale_read or (listed and not enoent):
+                    failures.append(
+                        f"{kind}@t+{wait}s listing={listing!r} read={read_out!r}"
+                    )
+                    return
+
+        try:
+            mount_kernel(kern)
+            client_run(f"printf STILL > {shlex.quote(kern + '/x.txt')}")
+            ceph("fs", "subvolume", "snapshot", "create", fs, sv, snap)
+            time.sleep(1)
+
+            snaps = client_run(f"ls {shlex.quote(kern + '/.snap')}").split()
+            matches = [s for s in snaps if "r1" in s]
+            assert matches, f"kernel: snap r1 not listed before delete: {snaps}"
+            sname = matches[0]
+            baseline = client_run(
+                f"cat {shlex.quote(kern + '/.snap/' + sname + '/x.txt')}",
+                check=False,
+            )
+            assert "STILL" in baseline, f"kernel baseline snap read failed: {baseline!r}"
+            LOG.info("kernel: primed snap read via %s -> STILL", sname)
+
+            fuse_ok = try_mount_fuse(fuse)
+            if fuse_ok:
+                fbase = client_run(
+                    f"cat {shlex.quote(fuse + '/.snap/' + sname + '/x.txt')}",
+                    check=False,
+                )
+                assert "STILL" in fbase, f"fuse baseline snap read failed: {fbase!r}"
+                LOG.info("fuse: primed snap read via %s -> STILL", sname)
+            else:
+                LOG.warning("fuse mount unavailable; kernel-only still-readable check")
+
+            ceph("fs", "subvolume", "snapshot", "rm", fs, sv, snap)
+            check_stale("kernel", kern, sname)
+            if fuse_ok:
+                check_stale("fuse", fuse, sname)
+
+            if failures:
                 raise AssertionError(
-                    "BUG-snap-delete-still-readable: snap content still reachable after rm: "
-                    f"listing={listing!r} read={read_out!r}"
+                    "BUG-snap-delete-still-readable: snap content/name still reachable "
+                    "after rm: " + " | ".join(failures)
                 )
             LOG.info("bug_cephfs_snap_still_readable: snap gone after rm")
         finally:
-            client_run(f"umount -f {shlex.quote(kroot)}", check=False)
+            client_run(f"umount -f {shlex.quote(kern)}", check=False)
+            client_run(f"umount -f {shlex.quote(fuse)}", check=False)
+            try:
+                ceph("fs", "subvolume", "snapshot", "rm", fs, sv, snap)
+            except Exception:
+                pass
             rm_subvol(sv)
         return 0
 
@@ -547,32 +626,61 @@ def run(ceph_cluster, **kw):
         path = create_subvol(sv)
         try:
             export_create(pseudo, path)
+            # Default sharecache mount (do not use nosharecache) — matches lab repro.
             mount_export(pseudo, mnt)
-            client_run(f"echo GEN-A > {shlex.quote(mnt + '/g.txt')}")
+            client_run(f"printf GEN-A > {shlex.quote(mnt + '/g.txt')}")
             ceph("fs", "subvolume", "snapshot", "create", fs, sv, snap)
             time.sleep(1)
-            client_run(f"echo GEN-B > {shlex.quote(mnt + '/g.txt')}")
+
+            snaps = client_run(f"ls {shlex.quote(mnt + '/.snap')}").split()
+            matches = [s for s in snaps if "same" in s]
+            assert matches, f"snap 'same' not listed before delete: {snaps}"
+            sname_old = matches[-1]
+            # Prime NFS client cache with generation A (required to hit wrong-gen).
+            before = client_run(
+                f"cat {shlex.quote(mnt + '/.snap/' + sname_old + '/g.txt')}",
+                check=False,
+            )
+            assert "GEN-A" in before, f"failed to prime GEN-A from snap: {before!r}"
+            LOG.info("primed NFS snap cache via %s -> GEN-A", sname_old)
+
+            client_run(f"printf GEN-B > {shlex.quote(mnt + '/g.txt')}")
             ceph("fs", "subvolume", "snapshot", "rm", fs, sv, snap)
             time.sleep(2)
             ceph("fs", "subvolume", "snapshot", "create", fs, sv, snap)
             time.sleep(2)
-            # list snap dir and read without remount
-            snaps = client_run(f"ls {shlex.quote(mnt + '/.snap')}").split()
-            sname = [s for s in snaps if "same" in s][-1]
-            body = client_run(
-                f"cat {shlex.quote(mnt + '/.snap/' + sname + '/g.txt')}",
+
+            # Same NFS mount — no remount. Probe old name and current listing.
+            snaps2 = client_run(f"ls {shlex.quote(mnt + '/.snap')}", check=False).split()
+            bodies = {}
+            # Old cached/path name first (lab: wrong gen often on existing FH/name).
+            bodies[sname_old] = client_run(
+                f"cat {shlex.quote(mnt + '/.snap/' + sname_old + '/g.txt')}",
                 check=False,
             )
-            if "GEN-A" in body and "GEN-B" not in body:
+            for s in [x for x in snaps2 if "same" in x]:
+                bodies[s] = client_run(
+                    f"cat {shlex.quote(mnt + '/.snap/' + s + '/g.txt')}",
+                    check=False,
+                )
+
+            wrong = {
+                name: body
+                for name, body in bodies.items()
+                if "GEN-A" in body and "GEN-B" not in body
+            }
+            if wrong:
                 raise AssertionError(
                     "BUG-nfs-same-name-snap-wrong-generation: existing NFS mount served "
-                    f"GEN-A after recreate; body={body!r}"
+                    f"GEN-A after recreate; bodies={bodies!r}"
                 )
-            if "GEN-B" not in body:
+
+            any_b = any("GEN-B" in body for body in bodies.values())
+            if not any_b:
                 raise AssertionError(
-                    f"could not read GEN-B from recreated snap: {body!r}"
+                    f"could not read GEN-B from recreated snap; bodies={bodies!r}"
                 )
-            LOG.info("bug_nfs_snap_wrong_gen: saw GEN-B on existing mount")
+            LOG.info("bug_nfs_snap_wrong_gen: saw GEN-B on existing mount; bodies=%s", bodies)
         finally:
             umount(mnt)
             export_rm(pseudo)

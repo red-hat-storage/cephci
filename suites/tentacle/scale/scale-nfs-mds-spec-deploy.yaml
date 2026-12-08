@@ -1262,7 +1262,7 @@ tests:
     config:
       case: bug_cephfs_snap_still_readable
       filesystem: densityfs
-      stale_window: 15
+      stale_window: 5
 - test:
     name: "BUG NFS same-name snap wrong generation"
     desc: "BUG-nfs-same-name-snap-wrong-generation — existing mount must see new gen"
