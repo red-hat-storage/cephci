@@ -367,7 +367,7 @@ tests:
       desc: test_sse_kms_per_object_with_versioning
       module: sanity_rgw_multisite.py
       name: test_sse_kms_per_object_with_versioning
-      polarion-id: CEPH-83574038
+      polarion-id: CEPH-83574038, CEPH-83574036, CEPH-83574616
   - test:
       clusters:
         ceph-pri:
@@ -408,7 +408,7 @@ tests:
       desc: test_sse_s3_per_bucket_encryption_version_enabled
       module: sanity_rgw.py
       name: sse-s3 per bucket encryption test on a versiond bucket
-      polarion-id: CEPH-83574619 # CEPH-83575150
+      polarion-id: CEPH-83574619, CEPH-83574036 # CEPH-83575150
   - test:
       clusters:
         ceph-pri:

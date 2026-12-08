@@ -344,7 +344,7 @@ tests:
   - test:
       name: delete versioned objects on primary
       desc: test versioning objects delete on primary
-      polarion-id: CEPH-14262
+      polarion-id: CEPH-14262, CEPH-9191
       module: sanity_rgw_multisite.py
       clusters:
         ceph-pri:
@@ -354,7 +354,7 @@ tests:
   - test:
       name: delete versioned objects on secondary
       desc: test versioning objects delete on secondary
-      polarion-id: CEPH-14262
+      polarion-id: CEPH-14262, CEPH-9191
       module: sanity_rgw_multisite.py
       clusters:
         ceph-sec:

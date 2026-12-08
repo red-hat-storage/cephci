@@ -157,7 +157,7 @@ tests:
   - test:
       name: Test NFS cluster and export create
       desc: Test NFS cluster and export create
-      polarion-id: CEPH-83574597
+      polarion-id: CEPH-83574597, CEPH-10882
       module: sanity_rgw.py
       config:
         run-on-rgw: true

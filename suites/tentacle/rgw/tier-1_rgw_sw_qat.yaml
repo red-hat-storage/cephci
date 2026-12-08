@@ -167,7 +167,7 @@ tests:
       desc: test_sse_s3_per_object_encryption
       module: sanity_rgw.py
       name: sse-s3 per object encryption test on a regular bucket
-      polarion-id: CEPH-83574040
+      polarion-id: CEPH-83574040, CEPH-83574036
 
   - test:
       name: Test create existing bucket with rgw_bucket_eexist_override set through AWS

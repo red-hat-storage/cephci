@@ -394,7 +394,7 @@ tests:
   - test:
       name: Swift bulk delete operation
       desc: Swift bulk delete operation
-      polarion-id: CEPH-9753
+      polarion-id: CEPH-9753, CEPH-9754
       module: sanity_rgw.py
       config:
         script-name: test_swift_bulk_delete.py
@@ -459,7 +459,7 @@ tests:
   - test:
       name: Test suspension of versioning
       desc: test_versioning_suspend
-      polarion-id: CEPH-14263
+      polarion-id: CEPH-14263, CEPH-9192
       module: sanity_rgw.py
       config:
         script-name: test_versioning_with_objects.py
@@ -468,7 +468,7 @@ tests:
   - test:
       name: Test overwrite by another user of versioned objects
       desc: check to test to overwrite objects suspend from another user
-      polarion-id: CEPH-9199
+      polarion-id: CEPH-9199, CEPH-9192
       module: sanity_rgw.py
       config:
         script-name: test_versioning_with_objects.py
@@ -486,7 +486,7 @@ tests:
   - test:
       name: Test deleting the current version of the object
       desc: Deleting the current version of the object
-      polarion-id: CEPH-10647
+      polarion-id: CEPH-10647, CEPH-9198
       module: sanity_rgw.py
       config:
         script-name: test_versioning_with_objects.py
@@ -642,7 +642,7 @@ tests:
   - test:
       name: Modify lifecycle configuration on a given bucket
       desc: Modify lifecycle configuration on a given bucket
-      polarion-id: CEPH-11120
+      polarion-id: CEPH-11120, CEPH-11200
       module: sanity_rgw.py
       config:
         script-name: test_bucket_lifecycle_config_ops.py
@@ -652,7 +652,7 @@ tests:
   - test:
       name: bucket request payer
       desc: Basic test for bucket request payer
-      polarion-id: CEPH-10344 # also applies to CEPH-10346 and CEPH-10351
+      polarion-id: CEPH-10344, CEPH-10350 # also applies to CEPH-10346 and CEPH-10351
       module: sanity_rgw.py
       config:
         script-name: test_bucket_request_payer.py
@@ -663,7 +663,7 @@ tests:
   - test:
       name: Basic ACLs Test
       desc: Test basic acls
-      polarion-id: CEPH-14239
+      polarion-id: CEPH-14239, CEPH-10486
       module: sanity_rgw.py
       config:
         test-version: v1
@@ -708,7 +708,7 @@ tests:
   - test:
       name: multipart upload cancel reupload
       desc: Test multipart upload->cancel->reupload
-      polarion-id: CEPH-14266
+      polarion-id: CEPH-14266, CEPH-9802
       module: sanity_rgw.py
       config:
         test-version: v1
@@ -927,7 +927,7 @@ tests:
   - test:
       name: Basic ACLs Test
       desc: Test basic acls
-      polarion-id: CEPH-14238 # also applies to CEPH-14239
+      polarion-id: CEPH-14238, CEPH-10486 # also applies to CEPH-14239
       module: sanity_rgw.py
       config:
         test-version: v1
@@ -949,7 +949,7 @@ tests:
   - test:
       name: Manual Resharding tests
       desc: Resharding test - manual
-      polarion-id: CEPH-83571740
+      polarion-id: CEPH-83571740, CEPH-83571799
       module: sanity_rgw.py
       config:
         script-name: test_dynamic_bucket_resharding.py
@@ -1696,7 +1696,7 @@ tests:
       desc: test_sse_s3_per_object_encryption
       module: sanity_rgw.py
       name: sse-s3 per object encryption test on a regular bucket
-      polarion-id: CEPH-83574040
+      polarion-id: CEPH-83574040, CEPH-83574036
 
   - test:
       abort-on-fail: true

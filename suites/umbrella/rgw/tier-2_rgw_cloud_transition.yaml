@@ -166,7 +166,7 @@ tests:
       desc: test clould transition basic workflow
       module: sanity_rgw.py
       name: Test cloud transition retain headobject
-      polarion-id: CEPH-83575276
+      polarion-id: CEPH-83575276, CEPH-83575282
 
   - test:
       abort-on-fail: true
@@ -191,7 +191,7 @@ tests:
       desc: test clould transition basic workflow
       module: sanity_rgw.py
       name: Test cloud transition no retain headobject
-      polarion-id: CEPH-83575278
+      polarion-id: CEPH-83575278, CEPH-83575282
 
   - test:
       clusters:

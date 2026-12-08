@@ -112,7 +112,7 @@ tests:
       desc: test to create "M" no of buckets and "N" no of objects with delete
       module: sanity_rgw.py
       name: Test delete using M buckets with N objects
-      polarion-id: CEPH-14237
+      polarion-id: CEPH-14237, CEPH-83575119
 
   - test:
       config:
@@ -126,7 +126,7 @@ tests:
   - test:
       name: enable bucket versioning
       desc: Basic versioning test, also called as test to enable bucket versioning
-      polarion-id: CEPH-14261 # also applies to CEPH-9222 and CEPH-10652
+      polarion-id: CEPH-14261, CEPH-9352, CEPH-9180 # also applies to CEPH-9222 and CEPH-10652
       module: sanity_rgw.py
       config:
         script-name: test_versioning_with_objects.py

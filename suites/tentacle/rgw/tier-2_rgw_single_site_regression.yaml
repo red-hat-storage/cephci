@@ -175,7 +175,7 @@ tests:
   - test:
       name: Test rgw bucket quota conflict using CURL
       desc: Test rgw bucket quota conflict using CURL
-      polarion-id: CEPH-83575572
+      polarion-id: CEPH-83581391
       module: sanity_rgw.py
       config:
         script-name: ../curl/test_quota_using_curl.py

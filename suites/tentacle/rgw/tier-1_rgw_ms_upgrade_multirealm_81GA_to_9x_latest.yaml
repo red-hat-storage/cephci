@@ -456,4 +456,4 @@ tests:
       desc: test object expiration with swift
       module: sanity_rgw_multisite.py
       name: swift object expiration post upgrade
-      polarion-id: CEPH-9718
+      polarion-id: CEPH-9718, CEPH-9721, CEPH-9720

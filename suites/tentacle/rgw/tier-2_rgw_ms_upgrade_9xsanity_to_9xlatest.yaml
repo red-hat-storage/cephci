@@ -299,13 +299,25 @@ tests:
   - test:
       name: versioning objects enable pre upgrade
       desc: test_versioning_objects_enable on primary pre upgrade
-      polarion-id: CEPH-14261
+      polarion-id: CEPH-14261, CEPH-9352, CEPH-9180
       module: sanity_rgw_multisite.py
       clusters:
         ceph-pri:
           config:
             script-name: test_versioning_with_objects.py
             config-file-name: test_versioning_objects_enable.yaml
+            verify-io-on-site: ["ceph-sec"]
+
+  - test:
+      name: change datalog type to fifo before upgrade
+      desc: change datalog type to fifo before upgrade
+      polarion-id: CEPH-83573697
+      module: sanity_rgw_multisite.py
+      clusters:
+        ceph-pri:
+          config:
+            script-name: test_data_omap_offload.py
+            config-file-name: test_data_omap_offload_change_datatype_fifo.yaml
             verify-io-on-site: ["ceph-sec"]
 
   # Performing cluster upgrade
@@ -345,13 +357,25 @@ tests:
   - test:
       name: versioning objects enable post upgrade
       desc: test_versioning_objects_enable on primary post upgrade
-      polarion-id: CEPH-14261
+      polarion-id: CEPH-14261, CEPH-9352, CEPH-9180
       module: sanity_rgw_multisite.py
       clusters:
         ceph-pri:
           config:
             script-name: test_versioning_with_objects.py
             config-file-name: test_versioning_objects_enable.yaml
+            verify-io-on-site: ["ceph-sec"]
+
+  - test:
+      name: verify datalog type is fifo after upgrade
+      desc: verify datalog type is fifo after upgrade
+      polarion-id: CEPH-83573697
+      module: sanity_rgw_multisite.py
+      clusters:
+        ceph-pri:
+          config:
+            script-name: test_data_omap_offload.py
+            config-file-name: test_data_omap_offload_change_datatype_fifo.yaml
             verify-io-on-site: ["ceph-sec"]
 
   - test:

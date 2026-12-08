@@ -17,7 +17,7 @@ tests:
   - test:
       name: enable bucket versioning
       desc: Basic versioning test, also called as test to enable bucket versioning
-      polarion-id: CEPH-14261 # also applies to CEPH-9222 and CEPH-10652
+      polarion-id: CEPH-14261, CEPH-9352, CEPH-9180 # also applies to CEPH-9222 and CEPH-10652
       module: sanity_rgw.py
       config:
         script-name: test_versioning_with_objects.py

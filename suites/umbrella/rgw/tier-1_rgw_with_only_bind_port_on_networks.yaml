@@ -111,4 +111,4 @@ tests:
       desc: test to create "M" no of buckets and "N" no of objects with delete
       module: sanity_rgw.py
       name: Test delete using M buckets with N objects
-      polarion-id: CEPH-14237
+      polarion-id: CEPH-14237, CEPH-83575119
