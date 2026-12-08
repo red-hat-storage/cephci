@@ -15,7 +15,6 @@ from tests.cephfs.cephfs_recovery.data_scan_progress_common import (
     create_populated_fs,
     fail_fs,
     prepare_client,
-    set_joinable,
 )
 from tests.cephfs.lib import cephfs_progress_utils as progress_utils
 from utility.log import Log
@@ -151,13 +150,14 @@ def _tc_pool_unavailable_no_false_100(client, recovery, common, fs_name, data_po
 
 def run(ceph_cluster, **kw):
     fs_util = client = None
-    ctx = None
+    created = []  # (fs_name, mount_dir) — always deleted in finally
     try:
         fs_util, recovery, common, client, config = prepare_client(ceph_cluster, kw)
         if "num_files" not in config:
             config = dict(config)
             config["num_files"] = 5000
         ctx = create_populated_fs(fs_util, common, client, config, prefix="ds_fault")
+        created.append((ctx["fs_name"], ctx.get("mount_dir")))
         fail_fs(client, ctx["fs_name"])
 
         errors = []
@@ -173,10 +173,6 @@ def run(ceph_cluster, **kw):
             if err:
                 errors.append(err)
 
-        try:
-            set_joinable(client, ctx["fs_name"], True)
-        except Exception:
-            pass
         if errors:
             for err in errors:
                 log.error(err)
@@ -188,5 +184,6 @@ def run(ceph_cluster, **kw):
         log.error(traceback.format_exc())
         return 1
     finally:
-        if fs_util and client and ctx:
-            cleanup_fs(fs_util, client, ctx["fs_name"], ctx.get("mount_dir"))
+        if fs_util and client:
+            for fs_name, mount_dir in reversed(created):
+                cleanup_fs(fs_util, client, fs_name, mount_dir)

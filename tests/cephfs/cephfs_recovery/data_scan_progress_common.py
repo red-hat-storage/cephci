@@ -53,7 +53,10 @@ def create_populated_fs(fs_util, common, client, config, prefix="dsprog"):
     files_per_dir = max(1, num_files // num_dirs)
 
     fs_util.create_fs(client, fs_name)
-    time.sleep(10)
+    # Dedicated MDS service must match the FS name (avoid orphan mds.* leftovers).
+    client.exec_command(sudo=True, cmd=f"ceph orch apply mds {fs_name}")
+    retry_mds = retry(CommandFailed, tries=6, delay=20)(fs_util.get_mds_status)
+    retry_mds(client, 1, vol_name=fs_name, expected_status="active")
     mount_dir = "/mnt/" + unique_name("mnt")
     retry_mount = retry(CommandFailed, tries=3, delay=20)(fs_util.fuse_mount)
     retry_mount(
@@ -111,6 +114,9 @@ def set_joinable(client, fs_name, value=True):
 
 
 def cleanup_fs(fs_util, client, fs_name, mount_dir=None):
+    """Always best-effort delete disposable FS + matching mds.<fs_name> orch service."""
+    if not fs_name:
+        return
     if mount_dir:
         client.exec_command(sudo=True, cmd=f"umount {mount_dir}", check_ec=False)
         client.exec_command(sudo=True, cmd=f"rm -rf {mount_dir}", check_ec=False)
@@ -119,6 +125,15 @@ def cleanup_fs(fs_util, client, fs_name, mount_dir=None):
     except Exception:
         pass
     try:
-        fs_util.remove_fs(client, fs_name)
+        # Best-effort even if fault paths already deleted the volume.
+        fs_util.remove_fs(client, fs_name, validate=False, check_ec=False)
+        log.info(f"removed disposable FS {fs_name}")
     except Exception as ex:
         log.warning(f"remove_fs {fs_name} failed: {ex}")
+    try:
+        client.exec_command(
+            sudo=True, cmd=f"ceph orch rm mds.{fs_name}", check_ec=False
+        )
+        log.info(f"removed orch service mds.{fs_name}")
+    except Exception as ex:
+        log.warning(f"orch rm mds.{fs_name} failed: {ex}")

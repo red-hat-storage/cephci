@@ -183,21 +183,32 @@ def _check_joinable_and_scrub(client, recovery, fs_name):
     active = _wait_active_mds(client, fs_name, timeout=300)
     if not active:
         return "no active MDS after joinable true"
-    mds_name = active[0]["name"]
+    # Prefer MDS whose name matches the FS (mds.<fs_name>); fall back to fs:rank.
+    matched = [m for m in active if m.get("name", "").startswith(fs_name)]
+    if matched:
+        mds_target = matched[0]["name"]
+    else:
+        rank = active[0].get("rank", 0)
+        mds_target = f"{fs_name}:{rank}"
+        log.warning(
+            "no active MDS named like %s; using tell target mds.%s",
+            fs_name,
+            mds_target,
+        )
     client.exec_command(
         sudo=True,
-        cmd=f"ceph tell mds.{mds_name} scrub start / recursive,repair,force",
+        cmd=f"ceph tell mds.{mds_target} scrub start / recursive,repair,force",
     )
     end = time.time() + 300
     while time.time() < end:
         out, _ = client.exec_command(
-            sudo=True, cmd=f"ceph tell mds.{mds_name} scrub status", check_ec=False
+            sudo=True, cmd=f"ceph tell mds.{mds_target} scrub status", check_ec=False
         )
         if "no active scrubs" in (out or "").lower() or "idle" in (out or "").lower():
             break
         time.sleep(5)
     dmg_out, _ = client.exec_command(
-        sudo=True, cmd=f"ceph tell mds.{mds_name} damage ls", check_ec=False
+        sudo=True, cmd=f"ceph tell mds.{mds_target} damage ls", check_ec=False
     )
     dmg_out = (dmg_out or "").strip()
     if dmg_out and dmg_out not in ("[]", "{}", "[]\n"):
@@ -212,13 +223,14 @@ def _check_joinable_and_scrub(client, recovery, fs_name):
 
 def run(ceph_cluster, **kw):
     fs_util = client = None
-    ctx = None
+    created = []  # (fs_name, mount_dir) — always deleted in finally
     try:
         fs_util, recovery, common, client, config = prepare_client(ceph_cluster, kw)
         if "num_files" not in config:
             config = dict(config)
             config["num_files"] = 4000
         ctx = create_populated_fs(fs_util, common, client, config, prefix="ds_prog")
+        created.append((ctx["fs_name"], ctx.get("mount_dir")))
         fail_fs(client, ctx["fs_name"])
 
         errors = []
@@ -226,26 +238,23 @@ def run(ceph_cluster, **kw):
 
         # multi-worker / topology on a second disposable FS (extents already used above)
         ctx2 = create_populated_fs(fs_util, common, client, config, prefix="ds_prog2")
+        created.append((ctx2["fs_name"], ctx2.get("mount_dir")))
         fail_fs(client, ctx2["fs_name"])
-        try:
-            err = _check_multi_worker(client, recovery, ctx2["fs_name"])
-            if err:
-                errors.append(err)
-            err = _check_monotonic_inodes(client, recovery, ctx2["fs_name"])
-            if err:
-                errors.append(err)
-            err = _check_alternate_pool(
-                client, recovery, ctx2["fs_name"], ctx2["data_pool"]
-            )
-            if err:
-                errors.append(err)
-            err = _check_joinable_and_scrub(client, recovery, ctx2["fs_name"])
-            if err:
-                errors.append(err)
-        finally:
-            cleanup_fs(fs_util, client, ctx2["fs_name"], ctx2.get("mount_dir"))
+        err = _check_multi_worker(client, recovery, ctx2["fs_name"])
+        if err:
+            errors.append(err)
+        err = _check_monotonic_inodes(client, recovery, ctx2["fs_name"])
+        if err:
+            errors.append(err)
+        err = _check_alternate_pool(
+            client, recovery, ctx2["fs_name"], ctx2["data_pool"]
+        )
+        if err:
+            errors.append(err)
+        err = _check_joinable_and_scrub(client, recovery, ctx2["fs_name"])
+        if err:
+            errors.append(err)
 
-        set_joinable(client, ctx["fs_name"], True)
         if errors:
             for err in errors:
                 log.error(err)
@@ -257,5 +266,6 @@ def run(ceph_cluster, **kw):
         log.error(traceback.format_exc())
         return 1
     finally:
-        if fs_util and client and ctx:
-            cleanup_fs(fs_util, client, ctx["fs_name"], ctx.get("mount_dir"))
+        if fs_util and client:
+            for fs_name, mount_dir in reversed(created):
+                cleanup_fs(fs_util, client, fs_name, mount_dir)
