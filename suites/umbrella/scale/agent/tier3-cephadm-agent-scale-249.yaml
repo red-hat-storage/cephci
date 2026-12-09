@@ -70,7 +70,8 @@ tests:
   - test:
       name: Cephadm agent burst scale TC-B1 single-burst deployment
       desc: >
-        TC-B1: add all 248 remaining hosts with ONE orch apply host spec;
+        TC-B1: add all 218 remaining CEPH hosts with ONE orch apply host
+        spec (the 30 client VMs are not cluster hosts and are never added);
         wait hosts/agents/OSDs; deploy mon+mgr (one per zone), OSD drivegroup
         and the monitoring stack. Fail here aborts the remaining TCs.
       module: cephadm_agent.test_agent_scale_burst_deploy.py
@@ -78,8 +79,11 @@ tests:
       destroy-cluster: false
       config:
         scale: &agent_burst_scale_249
-          # topology of conf/umbrella/scale/agent/249-node-agent-scale.yaml
-          expected_hosts: 249
+          # topology of conf/umbrella/scale/agent/249-node-agent-scale.yaml:
+          # 249 VMs total, of which 219 are ceph hosts (30 pure-client VMs
+          # are excluded from the host add — waiting for them in orch would
+          # hang forever)
+          expected_hosts: 219
           expected_osds: 1080
           zones: [zone-1, zone-2, zone-3]
           mon_count: 3

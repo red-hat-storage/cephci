@@ -67,7 +67,10 @@ tests:
       config:
         scale: &agent_burst_scale_414
           # topology of conf/umbrella/scale/agent/414-node-agent-scale.yaml
-          expected_hosts: 414
+          # 414 VMs total, of which 384 are ceph hosts (30 pure-client VMs
+          # are excluded from the host add — waiting for them in orch would
+          # hang forever)
+          expected_hosts: 384
           expected_osds: 2400
           zones: [zone-1, zone-2, zone-3]
           mon_count: 3
