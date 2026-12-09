@@ -1366,39 +1366,54 @@ class CephVMNodeIBM:
         if not self.node:
             return
 
+        node_name = self.node.get("name")
+        if not node_name:
+            LOG.debug(f"No node name to remove DNS records for: {self.node.get('id')}")
+            return
+
         zone_id, zone_instance_id = _resolve_dns_zone(
             self.dns_service, dns_svc_id, zone_name
         )
 
-        # Use pagination to list all resource records (iterator pattern)
-        for record in self._list_resource_records_with_pagination(
-            dns_svc_id=zone_instance_id, dns_zone_id=zone_id, limit=50
-        ):
-            if record["type"] == "A" and self.node.get("name") in record["name"]:
-                if record.get("linked_ptr_record"):
-                    LOG.info(
-                        f"Deleting PTR record {record['linked_ptr_record']['name']}"
-                    )
-                    retry_on_rate_limit(
-                        self.dns_service.delete_resource_record,
-                        instance_id=dns_svc_id,
-                        dnszone_id=zone_id,
-                        record_id=record["linked_ptr_record"]["id"],
-                    )
+        # Query this node's A record by name instead of scanning every page
+        # of the zone: at fleet scale the scan costs O(records) list calls
+        # per node (249 nodes x every page of the zone). The A record is
+        # created with the node's exact name, so a filtered lookup finds it
+        # in one call -- and, unlike the previous substring match, cannot
+        # match a longer name that contains the node's (node1 vs node10).
+        result = self._list_resource_records_page(
+            dns_svc_id=zone_instance_id,
+            dns_zone_id=zone_id,
+            limit=1,
+            name=node_name,
+            type="A",
+        )
 
-                LOG.info(f"Deleting Address record {record['name']}")
+        for record in result.get("resource_records") or []:
+            if record.get("linked_ptr_record"):
+                LOG.info(
+                    f"Deleting PTR record {record['linked_ptr_record']['name']}"
+                )
                 retry_on_rate_limit(
                     self.dns_service.delete_resource_record,
                     instance_id=dns_svc_id,
                     dnszone_id=zone_id,
-                    record_id=record["id"],
+                    record_id=record["linked_ptr_record"]["id"],
                 )
 
-                return
+            LOG.info(f"Deleting Address record {record['name']}")
+            retry_on_rate_limit(
+                self.dns_service.delete_resource_record,
+                instance_id=dns_svc_id,
+                dnszone_id=zone_id,
+                record_id=record["id"],
+            )
+
+            return
 
         # This code path can happen if there are no matching/associated DNS records
         # Or we have a problem
-        LOG.debug(f"No matching DNS records found for {self.node['name']}")
+        LOG.debug(f"No matching DNS records found for {node_name}")
 
     def __getstate__(self) -> dict:
         """

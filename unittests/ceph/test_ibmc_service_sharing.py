@@ -6,9 +6,10 @@ node's DNS operations re-listed the DNS zones to resolve IDs that are
 constant for the run. These tests verify that service clients are shared
 per (kind, access key, service URL), that their connection pools are sized
 for the provisioning worker concurrency, that a stalled TLS handshake fails
-fast via a (connect, read) timeout tuple, and that the DNS zone lookup is
-resolved once per run. The IBM SDK clients perform no network calls at
-construction, so no network access is needed.
+fast via a (connect, read) timeout tuple, that the DNS zone lookup is
+resolved once per run, and that DNS record removal queries the node's
+record by name instead of scanning the whole zone. The IBM SDK clients
+perform no network calls at construction, so no network access is needed.
 """
 
 from unittest.mock import MagicMock, patch
@@ -156,3 +157,93 @@ class TestAddDnsRecordsUsesZoneCache:
         assert create.call_count == 2
         for call in create.call_args_list:
             assert call.kwargs["dns_zone_id"] == "zone-123"
+
+
+class TestRemoveDnsRecordsByQuery:
+    def setup_method(self):
+        _DNS_ZONE_CACHE.clear()
+
+    @staticmethod
+    def _vm(node=None):
+        with patch("compute.ibm_vpc.get_ibm_service"), patch(
+            "compute.ibm_vpc.get_dns_service"
+        ):
+            vm = CephVMNodeIBM(os_cred_ibm={"accesskey": "k", "service_url": "u"})
+        vm.node = node if node is not None else {"id": "vsi-1", "name": "node1"}
+        return vm
+
+    def test_queries_the_nodes_record_by_name(self):
+        vm = self._vm()
+        with patch.object(
+            ibm_vpc, "_resolve_dns_zone", return_value=("zone-123", "inst-456")
+        ), patch.object(
+            vm, "_list_resource_records_page", return_value={}
+        ) as list_page:
+            vm.remove_dns_records(ZONE_NAME, DNS_SVC_ID)
+
+        list_page.assert_called_once_with(
+            dns_svc_id="inst-456",
+            dns_zone_id="zone-123",
+            limit=1,
+            name="node1",
+            type="A",
+        )
+
+    def test_deletes_linked_ptr_then_a_record(self):
+        vm = self._vm()
+        record = {
+            "id": "rec-1",
+            "name": "node1",
+            "type": "A",
+            "linked_ptr_record": {"id": "ptr-1", "name": "10.10.10.1"},
+        }
+        with patch.object(
+            ibm_vpc, "_resolve_dns_zone", return_value=("zone-123", "inst-456")
+        ), patch.object(
+            vm,
+            "_list_resource_records_page",
+            return_value={"resource_records": [record]},
+        ), patch.object(ibm_vpc, "retry_on_rate_limit") as retry:
+            vm.remove_dns_records(ZONE_NAME, DNS_SVC_ID)
+
+        assert retry.call_count == 2
+        # The linked PTR is deleted before the A record, both against the
+        # DNS service instance GUID with the resolved zone.
+        assert retry.call_args_list[0].args[0] == vm.dns_service.delete_resource_record
+        assert retry.call_args_list[0].kwargs == dict(
+            instance_id=DNS_SVC_ID, dnszone_id="zone-123", record_id="ptr-1"
+        )
+        assert retry.call_args_list[1].kwargs == dict(
+            instance_id=DNS_SVC_ID, dnszone_id="zone-123", record_id="rec-1"
+        )
+
+    def test_no_record_found_deletes_nothing(self):
+        vm = self._vm()
+        with patch.object(
+            ibm_vpc, "_resolve_dns_zone", return_value=("zone-123", "inst-456")
+        ), patch.object(
+            vm, "_list_resource_records_page", return_value={}
+        ), patch.object(ibm_vpc, "retry_on_rate_limit") as retry:
+            vm.remove_dns_records(ZONE_NAME, DNS_SVC_ID)
+
+        retry.assert_not_called()
+
+    def test_node_without_a_name_skips_the_lookup(self):
+        vm = self._vm(node={"id": "vsi-1"})
+        with patch.object(
+            ibm_vpc, "_resolve_dns_zone"
+        ) as resolve, patch.object(
+            vm, "_list_resource_records_page"
+        ) as list_page:
+            vm.remove_dns_records(ZONE_NAME, DNS_SVC_ID)
+
+        resolve.assert_not_called()
+        list_page.assert_not_called()
+
+    def test_absent_node_returns_without_api_calls(self):
+        vm = self._vm()
+        vm.node = None
+        with patch.object(ibm_vpc, "_resolve_dns_zone") as resolve:
+            vm.remove_dns_records(ZONE_NAME, DNS_SVC_ID)
+
+        resolve.assert_not_called()
