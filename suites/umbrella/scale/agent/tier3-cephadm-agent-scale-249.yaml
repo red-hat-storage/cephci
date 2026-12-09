@@ -41,6 +41,11 @@ tests:
       name: Install ceph pre-requisites
       desc: Installation of ceph pre-requisites
       module: install_prereq.py
+      config:
+        # Node-setup pacing: entry interval (secs) between node spawns and
+        # the worker pool size running per-node setup concurrently.
+        spawn_interval: 2
+        max_workers: 50
       abort-on-fail: true
       destroy-cluster: false
 

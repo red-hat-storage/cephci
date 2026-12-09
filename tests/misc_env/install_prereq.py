@@ -105,7 +105,17 @@ def run(**kw):
             log.error(f"Failed to validate podman auth file: {e}")
             raise
 
-    with parallel() as p:
+    # Provisioning throttle: a constant inter-spawn interval and a bounded
+    # worker pool keep subscription-manager / CDN load reasonable without
+    # serializing node setup behind a delay that grows with the fleet size.
+    # The historical fixed 20s stagger capped throughput at three nodes a
+    # minute -- ~85 minutes of submission delay alone on a 249-node run --
+    # and the unbounded pool sized workers by the runner's CPU count.
+    # Override via the test config: spawn_interval=<secs>, max_workers=<n>.
+    spawn_interval = config.get("spawn_interval", 2.0)
+    max_workers = config.get("max_workers", 50)
+
+    with parallel(max_workers=max_workers, timeout=86400) as p:
         for ceph in ceph_nodes:
             p.spawn(
                 install_prereq,
@@ -120,7 +130,8 @@ def run(**kw):
                 firewall,
                 config,
             )
-            time.sleep(20)
+            if spawn_interval:
+                time.sleep(spawn_interval)
 
     # TODO: remove this method once the openssl issue resolved in
     # upstream tentacle build, https://tracker.ceph.com/issues/71250
@@ -153,7 +164,12 @@ def install_prereq(
     config=None,
 ):
     log.info("Waiting for cloud config to complete on " + ceph.hostname)
-    ceph.exec_command(cmd="while [ ! -f /ceph-qa-ready ]; do sleep 15; done")
+    # At fleet scale cloud-init on the late-provisioned nodes can still be
+    # running when this module starts; the default 600s command timeout is
+    # not always enough and a timeout raises regardless of check_ec.
+    ceph.exec_command(
+        cmd="while [ ! -f /ceph-qa-ready ]; do sleep 15; done", timeout=1800
+    )
     log.info("cloud config to completed on " + ceph.hostname)
     _is_client = len(ceph.role.role_list) == 1 and "client" in ceph.role.role_list
 
@@ -229,7 +245,12 @@ def install_prereq(
         if repo:
             setup_addition_repo(ceph, repo)
 
-        ceph.exec_command(cmd="sudo yum -y upgrade", timeout=600, check_ec=False)
+        # long_running: a timeout raises even with check_ec=False, and the
+        # 600s default is not enough for a full upgrade on every node of a
+        # large fleet sharing CDN bandwidth.
+        ceph.exec_command(
+            cmd="sudo yum -y upgrade", long_running=True, check_ec=False
+        )
 
         rpm_all_packages = " ".join(rpm_packages.get("all"))
         if distro_ver.startswith("7"):
@@ -241,15 +262,12 @@ def install_prereq(
         # Restarting the node for qdisc filter to be loaded. This is required for
         # RHEL-8
         if not distro_ver.startswith("7"):
-            # Avoiding early channel close and ignoring channel exception thrown during
-            # reboot
-            time.sleep(10)
-            ceph.exec_command(sudo=True, cmd="reboot", check_ec=False)
-
-            # Sleep before and after reconnect
-            time.sleep(60)
-            ceph.reconnect()
-            time.sleep(10)
+            # reboot_node issues the reboot and polls for SSH to come back
+            # (10s interval, up to 300s) instead of sleeping a fixed 80s, so
+            # nodes that return quickly do not burn the wait and nodes that
+            # return late are not reconnected too early.
+            if not reboot_node(ceph):
+                log.warning(f"{ceph.hostname} did not reconnect after qdisc reboot")
 
         if skip_enabling_rhel_rpms and skip_subscription:
             # Ansible is required for RHCS 4.x
