@@ -18,7 +18,7 @@ from cli.utilities.utils import (
     reboot_node,
     set_service_state,
 )
-from utility.log import Log
+from utility.log import Log, log_context
 from utility.registry_auth import CDN_REGISTRY_HOSTS, write_podman_auth_file
 from utility.utils import (
     get_cephci_config,
@@ -152,6 +152,39 @@ def run(**kw):
 
 
 def install_prereq(
+    ceph,
+    test_data=None,  # Default value for test_data
+    skip_subscription=False,
+    repo=False,
+    enable_eus=False,
+    skip_enabling_rhel_rpms=False,
+    cloud_type="openstack",
+    fips_mode=False,
+    firewall=False,
+    config=None,
+):
+    """Install the pre-requisites on one node, tagging its log records.
+
+    The per-node work runs on a worker thread of the run() pool; the log
+    context prefixes every record this thread emits -- retries, SSH command
+    logs, errors -- with the node so concurrent setups are attributable.
+    """
+    with log_context(node=ceph.shortname):
+        _install_prereq(
+            ceph,
+            test_data,
+            skip_subscription,
+            repo,
+            enable_eus,
+            skip_enabling_rhel_rpms,
+            cloud_type,
+            fips_mode,
+            firewall,
+            config,
+        )
+
+
+def _install_prereq(
     ceph,
     test_data=None,  # Default value for test_data
     skip_subscription=False,

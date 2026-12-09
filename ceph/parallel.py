@@ -54,7 +54,24 @@ from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from datetime import datetime, timedelta
 from time import sleep
 
+from utility.log import clear_log_context, get_log_context, set_log_context
+
 logger = logging.getLogger(__name__)
+
+
+def _run_with_log_context(fun, context, *args, **kwargs):
+    """Run fun with the submitter's log context restored on this thread.
+
+    Worker threads are reused across tasks, so the context is cleared when
+    the task ends -- successful or not -- to keep it from leaking onto the
+    next task's records.
+    """
+    if context:
+        set_log_context(**context)
+    try:
+        return fun(*args, **kwargs)
+    finally:
+        clear_log_context()
 
 
 class parallel:
@@ -78,6 +95,7 @@ class parallel:
             self._executor = ThreadPoolExecutor(max_workers=max_workers)
         else:
             self._executor = ProcessPoolExecutor(max_workers=max_workers)
+        self._thread_pool = thread_pool
         self._timeout = timeout
         self._cancel_pending = shutdown_cancel_pending
         self._futures = list()
@@ -95,6 +113,11 @@ class parallel:
     def spawn(self, fun, *args, **kwargs):
         """Triggers the first class method.
 
+        On the thread pool, the submitting thread's log context is captured
+        and restored on the worker thread, so records emitted by the task
+        carry the same concurrency tags as the submitter's. (Process pools
+        cannot run the context wrapper, so it is skipped there.)
+
         Args:
             func:       Function to be executed.
             args:       A list of variables to be passed to the function.
@@ -103,7 +126,12 @@ class parallel:
         Returns:
             None
         """
-        _future = self._executor.submit(fun, *args, **kwargs)
+        if self._thread_pool:
+            _future = self._executor.submit(
+                _run_with_log_context, fun, get_log_context(), *args, **kwargs
+            )
+        else:
+            _future = self._executor.submit(fun, *args, **kwargs)
         self._futures.append(_future)
 
     def __enter__(self):

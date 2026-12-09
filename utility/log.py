@@ -2,6 +2,8 @@ import logging
 import logging.handlers
 import os
 import re
+import threading
+from contextlib import contextmanager
 from copy import deepcopy
 from typing import Dict
 
@@ -19,6 +21,86 @@ class LoggerInitializationException(Exception):
     """Exception raised for logger initialization errors."""
 
     pass
+
+
+# ---------------------------------------------------------------------------
+# Thread-local log context
+#
+# Concurrent per-node work (parallel pools running install_prereq, VM
+# provisioning, ...) emits through the shared "cephci" logger, and a log
+# line carried no indication of which node it belonged to. Fields set in a
+# thread's log context are stamped onto every record that thread emits --
+# and onto the records of any worker thread the context is propagated to
+# via ceph.parallel.spawn -- as a "[key=value ...]" message prefix.
+# ---------------------------------------------------------------------------
+
+_log_context = threading.local()
+
+
+def get_log_context() -> Dict[str, str]:
+    """Return a copy of the current thread's log context fields."""
+    return dict(getattr(_log_context, "fields", None) or {})
+
+
+def set_log_context(**fields) -> None:
+    """Merge the given fields into the current thread's log context."""
+    current = dict(getattr(_log_context, "fields", None) or {})
+    current.update(fields)
+    _log_context.fields = current
+
+
+def clear_log_context() -> None:
+    """Remove all log context fields from the current thread."""
+    _log_context.fields = None
+
+
+@contextmanager
+def log_context(**fields):
+    """
+    Stamp log records emitted inside the block with the given fields.
+
+    Records emitted within the block are prefixed with the fields, e.g.
+    ``with log_context(node="node1")`` logs ``[node=node1] ...``. The
+    previous context is restored on exit, including on exceptions.
+
+    Args:
+        fields: Context fields to merge into the thread's log context.
+    """
+    previous = getattr(_log_context, "fields", None)
+    set_log_context(**fields)
+    try:
+        yield
+    finally:
+        _log_context.fields = previous
+
+
+def _format_context_tag(fields: Dict[str, str]) -> str:
+    """Return the "[key=value ...]" prefix for the given context fields."""
+    return "[{}]".format(" ".join(f"{k}={v}" for k, v in sorted(fields.items())))
+
+
+_base_record_factory = logging.getLogRecordFactory()
+
+
+def _contextual_record_factory(
+    name, level, fn, lno, msg, args, exc_info, func=None, sinfo=None, **kwargs
+):
+    """Create a log record, prefixed with the thread's log context fields.
+
+    Installed as the process-wide record factory so records from any logger
+    -- cephci's handlers as well as third-party libraries emitting to the
+    root handlers -- carry the concurrency context of their thread.
+    """
+    record = _base_record_factory(
+        name, level, fn, lno, msg, args, exc_info, func=func, sinfo=sinfo, **kwargs
+    )
+    fields = getattr(_log_context, "fields", None)
+    if fields:
+        record.msg = f"{_format_context_tag(fields)} {record.msg}"
+    return record
+
+
+logging.setLogRecordFactory(_contextual_record_factory)
 
 
 class Log(logging.Logger):

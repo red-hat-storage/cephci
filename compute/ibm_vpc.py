@@ -20,7 +20,7 @@ from ibm_cloud_sdk_core.http_adapter import SSLHTTPAdapter
 from ibm_vpc import VpcV1  # noqa
 from requests.exceptions import ConnectionError, ReadTimeout, RequestException
 
-from utility.log import Log
+from utility.log import Log, clear_log_context, set_log_context
 from utility.retry import retry
 
 from .exceptions import (
@@ -680,6 +680,10 @@ class CephVMNodeIBM:
             f"Starting to create VM with name {node_name}"
             f" in zone {zone_id_model_name}"
         )
+        # Node-scoped log context: provisioning runs on worker threads, and
+        # the retry / DNS / rate-limit records must be attributable to the
+        # node they belong to. Cleared on every exit path below.
+        set_log_context(node=node_name.lower())
         try:
             # Construct a dict representation of a VPCIdentityById model
             vpcs = retry_on_rate_limit(self.service.list_vpcs)
@@ -828,6 +832,8 @@ class CephVMNodeIBM:
         except BaseException as be:  # noqa
             LOG.error(be, exc_info=True)
             raise NodeError(f"Unknown error. Failed to create VM with name {node_name}")
+        finally:
+            clear_log_context()
 
     def delete(
         self,
@@ -846,38 +852,46 @@ class CephVMNodeIBM:
         node_id = self.node["id"]
         node_name = self.node["name"]
 
+        # Node-scoped log context for the teardown records; cleared on every
+        # exit path, including the early returns below.
+        set_log_context(node=node_name)
         try:
-            self.remove_dns_records(zone_name, dns_svc_id)
-        except BaseException:  # noqa
-            LOG.warning(f"Encountered an error in removing DNS records of {node_name}")
-
-        LOG.info(f"Preparing to remove {node_name}")
-        resp = retry_on_rate_limit(self.service.delete_instance, node_id)
-
-        if resp.get_status_code() != 204:
-            LOG.debug(f"{node_name} cannot be found.")
-            return
-
-        # Wait for the VM to be deleted
-        end_time = datetime.now() + timedelta(seconds=600)
-        while end_time > datetime.now():
-            sleep(5)
             try:
-                resp = retry_on_rate_limit(self.service.get_instance, node_id)
-                if resp.get_status_code() == 404:
-                    LOG.info(f"Successfully removed {node_name}")
-                    return
-            except ApiException as exc:
-                if exc.code == 404:
-                    LOG.info(f"Successfully removed {node_name}")
-                    self.remove_dns_records(zone_name, dns_svc_id)
-                    return
-                # Anything else (e.g. a 429 that stayed rate limited through
-                # the retry budget, a transient 5xx) must not be reported as
-                # a successful removal -- keep polling until the deadline.
-                LOG.warning(f"get_instance({node_id}) failed: {exc}")
+                self.remove_dns_records(zone_name, dns_svc_id)
+            except BaseException:  # noqa
+                LOG.warning(
+                    f"Encountered an error in removing DNS records of {node_name}"
+                )
 
-        raise NodeDeleteFailure(f"Failed to remove {node_name}")
+            LOG.info(f"Preparing to remove {node_name}")
+            resp = retry_on_rate_limit(self.service.delete_instance, node_id)
+
+            if resp.get_status_code() != 204:
+                LOG.debug(f"{node_name} cannot be found.")
+                return
+
+            # Wait for the VM to be deleted
+            end_time = datetime.now() + timedelta(seconds=600)
+            while end_time > datetime.now():
+                sleep(5)
+                try:
+                    resp = retry_on_rate_limit(self.service.get_instance, node_id)
+                    if resp.get_status_code() == 404:
+                        LOG.info(f"Successfully removed {node_name}")
+                        return
+                except ApiException as exc:
+                    if exc.code == 404:
+                        LOG.info(f"Successfully removed {node_name}")
+                        self.remove_dns_records(zone_name, dns_svc_id)
+                        return
+                    # Anything else (e.g. a 429 that stayed rate limited through
+                    # the retry budget, a transient 5xx) must not be reported as
+                    # a successful removal -- keep polling until the deadline.
+                    LOG.warning(f"get_instance({node_id}) failed: {exc}")
+
+            raise NodeDeleteFailure(f"Failed to remove {node_name}")
+        finally:
+            clear_log_context()
 
     def shutdown(self, wait: bool = False) -> None:
         """
