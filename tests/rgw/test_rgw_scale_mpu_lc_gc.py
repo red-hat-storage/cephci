@@ -1,8 +1,10 @@
-"""RGW scale review — Group B: multipart / LC / GC race scenarios (R8-R12).
+"""RGW scale review — Group B: multipart / LC / GC race scenarios (R8-R12, R16).
 
 Implements the Group B P0 rows from rgw_scale_review_test_scenarios.md §2.1.
 The unifying theme: races between multipart Complete/Abort, lifecycle
 processing and garbage collection that can destroy committed object data.
+R16 is the single-site LC-truncation variant (the cross-zone half of the
+original multisite R16 is parked in the doc's §6).
 
 Scenario selection via suite config ``scenarios: [R8, ...]``; shared keys:
     rgw_port, uid, parts, part_size_mb, reuploads, lc_debug_interval
@@ -824,12 +826,168 @@ def _drain_gc(ctx, rounds=1):
 
 
 # ---------------------------------------------------------------------------
+# R16 — LC truncation under a slowed index OSD (single-site variant)
+# ---------------------------------------------------------------------------
+def _upload_objects(ctx, bucket, count, prefix=""):
+    """Upload ``count`` small objects under ``prefix`` (client side)."""
+    script = utils.client_script("""
+def main():
+    params = PARAMS
+    c = make_client(params["endpoint"], params["access_key"],
+                    params["secret_key"])
+    for i in range(params["count"]):
+        c.put_object(Bucket=params["bucket"],
+                     Key=f"{params['prefix']}{i:06d}", Body=b"m" * 1024)
+    RESULT({"uploaded": params["count"]})
+""")
+    return utils.run_client_script(
+        ctx.client,
+        script,
+        params=ctx.s3_params(bucket=bucket, count=count, prefix=prefix),
+        name="r16_upload_objects",
+        timeout=3600,
+    )
+
+
+def _bucket_keys(ctx, bucket, prefix=""):
+    """List every object key in a bucket (client side)."""
+    script = utils.client_script("""
+def main():
+    params = PARAMS
+    c = make_client(params["endpoint"], params["access_key"],
+                    params["secret_key"])
+    keys, token = [], None
+    while True:
+        kw = {"Bucket": params["bucket"], "MaxKeys": 1000}
+        if params.get("prefix"):
+            kw["Prefix"] = params["prefix"]
+        if token:
+            kw["ContinuationToken"] = token
+        resp = c.list_objects_v2(**kw)
+        keys.extend(e["Key"] for e in resp.get("Contents", []))
+        token = resp.get("NextContinuationToken")
+        if not token:
+            break
+    RESULT({"keys": sorted(keys)})
+""")
+    result = utils.run_client_script(
+        ctx.client,
+        script,
+        params=ctx.s3_params(bucket=bucket, prefix=prefix),
+        name="r16_bucket_keys",
+        timeout=900,
+    )
+    return result["keys"]
+
+
+def _index_pool(ctx, bucket):
+    """Index pool of ``bucket`` (listing errors here drive the suspect)."""
+    pools = utils.run_ceph(ctx.admin, "osd pool ls").split()
+    candidates = [p for p in pools if p.endswith(".rgw.buckets.index")]
+    if candidates:
+        return candidates[0]
+    base = utils.ceph_config_get(ctx.admin, "client.rgw", "rgw_pool_default")
+    return f"{base or 'default'}.rgw.buckets.index"
+
+
+def r16_lc_truncation_single_site(ctx):
+    """R16: LC-expire a bucket while an index-pool OSD is slow, then verify
+    the bucket tail is still processed once the OSD recovers.
+
+    Suspect: ``LCObjsLister::get_obj`` treats listing errors as
+    end-of-listing and LC records the bucket complete for the day — the
+    objects past the failure point are silently skipped. Single-site
+    variant of the parked multisite R16 (the cross-zone divergence half
+    needs a peer and is out of scope for this deployment).
+
+    Pass: after the OSD recovers and further LC rounds run, exactly the
+    expire-prefix objects are gone and the keep-prefix objects survive. A
+    tail that a later cycle processes is per-day semantics, not a bug; a
+    tail that no cycle ever processes is the failure.
+    """
+    bucket = "rgwscale-r16"
+    count = ctx.config.get("objects_count", 1000)
+    expire_prefix = ctx.config.get("expire_prefix", "old/")
+    keep_prefix = ctx.config.get("keep_prefix", "new/")
+    _create_bucket(ctx, bucket)
+    _upload_objects(ctx, bucket, count, prefix=expire_prefix)
+    _upload_objects(ctx, bucket, count // 4, prefix=keep_prefix)
+
+    # LC rule expiring only the expire/ prefix; the debug interval shrinks
+    # the "day" so the rule fires in seconds
+    apply_lc_rule(
+        ctx,
+        bucket,
+        {
+            "Rules": [
+                {
+                    "ID": "r16-expire",
+                    "Status": "Enabled",
+                    "Filter": {"Prefix": expire_prefix},
+                    "Expiration": {"Days": 1},
+                }
+            ]
+        },
+    )
+    interval = set_lc_debug_interval(ctx)
+
+    # slow an OSD serving the index pool during LC processing
+    index_pool = _index_pool(ctx, bucket)
+    slow_osd = utils.osds_serving_pool(ctx.admin, index_pool)[0]
+    slowed = utils.slow_osd(ctx.admin, slow_osd)
+    if not slowed:
+        log.warning("R16: osd_op_delay rejected; running LC without the slow OSD")
+
+    # rounds under the slow OSD: listing errors here are the suspect input
+    for _ in range(ctx.config.get("slow_rounds", 2)):
+        try:
+            utils.rgw_admin(ctx.ops, f"lc process --bucket={bucket}")
+        except CommandFailed as exc:
+            log.info(f"R16: lc process raised under the slow OSD: {exc}")
+        time.sleep(interval * 2)
+
+    if slowed:
+        utils.ceph_config_set(ctx.admin, f"osd.{slow_osd}", "osd_op_delay", "0")
+
+    # recovery rounds: a healthy build must still process the tail
+    for _ in range(ctx.config.get("recovery_rounds", 6)):
+        utils.rgw_admin(ctx.ops, f"lc process --bucket={bucket}")
+        if not _bucket_keys(ctx, bucket, prefix=expire_prefix):
+            break
+        time.sleep(interval * 2)
+
+    remaining = _bucket_keys(ctx, bucket, prefix=expire_prefix)
+    kept = _bucket_keys(ctx, bucket, prefix=keep_prefix)
+
+    problems = []
+    if remaining:
+        problems.append(
+            f"{len(remaining)} expired keys survive all LC rounds (first: "
+            f"{remaining[:3]}) — LC marked the bucket complete without "
+            "scanning the tail (suspect #8)"
+        )
+    expected_keep = count // 4
+    if len(kept) != expected_keep:
+        problems.append(
+            f"{len(kept)}/{expected_keep} kept keys survive — LC expired "
+            "past the rule filter"
+        )
+    if problems:
+        for p in problems:
+            log.error(f"R16 FAILED: {p}")
+        return False
+    log.info("R16 PASS: LC expiry complete after OSD recovery, tail processed")
+    return True
+
+
+# ---------------------------------------------------------------------------
 SCENARIOS = {
     "R8": r8_lc_abort_vs_complete,
     "R9": r9_part_reupload_storm,
     "R10": r10_mpu_omap_gap,
     "R11": r11_mp_lock_renewal_race,
     "R12": r12_gc_cache_flag_orphans,
+    "R16": r16_lc_truncation_single_site,
 }
 
 

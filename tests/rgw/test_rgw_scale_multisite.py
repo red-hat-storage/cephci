@@ -1,4 +1,10 @@
-"""RGW scale review — multisite scenarios (R4, R16, R17).
+"""RGW scale review — multisite scenarios (R4, R16, R17, R22, R23).
+
+PARKED: the mirrored deployment is single-site (no realm/zonegroup peer),
+so these rows are out of scope for the current campaign — see §6 of
+rgw_scale_review_test_scenarios.md. R16 also has a single-site variant
+(the LC-truncation half) implemented in test_rgw_scale_mpu_lc_gc.py; the
+R16 here additionally checks cross-zone convergence and needs the peer.
 
 Requires a two-cluster multisite deployment (see
 conf/umbrella/rgw/small-multisite-custom-chunk-size.yaml and the matching

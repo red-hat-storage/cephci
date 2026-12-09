@@ -18,9 +18,10 @@
 #   5. clients fill the cluster to 10% with VARIED object sizes, then
 #      5 clients/zone flip to a 70% read / 30% write mix that runs until
 #      the final stop step; the other 10 clients/zone serve the scenarios
-#   6. the single-cluster R1-R33 review scenarios (multisite rows R4/R16/
-#      R17/R22/R23 are out of scope for this campaign), each through the
-#      zone haproxy endpoints at doc-scale counts
+#   6. the single-cluster R1-R33 review scenarios (multisite rows R4/R17/
+#      R22/R23 are parked — single-site deployment; R16 runs its
+#      single-site LC-truncation variant), each through the zone haproxy
+#      endpoints at doc-scale counts
 #   7. TC-ZD: one zone's RGW set down, cross-zone writes to the same bucket
 #   8. TC-ZR: zone reconfig under the live 70/30 IO (impact measured)
 #   9. stop the background IO
@@ -139,7 +140,8 @@ tests:
         fill_timeout: 86400
 
   # ---- RGW scale review scenarios (single-cluster set; multisite rows ---
-  # ---- R4/R16/R17/R22/R23 intentionally excluded from this campaign) ----
+  # ---- R4/R17/R22/R23 parked — single-site deployment; R16 runs its ----
+  # ---- single-site LC-truncation variant) -------------------------------
   # Shared run keys: scenario client = first scenario-free client of
   # zone-2 (bg workers own indexes 0-4); traffic through the three zone
   # haproxy front doors.
@@ -320,6 +322,22 @@ tests:
         flap_cycles: 12
         down_secs: 45
         up_secs: 20
+
+  - test:
+      name: R16 LC truncation under slow OSD (single-site variant)
+      desc: >
+        LC expiring a bucket while an index-pool OSD is slowed, then LC
+        rounds after recovery: the bucket tail must still be processed
+        (suspect: LC listing errors treated as end-of-listing -> bucket
+        marked complete for the day, tail silently skipped).
+      module: test_rgw_scale_mpu_lc_gc.py
+      config:
+        <<: *rgw_scale_run
+        scenarios: [R16]
+        objects_count: 2000
+        lc_debug_interval: 10
+        slow_rounds: 2
+        recovery_rounds: 8
 
   - test:
       name: R18 noncurrent expiration on a >500-shard versioned bucket
