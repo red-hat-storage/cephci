@@ -134,9 +134,7 @@ def get_rgw_daemons(node, service_id=None):
     for d in daemons:
         if service_id and not d["daemon_name"].startswith(f"rgw.{service_id}"):
             continue
-        result.append(
-            {"daemon_name": d["daemon_name"], "hostname": d["hostname"]}
-        )
+        result.append({"daemon_name": d["daemon_name"], "hostname": d["hostname"]})
     return result
 
 
@@ -145,9 +143,7 @@ def restart_rgw_service(node, service_id, timeout=600):
     run_ceph(node, f"orch restart rgw.{service_id}", timeout=timeout)
     for waiter in WaitUntil(timeout=timeout, interval=10):
         daemons = get_rgw_daemons(node, service_id)
-        if daemons and all(
-            d["daemon_name"] for d in daemons
-        ):
+        if daemons and all(d["daemon_name"] for d in daemons):
             # orch ps lists daemons again once restarted; give them a beat
             time.sleep(10)
             return daemons
@@ -313,9 +309,7 @@ def run_client_script(client_node, script, params=None, name=None, timeout=3600)
     remote_path = f"/tmp/{name}.py"
     payload = "PARAMS = " + json.dumps(params or {}, indent=2) + "\n" + script
 
-    with client_node.remote_file(
-        sudo=True, file_name=remote_path, file_mode="w"
-    ) as fh:
+    with client_node.remote_file(sudo=True, file_name=remote_path, file_mode="w") as fh:
         fh.write(payload)
 
     cmd = f"python3 {remote_path}"
@@ -358,7 +352,7 @@ def _extract_result(stdout):
 # ---------------------------------------------------------------------------
 # Standard preamble for generated client scripts: builds a boto3 client from
 # PARAMS and provides a RESULT() printer plus an exception guard.
-CLIENT_PREAMBLE = '''
+CLIENT_PREAMBLE = """
 import json
 import sys
 import traceback
@@ -388,9 +382,7 @@ def make_client(endpoint, access_key, secret_key, verify=False, **kw):
 def RESULT(payload):
     print(RESULT_MARKER)
     print(json.dumps(payload))
-'''.replace(
-    "__MARKER__", RESULT_MARKER
-)
+""".replace("__MARKER__", RESULT_MARKER)
 
 
 def client_script(body):
@@ -400,7 +392,7 @@ def client_script(body):
         "    main()\n"
         "except Exception:\n"
         "    traceback.print_exc()\n"
-        '    print(RESULT_MARKER)\n'
+        "    print(RESULT_MARKER)\n"
         '    print(json.dumps({"_failed": True, "error": traceback.format_exc()}))\n'
         "    sys.exit(1)\n"
     )
@@ -431,7 +423,9 @@ def start_osd(node, osd_id, timeout=300):
 def slow_osd(node, osd_id):
     """Make an OSD deliberately slow via debug delayer injection."""
     # osd_debug_reject/op delay are dev-tier; if rejected this is a no-op
-    return assert_option_accepted(node, "osd_op_delay", section=f"osd.{osd_id}", value="0.5")
+    return assert_option_accepted(
+        node, "osd_op_delay", section=f"osd.{osd_id}", value="0.5"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -475,9 +469,7 @@ def resolve_client_and_endpoints(cluster, config):
         zones = config.get("haproxy_zones")
         if zones:
             port = config.get("haproxy_port", 5000)
-            endpoints = [
-                haproxy_endpoint_for_zone(cluster, z, port) for z in zones
-            ]
+            endpoints = [haproxy_endpoint_for_zone(cluster, z, port) for z in zones]
         else:
             port = config.get("rgw_port", 80)
             endpoints = get_rgw_endpoints(cluster, port=port)
@@ -535,7 +527,12 @@ def cluster_capacity_bytes(node):
 # campaign does not depend on the cephadm_agent package being importable.
 WORKER_SCRIPT = os.path.join(
     os.path.dirname(os.path.abspath(__file__)),
-    "..", "..", "cephadm", "cephadm_agent", "utils", "client_io_worker.py",
+    "..",
+    "..",
+    "cephadm",
+    "cephadm_agent",
+    "utils",
+    "client_io_worker.py",
 )
 WORKER_DIR = "/tmp/rgw_scale_worker"
 
@@ -566,13 +563,9 @@ def start_worker(node, cfg):
     """Push the worker script + config and start it under nohup."""
     push_worker_script(node)
     paths = worker_paths(node)
-    with node.remote_file(
-        sudo=True, file_name=paths["config"], file_mode="w"
-    ) as fh:
+    with node.remote_file(sudo=True, file_name=paths["config"], file_mode="w") as fh:
         fh.write(json.dumps(cfg, indent=2))
-    node.exec_command(
-        sudo=True, cmd=f"printf 'fill' > {paths['mode']}", timeout=60
-    )
+    node.exec_command(sudo=True, cmd=f"printf 'fill' > {paths['mode']}", timeout=60)
     node.exec_command(
         sudo=True,
         cmd=(
@@ -587,7 +580,8 @@ def start_worker(node, cfg):
 
 def set_worker_mode(node, mode):
     node.exec_command(
-        sudo=True, cmd=f"printf '{mode}' > {worker_paths(node)['mode']}",
+        sudo=True,
+        cmd=f"printf '{mode}' > {worker_paths(node)['mode']}",
         timeout=60,
     )
 
@@ -608,7 +602,9 @@ def worker_alive(node):
 
 def read_worker_stats(node):
     out, _ = node.exec_command(
-        sudo=True, cmd=f"cat {worker_paths(node)['stats']}", check_ec=False,
+        sudo=True,
+        cmd=f"cat {worker_paths(node)['stats']}",
+        check_ec=False,
         timeout=60,
     )
     try:
@@ -629,7 +625,8 @@ def stop_worker(node, timeout=120):
         node.exec_command(
             sudo=True,
             cmd=f"kill $(cat {worker_paths(node)['pid']}) 2>/dev/null || true",
-            check_ec=False, timeout=60,
+            check_ec=False,
+            timeout=60,
         )
     return read_worker_stats(node)
 

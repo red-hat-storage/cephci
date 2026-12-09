@@ -31,9 +31,8 @@ Options deliberately NOT applied and why (see scenarios doc §1.2 / §4):
 import json
 
 from ceph.ceph import CommandFailed
-from utility.log import Log
-
 from tests.rgw.scale import utils
+from utility.log import Log
 
 log = Log(__name__)
 
@@ -158,9 +157,7 @@ def apply_custom_config(cluster, config=None):
         # service names from orch ls look like "rgw.<svc_id>"; the config
         # section for every daemon of that service is "client.rgw.<svc_id>"
         # (a prefix of each daemon name "rgw.<svc_id>.<host>")
-        rgw_sections = [
-            f"client.{svc}" for svc in run_orch_services(admin)
-        ]
+        rgw_sections = [f"client.{svc}" for svc in run_orch_services(admin)]
     if not rgw_sections:
         rgw_sections = ["client.rgw"]
 
@@ -194,9 +191,7 @@ def apply_custom_config(cluster, config=None):
 
     # dev-tier gate: the scenarios doc requires asserting these are accepted
     for section, option in DEV_OPTIONS:
-        target = (
-            rgw_sections[0] if section == "client.rgw" else section
-        )
+        target = rgw_sections[0] if section == "client.rgw" else section
         try:
             effective = utils.ceph_config_get(admin, target, option)
         except CommandFailed:

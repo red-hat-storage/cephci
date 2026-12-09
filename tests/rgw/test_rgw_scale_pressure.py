@@ -18,9 +18,8 @@ import time
 
 from ceph.ceph import CommandFailed
 from ceph.waiter import WaitUntil
-from utility.log import Log
-
 from tests.rgw.scale import utils
+from utility.log import Log
 
 log = Log(__name__)
 
@@ -107,7 +106,9 @@ def _bg_result(ctx, name, timeout=3600):
     stdout = utils._read(out)
     result = utils._extract_result(stdout)
     if result is None:
-        raise RuntimeError(f"background script {name} produced no result:\n{stdout[-4000:]}")
+        raise RuntimeError(
+            f"background script {name} produced no result:\n{stdout[-4000:]}"
+        )
     return result
 
 
@@ -137,8 +138,7 @@ def r19_quota_burst(ctx):
         f"--max-objects={quota_objs} --max-size=-1",
     )
 
-    script = utils.client_script(
-        """
+    script = utils.client_script("""
 def main():
     import threading, time
     params = PARAMS
@@ -186,13 +186,14 @@ def main():
     for t in threads:
         t.join()
     RESULT(counts)
-"""
-    )
+""")
     result = utils.run_client_script(
         ctx.client,
         script,
         params=ctx.s3_params(
-            bucket=bucket, object_kb=obj_kb, duration=duration,
+            bucket=bucket,
+            object_kb=obj_kb,
+            duration=duration,
             concurrency=concurrency,
         ),
         name="r19_quota_burst",
@@ -241,8 +242,7 @@ def r20_upload_memory(ctx):
     part_mb = ctx.config.get("part_size_mb", 64)
     rss_baseline = ctx.max_rss_gib()
 
-    script = utils.client_script(
-        """
+    script = utils.client_script("""
 def main():
     import threading, time
     params = PARAMS
@@ -281,14 +281,15 @@ def main():
     for t in threads:
         t.join(timeout=60)
     RESULT({"errors": errors[:10], "elapsed": time.time() - t0})
-"""
-    )
+""")
     # start uploads in the background and sample RSS while in flight
     _run_bg(
         ctx,
         script,
         ctx.s3_params(
-            bucket=bucket, parts=parts, part_mb=part_mb,
+            bucket=bucket,
+            parts=parts,
+            part_mb=part_mb,
             uploaders=ctx.config.get("uploaders", 8),
         ),
         name="r20_uploads",
@@ -311,7 +312,9 @@ def main():
         f"after-drain={drained:.2f} GiB; upload errors={len(result['errors'])}"
     )
     if result["errors"]:
-        log.error(f"R20 FAILED: upload errors under memory pressure: {result['errors']}")
+        log.error(
+            f"R20 FAILED: upload errors under memory pressure: {result['errors']}"
+        )
         return False
     # OOM check: any rgw daemon restarts during the window
     now_daemons = utils.get_rgw_daemons(ctx.admin)
@@ -345,14 +348,15 @@ def r21_lc_lock_storm(ctx):
     interval = ctx.config.get("lc_debug_interval", 10)
     for daemon in ctx.daemons:
         utils.ceph_config_set(
-            ctx.admin, f"client.{daemon['daemon_name']}",
-            "rgw_lc_debug_interval", str(interval),
+            ctx.admin,
+            f"client.{daemon['daemon_name']}",
+            "rgw_lc_debug_interval",
+            str(interval),
         )
     _restart_rgw(ctx)
 
     # create N buckets each with a couple of objects and an LC rule
-    script = utils.client_script(
-        """
+    script = utils.client_script("""
 def main():
     params = PARAMS
     c = make_client(params["endpoint"], params["access_key"],
@@ -367,8 +371,7 @@ def main():
                 "ID": "expire", "Status": "Enabled", "Filter": {},
                 "Expiration": {"Days": 365}}]})
     RESULT({"buckets": params["buckets"]})
-"""
-    )
+""")
     prefix = f"rgwscale-r21-{int(time.time())}"
     utils.run_client_script(
         ctx.client,
@@ -388,8 +391,10 @@ def main():
     # progress gate: the LC entries must move through the pipeline
     processed = utils.rgw_admin(ctx.ops, "lc list")
     entries = _lc_entry_summary(processed)
-    log.info(f"R21: {buckets} LC buckets, {elapsed:.0f}s of processing; "
-             f"lc list summary: {entries}")
+    log.info(
+        f"R21: {buckets} LC buckets, {elapsed:.0f}s of processing; "
+        f"lc list summary: {entries}"
+    )
 
     # no daemon died and health stayed acceptable
     if len(utils.get_rgw_daemons(ctx.admin)) != len(ctx.daemons):
@@ -410,8 +415,13 @@ def _lc_entry_summary(text):
             "total": len(entries),
             "states": {
                 state: sum(1 for e in entries if e.get("status") == state)
-                for state in ("UNINITIAL", "PROCESSING", "COMPLETE", "FAILED",
-                              "INITIAL")
+                for state in (
+                    "UNINITIAL",
+                    "PROCESSING",
+                    "COMPLETE",
+                    "FAILED",
+                    "INITIAL",
+                )
                 if any(e.get("status") == state for e in entries)
             },
         }
@@ -441,8 +451,7 @@ def r24_ops_log_throughput(ctx):
     duration = ctx.config.get("duration", 300)
     concurrency = ctx.config.get("concurrency", 8)
 
-    script = utils.client_script(
-        """
+    script = utils.client_script("""
 def main():
     import threading, time
     params = PARAMS
@@ -491,13 +500,11 @@ def main():
             "rps": len(latencies) / params["duration"],
             "p50": latencies[len(latencies)//2],
             "p99": latencies[int(len(latencies)*0.99)]})
-"""
-    )
+""")
     result = utils.run_client_script(
         ctx.client,
         script,
-        params=ctx.s3_params(bucket=bucket, duration=duration,
-                             concurrency=concurrency),
+        params=ctx.s3_params(bucket=bucket, duration=duration, concurrency=concurrency),
         name="r24_opslog_load",
         timeout=duration + 1200,
     )
@@ -551,8 +558,7 @@ def r25_beast_slow_connections_and_stop(ctx):
     bucket = "rgwscale-r25"
 
     # phase 1: trickle connections + beyond-pool requests
-    script = utils.client_script(
-        """
+    script = utils.client_script("""
 def main():
     import socket, threading, time
     params = PARAMS
@@ -586,8 +592,7 @@ def main():
                 s.close()
             except Exception:
                 pass
-"""
-    )
+""")
     _run_bg(
         ctx,
         script,
@@ -603,8 +608,7 @@ def main():
     log.info(f"R25: held {result['held']} trickle connections")
 
     # phase 2: large in-flight upload, then SIGTERM the receiving daemon
-    upload = utils.client_script(
-        """
+    upload = utils.client_script("""
 def main():
     import boto3, time
     from botocore.config import Config
@@ -619,8 +623,7 @@ def main():
     for i in range(50):
         c.put_object(Bucket=params["bucket"], Key=f"stop/obj-{i}", Body=body)
     RESULT({"uploaded": 50})
-"""
-    )
+""")
     _run_bg(ctx, upload, ctx.s3_params(bucket=bucket), name="r25_upload")
 
     time.sleep(20)  # let the upload reach steady state
@@ -636,10 +639,7 @@ def main():
         # SIGTERM the radosgw process (graceful_stop path); orch will restart it
         out, _ = node.exec_command(
             sudo=True,
-            cmd=(
-                "pkill -TERM -f -- '--name "
-                f"{daemon['daemon_name']} '; echo rc=$?"
-            ),
+            cmd=("pkill -TERM -f -- '--name " f"{daemon['daemon_name']} '; echo rc=$?"),
             timeout=180,
         )
         log.info(f"R25: pkill rc: {utils._read(out).strip()}")
@@ -660,8 +660,10 @@ def main():
             exit_status = time.time() - started
             break
     stop_secs = exit_status if exit_status is not None else -1
-    log.info(f"R25: daemon exited {stop_secs:.0f}s after SIGTERM "
-             "(rgw_exit_timeout_secs=120 in the custom config)")
+    log.info(
+        f"R25: daemon exited {stop_secs:.0f}s after SIGTERM "
+        "(rgw_exit_timeout_secs=120 in the custom config)"
+    )
 
     # let the upload finish (daemon restarted by orch) and verify health
     upload_result = _bg_result(ctx, "r25_upload", timeout=1800)
@@ -713,15 +715,13 @@ def r26_paused_daemon_notify_blocking(ctx):
     node = paused_node
 
     # create bucket first (healthy path)
-    script = utils.client_script(
-        """
+    script = utils.client_script("""
 def main():
     c = make_client(PARAMS["endpoint"], PARAMS["access_key"],
                     PARAMS["secret_key"])
     c.create_bucket(Bucket=PARAMS["bucket"])
     RESULT({"created": True})
-"""
-    )
+""")
     utils.run_client_script(
         ctx.client,
         script,
@@ -737,8 +737,7 @@ def main():
     )
 
     # metadata writes through the healthy daemon while the peer is paused
-    measure = utils.client_script(
-        """
+    measure = utils.client_script("""
 def main():
     import time
     params = PARAMS
@@ -754,14 +753,14 @@ def main():
     latencies.sort()
     RESULT({"n": len(latencies), "p50": latencies[len(latencies)//2],
             "max": latencies[-1]})
-"""
-    )
+""")
     try:
         result = utils.run_client_script(
             ctx.client,
             measure,
             params=ctx.s3_params(
-                endpoint=writer_endpoint, bucket=bucket,
+                endpoint=writer_endpoint,
+                bucket=bucket,
                 iterations=ctx.config.get("iterations", 5),
             ),
             name="r26_blocked_writes",
@@ -834,15 +833,13 @@ def r27_ordered_vs_hashed_throughput(ctx):
 
 
 def _mk_bucket(ctx, bucket):
-    script = utils.client_script(
-        """
+    script = utils.client_script("""
 def main():
     c = make_client(PARAMS["endpoint"], PARAMS["access_key"],
                     PARAMS["secret_key"])
     c.create_bucket(Bucket=PARAMS["bucket"])
     RESULT({"created": True})
-"""
-    )
+""")
     utils.run_client_script(
         ctx.client, script, params=ctx.s3_params(bucket=bucket), name="mkbucket"
     )
@@ -860,8 +857,7 @@ def _make_ordered(ctx, bucket):
 
 
 def _put_get_benchmark(ctx, bucket):
-    script = utils.client_script(
-        """
+    script = utils.client_script("""
 def main():
     import threading, time
     params = PARAMS
@@ -916,13 +912,13 @@ def main():
             "ops_per_sec": ops["count"] / elapsed,
             "secs_per_op": elapsed / max(ops["count"], 1),
             "errors": errors[:5]})
-"""
-    )
+""")
     return utils.run_client_script(
         ctx.client,
         script,
         params=ctx.s3_params(
-            bucket=bucket, duration=ctx.config.get("bench_duration", 120),
+            bucket=bucket,
+            duration=ctx.config.get("bench_duration", 120),
             concurrency=ctx.config.get("concurrency", 16),
         ),
         name=f"bench_{bucket}",
@@ -947,8 +943,7 @@ def r28_reshard_under_write_load(ctx):
     _mk_bucket(ctx, bucket)
 
     # seed and start continuous writes in the background
-    seed = utils.client_script(
-        """
+    seed = utils.client_script("""
 def main():
     c = make_client(PARAMS["endpoint"], PARAMS["access_key"],
                     PARAMS["secret_key"])
@@ -956,8 +951,7 @@ def main():
         c.put_object(Bucket=PARAMS["bucket"], Key=f"seed/{i:06d}",
                      Body=b"x" * 512)
     RESULT({"seeded": PARAMS["count"]})
-"""
-    )
+""")
     utils.run_client_script(
         ctx.client,
         seed,
@@ -965,8 +959,7 @@ def main():
         name="r28_seed",
         timeout=3600,
     )
-    writer = utils.client_script(
-        """
+    writer = utils.client_script("""
 def main():
     import time
     params = PARAMS
@@ -989,14 +982,11 @@ def main():
         i += 1
         time.sleep(0.05)
     RESULT({"ok": ok, "busy": busy, "err": err})
-"""
-    )
+""")
     _run_bg(
         ctx,
         writer,
-        ctx.s3_params(
-            bucket=bucket, duration=ctx.config.get("load_duration", 900)
-        ),
+        ctx.s3_params(bucket=bucket, duration=ctx.config.get("load_duration", 900)),
         name="r28_writer",
     )
     time.sleep(10)
@@ -1011,7 +1001,9 @@ def main():
     utils.rgw_admin(ctx.ops, "reshard process", timeout=3600)
     reshard_secs = time.time() - started
 
-    result = _bg_result(ctx, "r28_writer", timeout=ctx.config.get("load_duration", 900) + 900)
+    result = _bg_result(
+        ctx, "r28_writer", timeout=ctx.config.get("load_duration", 900) + 900
+    )
     log.info(
         f"R28: reshard took {reshard_secs:.0f}s under load; writes: "
         f"ok={result['ok']} busy={result['busy']} err={result['err']}"
@@ -1046,8 +1038,7 @@ def r29_range_gets_slow_tail(ctx):
     parts = ctx.config.get("parts", 32)
     part_mb = ctx.config.get("part_size_mb", 16)
 
-    script = utils.client_script(
-        """
+    script = utils.client_script("""
 def main():
     import time
     params = PARAMS
@@ -1065,8 +1056,7 @@ def main():
         Bucket=params["bucket"], Key="big-obj", UploadId=mp["UploadId"],
         MultipartUpload={"Parts": etags})
     RESULT({"size": params["parts"] * params["part_mb"] * 1024 * 1024})
-"""
-    )
+""")
     utils.run_client_script(
         ctx.client,
         script,
@@ -1087,8 +1077,7 @@ def main():
     if not slowed:
         log.warning("R29: osd_op_delay rejected; running without the slow tail")
 
-    getter = utils.client_script(
-        """
+    getter = utils.client_script("""
 def main():
     import time
     params = PARAMS
@@ -1109,8 +1098,7 @@ def main():
             "p50": latencies[len(latencies)//2] if latencies else 0,
             "max": latencies[-1] if latencies else 0,
             "errors": errors[:5]})
-"""
-    )
+""")
     result = utils.run_client_script(
         ctx.client,
         getter,
@@ -1161,8 +1149,7 @@ def r30_upload_part_copy_amplification(ctx):
     part_mb = ctx.config.get("part_size_mb", 512)  # doc: multi-hundred-GiB
     chunk_mb = 16  # rgw_max_chunk_size in the custom config
 
-    script = utils.client_script(
-        """
+    script = utils.client_script("""
 def main():
     import hashlib, time
     params = PARAMS
@@ -1205,8 +1192,7 @@ def main():
         "identical": digest("src") == digest("via-copy"),
         "chunks": params["part_mb"] // params["chunk_mb"],
     })
-"""
-    )
+""")
     result = utils.run_client_script(
         ctx.client,
         script,
@@ -1252,8 +1238,7 @@ def r31_large_complete_omap_txn(ctx):
 
     # background load on the same bucket
     _mk_bucket(ctx, bucket)
-    load = utils.client_script(
-        """
+    load = utils.client_script("""
 def main():
     import time
     params = PARAMS
@@ -1267,19 +1252,15 @@ def main():
         i += 1
         time.sleep(0.05)
     RESULT({"written": i})
-"""
-    )
+""")
     _run_bg(
         ctx,
         load,
-        ctx.s3_params(
-            bucket=bucket, duration=ctx.config.get("load_duration", 1800)
-        ),
+        ctx.s3_params(bucket=bucket, duration=ctx.config.get("load_duration", 1800)),
         name="r31_load",
     )
 
-    script = utils.client_script(
-        """
+    script = utils.client_script("""
 def main():
     import time
     params = PARAMS
@@ -1299,8 +1280,7 @@ def main():
         MultipartUpload={"Parts": etags})
     complete_secs = time.time() - t0
     RESULT({"parts": params["parts"], "complete_secs": complete_secs})
-"""
-    )
+""")
     result = utils.run_client_script(
         ctx.client,
         script,
@@ -1350,12 +1330,16 @@ def r32_counters_cache_ab(ctx):
         value = "true" if mode == "on" else "false"
         for daemon in ctx.daemons:
             utils.ceph_config_set(
-                ctx.admin, f"client.{daemon['daemon_name']}",
-                "rgw_bucket_counters_cache", value,
+                ctx.admin,
+                f"client.{daemon['daemon_name']}",
+                "rgw_bucket_counters_cache",
+                value,
             )
             utils.ceph_config_set(
-                ctx.admin, f"client.{daemon['daemon_name']}",
-                "rgw_user_counters_cache", value,
+                ctx.admin,
+                f"client.{daemon['daemon_name']}",
+                "rgw_user_counters_cache",
+                value,
             )
         _restart_rgw(ctx)
         bucket = f"rgwscale-r32-{mode}"
@@ -1363,9 +1347,9 @@ def r32_counters_cache_ab(ctx):
         results[mode] = _put_get_benchmark(ctx, bucket)
         log.info(f"R32 counters-cache {mode}: {results[mode]}")
 
-    delta = (
-        results["on"]["secs_per_op"] - results["off"]["secs_per_op"]
-    ) / max(results["off"]["secs_per_op"], 1e-9)
+    delta = (results["on"]["secs_per_op"] - results["off"]["secs_per_op"]) / max(
+        results["off"]["secs_per_op"], 1e-9
+    )
     log.info(f"R32: counters-cache overhead = {delta:.1%}")
     threshold = ctx.config.get("overhead_threshold", 0.5)  # 50%
     if delta > threshold:
@@ -1379,12 +1363,16 @@ def r32_counters_cache_ab(ctx):
     # restore the campaign setting
     for daemon in ctx.daemons:
         utils.ceph_config_set(
-            ctx.admin, f"client.{daemon['daemon_name']}",
-            "rgw_bucket_counters_cache", "true",
+            ctx.admin,
+            f"client.{daemon['daemon_name']}",
+            "rgw_bucket_counters_cache",
+            "true",
         )
         utils.ceph_config_set(
-            ctx.admin, f"client.{daemon['daemon_name']}",
-            "rgw_user_counters_cache", "true",
+            ctx.admin,
+            f"client.{daemon['daemon_name']}",
+            "rgw_user_counters_cache",
+            "true",
         )
     _restart_rgw(ctx)
     log.info("R32 PASS: counters-cache overhead within bound")

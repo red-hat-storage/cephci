@@ -11,9 +11,8 @@ Actions over the client IO workers started by test_rgw_scale_fill.py:
 Config keys: action (stats | stop), zones, stop_timeout.
 """
 
-from utility.log import Log
-
 from tests.rgw.scale import utils
+from utility.log import Log
 
 log = Log(__name__)
 
@@ -35,6 +34,7 @@ def run(**kw):
         return 1
 
     if action == "stop":
+
         def _stop(item):
             zone, node = item
             return utils.stop_worker(node, timeout=stop_timeout)
@@ -64,15 +64,26 @@ def run(**kw):
             totals["alive"] += 1
         zone_totals = per_zone.setdefault(
             zone,
-            {"workers": 0, "alive": 0, "errors": 0,
-             "steady_ops_read": 0, "steady_ops_write": 0},
+            {
+                "workers": 0,
+                "alive": 0,
+                "errors": 0,
+                "steady_ops_read": 0,
+                "steady_ops_write": 0,
+            },
         )
         zone_totals["workers"] += 1
         if alive:
             zone_totals["alive"] += 1
-        for key in ("fill_bytes_written", "fill_ops_write", "steady_ops_read",
-                    "steady_ops_write", "steady_bytes_read",
-                    "steady_bytes_written", "errors"):
+        for key in (
+            "fill_bytes_written",
+            "fill_ops_write",
+            "steady_ops_read",
+            "steady_ops_write",
+            "steady_bytes_read",
+            "steady_bytes_written",
+            "errors",
+        ):
             value = int(stats.get(key, 0) or 0)
             totals[key] += value
             if key in zone_totals:

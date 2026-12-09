@@ -12,9 +12,8 @@ Scenario selection via suite config ``scenarios: [R13, ...]``.
 import time
 
 from ceph.ceph import CommandFailed
-from utility.log import Log
-
 from tests.rgw.scale import utils
+from utility.log import Log
 
 log = Log(__name__)
 
@@ -67,8 +66,7 @@ def control_pool_osd(ctx):
 
 def _metadata_latency_script():
     """Client script: measure metadata op latency repeatedly."""
-    return utils.client_script(
-        """
+    return utils.client_script("""
 def main():
     import time
     params = PARAMS
@@ -83,8 +81,7 @@ def main():
     latencies.sort()
     RESULT({"n": len(latencies), "p50": latencies[len(latencies)//2],
             "p90": latencies[int(len(latencies)*0.9)], "max": latencies[-1]})
-"""
-    )
+""")
 
 
 def measure_metadata_latency(ctx, bucket, iterations=60):
@@ -103,16 +100,14 @@ def measure_metadata_latency(ctx, bucket, iterations=60):
 
 
 def create_bucket(ctx, bucket):
-    script = utils.client_script(
-        """
+    script = utils.client_script("""
 def main():
     c = make_client(PARAMS["endpoint"], PARAMS["access_key"],
                     PARAMS["secret_key"])
     c.create_bucket(Bucket=PARAMS["bucket"])
     c.put_object(Bucket=PARAMS["bucket"], Key="seed/obj-0", Body=b"s" * 1024)
     RESULT({"created": True})
-"""
-    )
+""")
     utils.run_client_script(
         ctx.client, script, params=ctx.s3_params(bucket=bucket), name="mkbucket"
     )
@@ -154,12 +149,18 @@ def r13_watch_bounce_cache_collapse(ctx):
     )
 
     factor = ctx.config.get("degradation_factor", 10)
-    if after["p50"] > baseline["p50"] * factor and after["p90"] > baseline["p90"] * factor:
+    if (
+        after["p50"] > baseline["p50"] * factor
+        and after["p90"] > baseline["p90"] * factor
+    ):
         log.error(
             "R13 FAILED: metadata latency did not recover after watch bounce "
             "(p50 %.3f -> %.3f, p90 %.3f -> %.3f) — lru_window zeroed by "
             "invalidate_all, every get takes the write lock (suspect #6)",
-            baseline["p50"], after["p50"], baseline["p90"], after["p90"],
+            baseline["p50"],
+            after["p50"],
+            baseline["p90"],
+            after["p90"],
         )
         return False
     log.info("R13 PASS: metadata latency recovered after the watch bounce")
@@ -229,8 +230,7 @@ def r14_stale_metadata_no_expiry(ctx):
 
 def _put_bucket_tagging(ctx, endpoint, bucket, value):
     """Put bucket tagging (metadata write path that triggers notify)."""
-    script = utils.client_script(
-        """
+    script = utils.client_script("""
 def main():
     params = PARAMS
     c = make_client(params["endpoint"], params["access_key"],
@@ -239,8 +239,7 @@ def main():
         Bucket=params["bucket"],
         Tagging={"TagSet": [{"Key": "rgwscale", "Value": params["value"]}]})
     RESULT({"put": params["value"]})
-"""
-    )
+""")
     return utils.run_client_script(
         ctx.client,
         script,
@@ -251,8 +250,7 @@ def main():
 
 
 def _get_bucket_tagging(ctx, endpoint, bucket):
-    script = utils.client_script(
-        """
+    script = utils.client_script("""
 def main():
     params = PARAMS
     c = make_client(params["endpoint"], params["access_key"],
@@ -263,8 +261,7 @@ def main():
         if tag["Key"] == "rgwscale":
             value = tag["Value"]
     RESULT({"value": value})
-"""
-    )
+""")
     result = utils.run_client_script(
         ctx.client,
         script,
@@ -373,8 +370,7 @@ def r18_noncurrent_expiration_high_shards(ctx):
     keys = ctx.config.get("keys", 50)
     _create_versioned_bucket(ctx, bucket)
 
-    script = utils.client_script(
-        """
+    script = utils.client_script("""
 def main():
     params = PARAMS
     c = make_client(params["endpoint"], params["access_key"],
@@ -385,12 +381,13 @@ def main():
             c.put_object(Bucket=bucket, Key=f"nc/key-{k:04d}",
                          Body=bytes([k % 200]) * 1024)
     RESULT({"keys": params["keys"], "versions": params["versions_per_key"]})
-"""
-    )
+""")
     utils.run_client_script(
         ctx.client,
         script,
-        params=ctx.s3_params(bucket=bucket, keys=keys, versions_per_key=versions_per_key),
+        params=ctx.s3_params(
+            bucket=bucket, keys=keys, versions_per_key=versions_per_key
+        ),
         name="r18_seed_versions",
         timeout=1800,
     )
@@ -411,8 +408,7 @@ def main():
             }
         ]
     }
-    script = utils.client_script(
-        """
+    script = utils.client_script("""
 def main():
     params = PARAMS
     c = make_client(params["endpoint"], params["access_key"],
@@ -420,8 +416,7 @@ def main():
     c.put_bucket_lifecycle_configuration(
         Bucket=params["bucket"], LifecycleConfiguration=params["lifecycle"])
     RESULT({"rules": 1})
-"""
-    )
+""")
     utils.run_client_script(
         ctx.client,
         script,
@@ -433,8 +428,10 @@ def main():
     interval = ctx.config.get("lc_debug_interval", 10)
     for daemon in ctx.daemons:
         utils.ceph_config_set(
-            ctx.admin, f"client.{daemon['daemon_name']}",
-            "rgw_lc_debug_interval", str(interval),
+            ctx.admin,
+            f"client.{daemon['daemon_name']}",
+            "rgw_lc_debug_interval",
+            str(interval),
         )
     _restart_rgw(ctx)
     for _ in range(ctx.config.get("lc_rounds", 6)):
@@ -467,8 +464,7 @@ def main():
 
 
 def _create_versioned_bucket(ctx, bucket):
-    script = utils.client_script(
-        """
+    script = utils.client_script("""
 def main():
     c = make_client(PARAMS["endpoint"], PARAMS["access_key"],
                     PARAMS["secret_key"])
@@ -476,16 +472,14 @@ def main():
     c.put_bucket_versioning(
         Bucket=PARAMS["bucket"], VersioningConfiguration={"Status": "Enabled"})
     RESULT({"versioned": True})
-"""
-    )
+""")
     utils.run_client_script(
         ctx.client, script, params=ctx.s3_params(bucket=bucket), name="mkvbucket"
     )
 
 
 def _version_counts(ctx, bucket):
-    script = utils.client_script(
-        """
+    script = utils.client_script("""
 def main():
     params = PARAMS
     c = make_client(params["endpoint"], params["access_key"],
@@ -503,8 +497,7 @@ def main():
         if not token:
             break
     RESULT(counts)
-"""
-    )
+""")
     return utils.run_client_script(
         ctx.client,
         script,
@@ -542,8 +535,7 @@ def r33_cache_list_under_load(ctx):
 
     # metadata churn: many head_bucket/list_buckets cycles across many
     # buckets -> distinct cache entries
-    script = utils.client_script(
-        """
+    script = utils.client_script("""
 def main():
     import threading, time
     params = PARAMS
@@ -568,8 +560,7 @@ def main():
     stop.set()
     time.sleep(5)
     RESULT({"ops": ops["count"]})
-"""
-    )
+""")
     churn_path = "/tmp/r33_churn.py"
     payload = (
         "PARAMS = "
@@ -604,15 +595,11 @@ def main():
     started = time.time()
     listing = utils.rgw_daemon_admin_socket(node, daemon["daemon_name"], "cache list")
     list_secs = time.time() - started
-    entries = (
-        len(listing) if isinstance(listing, list) else str(listing)[:200]
-    )
+    entries = len(listing) if isinstance(listing, list) else str(listing)[:200]
     rss_after = utils.daemon_rss_kb(node, daemon["daemon_name"])
 
     # the daemon must have stayed responsive: probe via S3 during/after
-    probe = measure_metadata_latency(
-        ctx, churn_prefix + "-0000", iterations=20
-    )
+    probe = measure_metadata_latency(ctx, churn_prefix + "-0000", iterations=20)
 
     log.info(
         f"R33: cache list took {list_secs:.1f}s, entries={entries}, "

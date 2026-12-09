@@ -12,9 +12,8 @@ import json
 import time
 
 from ceph.ceph import CommandFailed
-from utility.log import Log
-
 from tests.rgw.scale import utils
+from utility.log import Log
 
 log = Log(__name__)
 
@@ -68,8 +67,10 @@ def set_lc_debug_interval(ctx, interval=None):
     daemons = utils.get_rgw_daemons(ctx.admin)
     for daemon in daemons:
         utils.ceph_config_set(
-            ctx.admin, f"client.{daemon['daemon_name']}",
-            "rgw_lc_debug_interval", str(interval),
+            ctx.admin,
+            f"client.{daemon['daemon_name']}",
+            "rgw_lc_debug_interval",
+            str(interval),
         )
     # restart via orch so the option is picked up
     for svc in _rgw_services(ctx):
@@ -85,8 +86,7 @@ def _rgw_services(ctx):
 
 def apply_lc_rule(ctx, bucket, rule):
     """Put a lifecycle configuration with one rule (client side)."""
-    script = utils.client_script(
-        """
+    script = utils.client_script("""
 def main():
     params = PARAMS
     c = make_client(params["endpoint"], params["access_key"],
@@ -95,8 +95,7 @@ def main():
         Bucket=params["bucket"], LifecycleConfiguration=params["lifecycle"])
     resp = c.get_bucket_lifecycle_configuration(Bucket=params["bucket"])
     RESULT({"rules": len(resp.get("Rules", []))})
-"""
-    )
+""")
     return utils.run_client_script(
         ctx.client,
         script,
@@ -116,8 +115,7 @@ def gc_entry_count(ctx):
 
 
 def object_exists_via_get(ctx, bucket, key, expected_size=None):
-    script = utils.client_script(
-        """
+    script = utils.client_script("""
 def main():
     params = PARAMS
     c = make_client(params["endpoint"], params["access_key"],
@@ -129,8 +127,7 @@ def main():
                 "content_ok": body == bytes([65]) * len(body)})
     except Exception as exc:
         RESULT({"exists": False, "error": str(exc)})
-"""
-    )
+""")
     result = utils.run_client_script(
         ctx.client,
         script,
@@ -178,35 +175,49 @@ def r8_lc_abort_vs_complete(ctx):
     }
     _create_bucket(ctx, bucket_a)
     apply_lc_rule(ctx, bucket_a, rule)
-    results["a"] = _r8_subcase(ctx, bucket_a, "slow-complete-obj", parts, part_mb,
-                               race_complete=False, interval=interval)
+    results["a"] = _r8_subcase(
+        ctx,
+        bucket_a,
+        "slow-complete-obj",
+        parts,
+        part_mb,
+        race_complete=False,
+        interval=interval,
+    )
 
     # ---- sub-case (b): retry-exhausted Complete vs LC abort ------------
     bucket_b = "rgwscale-r8b"
     _create_bucket(ctx, bucket_b)
     apply_lc_rule(ctx, bucket_b, rule)
-    results["b"] = _r8_subcase(ctx, bucket_b, "retry-exhausted-obj", parts, part_mb,
-                               race_complete=True, interval=interval)
+    results["b"] = _r8_subcase(
+        ctx,
+        bucket_b,
+        "retry-exhausted-obj",
+        parts,
+        part_mb,
+        race_complete=True,
+        interval=interval,
+    )
 
     if not all(results.values()):
-        log.error(f"R8 FAILED: sub-case results {results} — suspect #5: "
-                  "LC MPU abort bypasses the multipart cls lock and GCs "
-                  "committed tails")
+        log.error(
+            f"R8 FAILED: sub-case results {results} — suspect #5: "
+            "LC MPU abort bypasses the multipart cls lock and GCs "
+            "committed tails"
+        )
         return False
     log.info("R8 PASS: committed object data intact through LC abort races")
     return True
 
 
 def _create_bucket(ctx, bucket):
-    script = utils.client_script(
-        """
+    script = utils.client_script("""
 def main():
     c = make_client(PARAMS["endpoint"], PARAMS["access_key"],
                     PARAMS["secret_key"])
     c.create_bucket(Bucket=PARAMS["bucket"])
     RESULT({"created": True})
-"""
-    )
+""")
     utils.run_client_script(
         ctx.client, script, params=ctx.s3_params(bucket=bucket), name="mkbucket"
     )
@@ -214,8 +225,7 @@ def main():
 
 def _r8_subcase(ctx, bucket, key, parts, part_mb, race_complete, interval):
     """One R8 race: upload parts, Complete (clean or raced), let LC abort."""
-    script = utils.client_script(
-        """
+    script = utils.client_script("""
 def main():
     import threading, time
     params = PARAMS
@@ -266,13 +276,15 @@ def main():
     for t in threads:
         t.join(timeout=params.get("complete_timeout", 600))
     RESULT(outcome)
-"""
-    )
+""")
     result = utils.run_client_script(
         ctx.client,
         script,
         params=ctx.s3_params(
-            bucket=bucket, key=key, parts=parts, part_mb=part_mb,
+            bucket=bucket,
+            key=key,
+            parts=parts,
+            part_mb=part_mb,
             race_complete=race_complete,
         ),
         name=f"r8_race_{key}",
@@ -341,8 +353,7 @@ def r9_part_reupload_storm(ctx):
     _create_bucket(ctx, bucket)
     gc_before = gc_entry_count(ctx)
 
-    script = utils.client_script(
-        """
+    script = utils.client_script("""
 def main():
     import time
     params = PARAMS
@@ -364,8 +375,7 @@ def main():
     complete_secs = time.time() - t0
     RESULT({"reuploads": params["reuploads"], "reupload_secs": reupload_secs,
             "complete_secs": complete_secs})
-"""
-    )
+""")
     result = utils.run_client_script(
         ctx.client,
         script,
@@ -422,8 +432,7 @@ def r10_mpu_omap_gap(ctx):
     part_kb = ctx.config.get("part_size_kb", 64)
     _create_bucket(ctx, bucket)
 
-    script = utils.client_script(
-        """
+    script = utils.client_script("""
 def main():
     import time
     params = PARAMS
@@ -456,8 +465,7 @@ def main():
     RESULT({"upload_id": uid, "list_secs": list_secs,
             "complete_secs": time.time() - t0, "complete_ok": True,
             "listed_parts": len(lp.get("Parts", []))})
-"""
-    )
+""")
     result = utils.run_client_script(
         ctx.client,
         script,
@@ -470,8 +478,7 @@ def main():
     gap_made = _remove_part_omap_entry(ctx, bucket, key, upload_id)
     if gap_made:
         # ListParts again with the gap in place: this is the fallback path
-        script2 = utils.client_script(
-            """
+        script2 = utils.client_script("""
 def main():
     import time
     params = PARAMS
@@ -482,8 +489,7 @@ def main():
                       UploadId=params["upload_id"], MaxParts=1000)
     RESULT({"list_secs": time.time() - t0,
             "parts": len(lp.get("Parts", []))})
-"""
-        )
+""")
         # start a fresh MPU to re-run the gapped listing on live meta
         result2 = utils.run_client_script(
             ctx.client,
@@ -586,8 +592,10 @@ def r11_mp_lock_renewal_race(ctx):
     target = f"client.{daemons[0]['daemon_name']}"
     if (
         utils.assert_option_accepted(
-            ctx.admin, "rgw_mp_lock_inject_renewal_error",
-            section=target, value="true",
+            ctx.admin,
+            "rgw_mp_lock_inject_renewal_error",
+            section=target,
+            value="true",
         )
         is None
     ):
@@ -596,9 +604,7 @@ def r11_mp_lock_renewal_race(ctx):
             "accepted on this build — cannot exercise the renewal race"
         )
         return False
-    utils.ceph_config_set(
-        ctx.admin, target, "rgw_mp_lock_inject_delay", "5"
-    )
+    utils.ceph_config_set(ctx.admin, target, "rgw_mp_lock_inject_delay", "5")
     for svc in _rgw_services(ctx):
         utils.run_ceph(ctx.admin, f"orch restart {svc}", timeout=600)
     time.sleep(30)
@@ -608,8 +614,7 @@ def r11_mp_lock_renewal_race(ctx):
     parts = ctx.config.get("parts", 50)
     part_mb = ctx.config.get("part_size_mb", 8)
 
-    script = utils.client_script(
-        """
+    script = utils.client_script("""
 def main():
     import threading, time
     params = PARAMS
@@ -648,8 +653,7 @@ def main():
     for t in threads:
         t.join(timeout=params.get("timeout", 600))
     RESULT({"upload_id": uid, "outcome": outcome})
-"""
-    )
+""")
     result = utils.run_client_script(
         ctx.client,
         script,
@@ -667,7 +671,9 @@ def main():
     log.info(f"R11 racing Completes outcome: {result['outcome']}")
 
     # undo the injectors before verifying
-    utils.ceph_config_set(ctx.admin, target, "rgw_mp_lock_inject_renewal_error", "false")
+    utils.ceph_config_set(
+        ctx.admin, target, "rgw_mp_lock_inject_renewal_error", "false"
+    )
     utils.ceph_config_set(ctx.admin, target, "rgw_mp_lock_inject_delay", "0")
     for svc in _rgw_services(ctx):
         utils.run_ceph(ctx.admin, f"orch restart {svc}", timeout=600)
@@ -693,8 +699,7 @@ def main():
 
 
 def _object_version_count(ctx, bucket, key):
-    script = utils.client_script(
-        """
+    script = utils.client_script("""
 def main():
     params = PARAMS
     c = make_client(params["endpoint"], params["access_key"],
@@ -704,8 +709,7 @@ def main():
         RESULT({"versions": len(vs.get("Versions", []))})
     except Exception as exc:
         RESULT({"versions": None, "error": str(exc)})
-"""
-    )
+""")
     result = utils.run_client_script(
         ctx.client,
         script,
@@ -734,8 +738,7 @@ def r12_gc_cache_flag_orphans(ctx):
     count = ctx.config.get("objects_count", 200)
 
     def _upload_and_delete(keys):
-        script = utils.client_script(
-            """
+        script = utils.client_script("""
 def main():
     params = PARAMS
     c = make_client(params["endpoint"], params["access_key"],
@@ -745,14 +748,11 @@ def main():
     for key in params["keys"]:
         c.delete_object(Bucket=params["bucket"], Key=key)
     RESULT({"deleted": len(params["keys"])})
-"""
-        )
+""")
         return utils.run_client_script(
             ctx.client,
             script,
-            params=ctx.s3_params(
-                bucket=bucket, keys=[f"gc/{i:05d}" for i in keys]
-            ),
+            params=ctx.s3_params(bucket=bucket, keys=[f"gc/{i:05d}" for i in keys]),
             name="r12_upload_delete",
             timeout=1800,
         )
@@ -761,7 +761,8 @@ def main():
 
     def _data_objects():
         out, _ = ctx.ops.exec_command(
-            sudo=True, cmd=f"rados -p {data_pool} ls 2>/dev/null | wc -l",
+            sudo=True,
+            cmd=f"rados -p {data_pool} ls 2>/dev/null | wc -l",
             timeout=300,
         )
         return int(utils._read(out).strip() or 0)
@@ -796,15 +797,19 @@ def main():
 def _bucket_data_pool(ctx, bucket):
     stats = utils.rgw_admin_json(ctx.ops, f"bucket stats --bucket={bucket}")
     pool = (
-        stats.get("pool") or stats.get("data_pool")
+        stats.get("pool")
+        or stats.get("data_pool")
         or stats.get("bucket_layout", {}).get("pool")
     )
     if not pool:
         # fall back: first pool named *.rgw.buckets.data / *.data
         pools = utils.run_ceph(ctx.admin, "osd pool ls")
         candidates = [
-            p for p in pools.split() if p.endswith("rgw.buckets.data") or
-            p.endswith(".buckets.data") or p.endswith(".data")
+            p
+            for p in pools.split()
+            if p.endswith("rgw.buckets.data")
+            or p.endswith(".buckets.data")
+            or p.endswith(".data")
         ]
         pool = candidates[0] if candidates else pools.split()[-1]
     return pool

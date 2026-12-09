@@ -22,13 +22,12 @@ Requires the background workers from test_rgw_scale_fill.py to be running
 import time
 
 from ceph.waiter import WaitUntil
-from utility.log import Log
-
 from tests.rgw.scale import utils
+from utility.log import Log
 
 log = Log(__name__)
 
-PUT_SCRIPT = '''\
+PUT_SCRIPT = """\
 import json
 import sys
 
@@ -64,9 +63,9 @@ def main():
 
 
 main()
-'''.replace("__MARKER__", utils.RESULT_MARKER)
+""".replace("__MARKER__", utils.RESULT_MARKER)
 
-GET_SCRIPT = '''\
+GET_SCRIPT = """\
 import json
 import sys
 
@@ -105,7 +104,7 @@ def main():
 
 
 main()
-'''.replace("__MARKER__", utils.RESULT_MARKER)
+""".replace("__MARKER__", utils.RESULT_MARKER)
 
 
 def _run_script_on_clients(items, script, params_fn, timeout):
@@ -134,8 +133,7 @@ def _run_script_on_clients(items, script, params_fn, timeout):
         result = utils._extract_result(stdout)
         if result is None:
             raise RuntimeError(
-                f"script on {node.hostname} produced no result:\n"
-                f"{stdout[-2000:]}"
+                f"script on {node.hostname} produced no result:\n" f"{stdout[-2000:]}"
             )
         return result
 
@@ -144,11 +142,7 @@ def _run_script_on_clients(items, script, params_fn, timeout):
 
 def _zone_rgw_daemons(admin, service_name):
     daemons = utils.run_ceph_json(admin, "orch ps --format json")
-    return [
-        d
-        for d in daemons
-        if d.get("service_name") == service_name
-    ]
+    return [d for d in daemons if d.get("service_name") == service_name]
 
 
 # ---------------------------------------------------------------------------
@@ -213,11 +207,15 @@ def zone_down_cross_zone_writes(cluster, config):
         return params
 
     results = _run_script_on_clients(
-        items, PUT_SCRIPT, params_fn,
+        items,
+        PUT_SCRIPT,
+        params_fn,
         timeout=config.get("write_timeout", 3600),
     )
     failures = [(n.hostname, r) for n, r in results if isinstance(r, Exception)]
-    written = sum(r.get("written", 0) for _, r in results if not isinstance(r, Exception))
+    written = sum(
+        r.get("written", 0) for _, r in results if not isinstance(r, Exception)
+    )
     errors = [
         (n.hostname, r.get("errors"))
         for n, r in results
@@ -252,7 +250,9 @@ def zone_down_cross_zone_writes(cluster, config):
     )
     reader = utils.nodes_in_zone(cluster, read_zone, role="client")[0]
     read_result = _run_script_on_clients(
-        [(read_zone, reader)], GET_SCRIPT, lambda z, n: read_params,
+        [(read_zone, reader)],
+        GET_SCRIPT,
+        lambda z, n: read_params,
         timeout=1800,
     )[0][1]
     if isinstance(read_result, Exception) or read_result.get("keys") != expected:
@@ -353,7 +353,9 @@ def zone_reconfig_io_impact(cluster, config):
     if after < before * config.get("recovery_floor", 0.5):
         log.error(
             "TC-ZR FAILED: IO did not recover after zone reconfig "
-            "(%.1f -> %.1f ops/s)", before, after
+            "(%.1f -> %.1f ops/s)",
+            before,
+            after,
         )
         return False
     log.info("TC-ZR PASS: zone reconfig IO impact measured and recovered")

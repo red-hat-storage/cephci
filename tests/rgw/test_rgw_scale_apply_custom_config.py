@@ -17,9 +17,8 @@ Config keys (all optional):
 Entry point: run(**kw) — returns 0 when the custom config is in force.
 """
 
-from utility.log import Log
-
 from tests.rgw.scale import custom_conf, utils
+from utility.log import Log
 
 log = Log(__name__)
 

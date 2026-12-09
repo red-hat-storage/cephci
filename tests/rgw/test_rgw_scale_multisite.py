@@ -24,9 +24,8 @@ import time
 
 from ceph.ceph import CommandFailed
 from ceph.waiter import WaitUntil
-from utility.log import Log
-
 from tests.rgw.scale import utils
+from utility.log import Log
 
 log = Log(__name__)
 
@@ -96,8 +95,7 @@ class MultiSiteContext:
 # ---------------------------------------------------------------------------
 def _bucket_keys(ctx, endpoint, bucket, prefix=""):
     """List object keys in a bucket at one zone (client side)."""
-    script = utils.client_script(
-        """
+    script = utils.client_script("""
 def main():
     params = PARAMS
     c = make_client(params["endpoint"], params["access_key"],
@@ -115,14 +113,11 @@ def main():
         if not token:
             break
     RESULT({"keys": sorted(keys)})
-"""
-    )
+""")
     result = utils.run_client_script(
         ctx.client,
         script,
-        params=dict(
-            ctx.s3_params(endpoint=endpoint), bucket=bucket, prefix=prefix
-        ),
+        params=dict(ctx.s3_params(endpoint=endpoint), bucket=bucket, prefix=prefix),
         name="bucket_keys",
         timeout=900,
     )
@@ -130,15 +125,13 @@ def main():
 
 
 def _create_bucket(ctx, bucket, endpoint=None):
-    script = utils.client_script(
-        """
+    script = utils.client_script("""
 def main():
     c = make_client(PARAMS["endpoint"], PARAMS["access_key"],
                     PARAMS["secret_key"])
     c.create_bucket(Bucket=PARAMS["bucket"])
     RESULT({"created": True})
-"""
-    )
+""")
     utils.run_client_script(
         ctx.client,
         script,
@@ -148,8 +141,7 @@ def main():
 
 
 def _upload_objects(ctx, bucket, count, prefix="obj/", endpoint=None):
-    script = utils.client_script(
-        """
+    script = utils.client_script("""
 def main():
     c = make_client(PARAMS["endpoint"], PARAMS["access_key"],
                     PARAMS["secret_key"])
@@ -158,14 +150,15 @@ def main():
                      Key=f"{PARAMS['prefix']}{i:06d}",
                      Body=b"m" * 1024)
     RESULT({"uploaded": PARAMS["count"]})
-"""
-    )
+""")
     utils.run_client_script(
         ctx.client,
         script,
         params=ctx.s3_params(
-            endpoint=endpoint or ctx.endpoint_pri, bucket=bucket,
-            count=count, prefix=prefix,
+            endpoint=endpoint or ctx.endpoint_pri,
+            bucket=bucket,
+            count=count,
+            prefix=prefix,
         ),
         name="upload_objects",
         timeout=3600,
@@ -287,8 +280,7 @@ def r16_lc_slow_osd_divergence(ctx):
     wait_for_sync(ctx)
 
     # LC rule expiring only the old/ prefix
-    script = utils.client_script(
-        """
+    script = utils.client_script("""
 def main():
     c = make_client(PARAMS["endpoint"], PARAMS["access_key"],
                     PARAMS["secret_key"])
@@ -299,8 +291,7 @@ def main():
             "Filter": {"Prefix": PARAMS["expire_prefix"]},
             "Expiration": {"Days": 1}}]})
     RESULT({"rules": 1})
-"""
-    )
+""")
     utils.run_client_script(
         ctx.client,
         script,
@@ -312,8 +303,10 @@ def main():
     interval = ctx.config.get("lc_debug_interval", 10)
     for daemon in utils.get_rgw_daemons(ctx.admin):
         utils.ceph_config_set(
-            ctx.admin, f"client.{daemon['daemon_name']}",
-            "rgw_lc_debug_interval", str(interval),
+            ctx.admin,
+            f"client.{daemon['daemon_name']}",
+            "rgw_lc_debug_interval",
+            str(interval),
         )
 
     # slow down an OSD serving the index pool during LC processing
@@ -457,8 +450,7 @@ def r22_peer_flap_sync_recovery(ctx):
     _create_bucket(ctx, bucket)
 
     # continuous writes on the primary
-    writer = utils.client_script(
-        """
+    writer = utils.client_script("""
 def main():
     import time
     params = PARAMS
@@ -475,14 +467,11 @@ def main():
         i += 1
         time.sleep(0.1)
     RESULT({"written": i})
-"""
-    )
+""")
     _run_bg(
         ctx,
         writer,
-        ctx.s3_params(
-            bucket=bucket, duration=flaps * (down_secs + 30) + 120
-        ),
+        ctx.s3_params(bucket=bucket, duration=flaps * (down_secs + 30) + 120),
         name="r22_writer",
     )
 
@@ -502,9 +491,7 @@ def main():
         time.sleep(30)
         log.info(f"R22: flap {flap + 1}/{flaps} done")
 
-    result = _bg_result(
-        ctx, "r22_writer", timeout=flaps * (down_secs + 30) + 900
-    )
+    result = _bg_result(ctx, "r22_writer", timeout=flaps * (down_secs + 30) + 900)
     recovered = wait_for_sync(ctx, timeout=ctx.config.get("catchup_timeout", 1800))
 
     # error repo must not have become an omap hot spot
@@ -608,8 +595,7 @@ def r23_stalled_sync_rss(ctx):
     stall_secs = ctx.config.get("stall_secs", 300)
 
     # writes across many buckets (sharing the 128 datalog shards)
-    writer = utils.client_script(
-        """
+    writer = utils.client_script("""
 def main():
     import time
     params = PARAMS
@@ -628,8 +614,7 @@ def main():
         i += 1
         time.sleep(0.05)
     RESULT({"written": written, "buckets": params["buckets"]})
-"""
-    )
+""")
     prefix = f"rgwscale-r23-{int(time.time())}"
     duration = stall_secs + ctx.config.get("drain_secs", 600)
     _run_bg(
@@ -657,7 +642,9 @@ def main():
     sec_node = ctx.sec_rgw
     for _ in range(stall_secs // 30):
         pri_rss_samples.append(
-            utils.daemon_rss_kb(ctx.rgw, utils.get_rgw_daemons(ctx.admin)[0]["daemon_name"])
+            utils.daemon_rss_kb(
+                ctx.rgw, utils.get_rgw_daemons(ctx.admin)[0]["daemon_name"]
+            )
         )
         time.sleep(30)
     log.info(

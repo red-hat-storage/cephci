@@ -23,9 +23,8 @@ import time
 
 from ceph.ceph import CommandFailed
 from ceph.waiter import WaitUntil
-from utility.log import Log
-
 from tests.rgw.scale import utils
+from utility.log import Log
 
 log = Log(__name__)
 
@@ -56,9 +55,7 @@ def run(**kw):
     access_key = config.get("access_key", "RGWSCALECAMPAINKEY1")
     secret_key = config.get("secret_key", "rgwScaleCampaignSecretValue001")
     fill_target = config.get("fill_target_percent", 10)
-    size_range = config.get(
-        "object_size_range", [64 * 1024, 16 * 1024 * 1024]
-    )
+    size_range = config.get("object_size_range", [64 * 1024, 16 * 1024 * 1024])
     read_ratio = config.get("read_ratio", 0.7)
     bg_per_zone = config.get("bg_clients_per_zone", 5)
     fill_timeout = config.get("fill_timeout", 86400)
@@ -107,9 +104,7 @@ def run(**kw):
     if not total_bytes:
         raise RuntimeError("could not read cluster capacity via ceph df")
     target_used = used_before + total_bytes * fill_target / 100.0
-    per_worker = int(
-        (target_used - used_before) / max(len(all_clients), 1)
-    )
+    per_worker = int((target_used - used_before) / max(len(all_clients), 1))
     log.info(
         f"fill target: {fill_target}% of {total_bytes / 2**40:.1f} TiB raw "
         f"-> {per_worker / 2**30:.1f} GiB per worker "

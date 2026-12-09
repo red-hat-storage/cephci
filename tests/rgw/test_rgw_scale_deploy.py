@@ -31,9 +31,8 @@ import json
 import time
 
 from ceph.waiter import WaitUntil
-from utility.log import Log
-
 from tests.rgw.scale import utils
+from utility.log import Log
 
 log = Log(__name__)
 
@@ -46,11 +45,7 @@ def _roles(node):
 
 def _ceph_hosts(cluster):
     """Conf nodes that belong to the ceph cluster (clients/haproxy excluded)."""
-    return [
-        n
-        for n in cluster.get_nodes()
-        if any(r in CEPH_ROLES for r in _roles(n))
-    ]
+    return [n for n in cluster.get_nodes() if any(r in CEPH_ROLES for r in _roles(n))]
 
 
 def _labels_for(node):
@@ -169,8 +164,7 @@ def run(**kw):
     to_add = [
         n
         for n in ceph_nodes
-        if n.hostname.split(".")[0] not in present
-        and n.hostname not in present
+        if n.hostname.split(".")[0] not in present and n.hostname not in present
     ]
     log.info(
         f"burst host add: {len(to_add)} ceph hosts ({len(present)} already "
@@ -178,9 +172,7 @@ def run(**kw):
     )
     t0 = time.time()
     _apply_spec(admin, _host_spec(cluster), "rgw_scale_hosts")
-    hosts = _wait_hosts(
-        admin, expected_hosts, host_timeout, exclude=non_cluster
-    )
+    hosts = _wait_hosts(admin, expected_hosts, host_timeout, exclude=non_cluster)
     log.info(
         f"all {len(hosts)} ceph hosts online in {time.time() - t0:.0f}s; "
         "no client/haproxy host leaked into the cluster"
@@ -193,13 +185,9 @@ def run(**kw):
     mgr_hosts = sorted(
         n.hostname.split(".")[0] for n in ceph_nodes if "mgr" in _roles(n)
     )
-    _apply_spec(
-        admin, _svc_doc("mon", None, {"hosts": mon_hosts}), "rgw_scale_mon"
-    )
+    _apply_spec(admin, _svc_doc("mon", None, {"hosts": mon_hosts}), "rgw_scale_mon")
     _wait_daemons(admin, "mon", mon_count, service_timeout)
-    _apply_spec(
-        admin, _svc_doc("mgr", None, {"hosts": mgr_hosts}), "rgw_scale_mgr"
-    )
+    _apply_spec(admin, _svc_doc("mgr", None, {"hosts": mgr_hosts}), "rgw_scale_mgr")
     _wait_daemons(admin, "mgr", mgr_count, service_timeout)
     log.info(f"mon ({len(mon_hosts)}) and mgr ({len(mgr_hosts)}) deployed")
 
@@ -277,8 +265,7 @@ def run(**kw):
     )
     if rgw_total != len(zones) * rgw_per_zone:
         log.error(
-            f"expected {len(zones) * rgw_per_zone} RGW daemons, "
-            f"found {rgw_total}"
+            f"expected {len(zones) * rgw_per_zone} RGW daemons, " f"found {rgw_total}"
         )
         return 1
 

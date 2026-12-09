@@ -22,9 +22,8 @@ import time
 
 from ceph.ceph import CommandFailed
 from ceph.waiter import WaitUntil
-from utility.log import Log
-
 from tests.rgw.scale import utils
+from utility.log import Log
 
 log = Log(__name__)
 
@@ -69,8 +68,7 @@ class ScaleContext:
 # ---------------------------------------------------------------------------
 def _upload_script():
     """Client script: create a bucket and lay out keys per a prefix plan."""
-    return utils.client_script(
-        """
+    return utils.client_script("""
 def main():
     params = PARAMS
     c = make_client(params["endpoint"], params["access_key"],
@@ -85,8 +83,7 @@ def main():
     for key in keys:
         c.put_object(Bucket=bucket, Key=key, Body=body)
     RESULT({"bucket": bucket, "keys": len(keys)})
-"""
-    )
+""")
 
 
 def create_bucket_with_layout(ctx, bucket, layout, object_size=1024):
@@ -172,8 +169,7 @@ def r1_ordered_delimiter_listing(ctx):
         ctx, "rgwscale-r1-ordered", layout, num_shards=ctx.config.get("shards", 16)
     )
 
-    script = utils.client_script(
-        """
+    script = utils.client_script("""
 def main():
     params = PARAMS
     c = make_client(params["endpoint"], params["access_key"],
@@ -192,8 +188,7 @@ def main():
             "key_count": resp.get("KeyCount"),
         }
     RESULT(out)
-"""
-    )
+""")
     result = utils.run_client_script(
         ctx.client,
         script,
@@ -240,9 +235,7 @@ def r2_queued_ordered_reshard(ctx):
     """
     bucket = "rgwscale-r2-ordered"
     layout = [("data/", 60)]
-    make_ordered_bucket(
-        ctx, bucket, layout, num_shards=ctx.config.get("shards", 32)
-    )
+    make_ordered_bucket(ctx, bucket, layout, num_shards=ctx.config.get("shards", 32))
     layout_info = bucket_index_layout(ctx, bucket)
     log.info(f"R2 bucket layout after queued reshard: {layout_info['layout']}")
 
@@ -263,7 +256,9 @@ def r2_queued_ordered_reshard(ctx):
         )
         probe = _delimiter_probe(ctx, bucket, "data/")
         if probe and probe["prefixes"]:
-            log.info("R2 PASS (behavioural): delimiter listing works on resharded bucket")
+            log.info(
+                "R2 PASS (behavioural): delimiter listing works on resharded bucket"
+            )
             return True
         log.error(
             "R2 FAILED (behavioural): delimiter listing broken on bucket "
@@ -275,8 +270,7 @@ def r2_queued_ordered_reshard(ctx):
 
 
 def _delimiter_probe(ctx, bucket, prefix):
-    script = utils.client_script(
-        """
+    script = utils.client_script("""
 def main():
     params = PARAMS
     c = make_client(params["endpoint"], params["access_key"],
@@ -287,8 +281,7 @@ def main():
         "keys": sorted(e["Key"] for e in resp.get("Contents", [])),
         "prefixes": sorted(p["Prefix"] for p in resp.get("CommonPrefixes", [])),
     })
-"""
-    )
+""")
     return utils.run_client_script(
         ctx.client,
         script,
@@ -316,16 +309,12 @@ def r3_obi_shard_count_stats(ctx):
     )
 
     # set a bucket quota just above usage, then ask for stats
-    utils.rgw_admin(
-        ctx.ops, f"quota set --bucket={bucket} --max-size={count * 4096}"
-    )
+    utils.rgw_admin(ctx.ops, f"quota set --bucket={bucket} --max-size={count * 4096}")
     started = time.time()
     stats = utils.rgw_admin_json(ctx.ops, f"bucket stats --bucket={bucket}")
     stats_latency = time.time() - started
     num_objects = stats.get("usage", {}).get("rgw.main", {}).get("num_objects", -1)
-    log.info(
-        f"R3 bucket stats: latency={stats_latency:.1f}s num_objects={num_objects}"
-    )
+    log.info(f"R3 bucket stats: latency={stats_latency:.1f}s num_objects={num_objects}")
     if stats_latency > ctx.config.get("stats_timeout", 120):
         log.error(
             "R3 FAILED: bucket stats took %.1fs (> %ss) — async stats fan-out "
@@ -336,8 +325,7 @@ def r3_obi_shard_count_stats(ctx):
         return False
 
     # quota enforcement: a PUT beyond the quota must be rejected
-    script = utils.client_script(
-        """
+    script = utils.client_script("""
 def main():
     params = PARAMS
     c = make_client(params["endpoint"], params["access_key"],
@@ -352,8 +340,7 @@ def main():
         err = str(exc)
         quota_hit = "QuotaExceed" in str(exc) or "quota" in str(exc).lower()
     RESULT({"quota_hit": quota_hit, "error": err})
-"""
-    )
+""")
     result = utils.run_client_script(
         ctx.client,
         script,
@@ -438,8 +425,7 @@ def r6_hostile_list_97_shards(ctx):
     count = ctx.config.get("objects_count", 5000)
     create_bucket_with_layout(ctx, bucket, [("obj/", count)])
 
-    script = utils.client_script(
-        """
+    script = utils.client_script("""
 def main():
     import time
     params = PARAMS
@@ -465,8 +451,7 @@ def main():
         "max": latencies[-1],
         "total": sum(latencies),
     })
-"""
-    )
+""")
     result = utils.run_client_script(
         ctx.client,
         script,
@@ -516,8 +501,7 @@ def r7_list_vs_crashed_mpu(ctx):
 
     # start background MPU uploads (several parts, slow bodies) and crash one
     # RGW mid-UploadPart
-    uploaders = utils.client_script(
-        """
+    uploaders = utils.client_script("""
 def main():
     import threading, time
     params = PARAMS
@@ -551,8 +535,7 @@ def main():
     sys.stdout.flush()
     for t in threads:
         t.join()
-"""
-    )
+""")
     # run uploaders as a background process on the client
     upload_path = "/tmp/r7_uploaders.py"
     payload = "PARAMS = " + repr(ctx.s3_params()) + "\n" + uploaders
@@ -573,8 +556,7 @@ def main():
         log.warning("R7: could not SIGKILL an RGW daemon; continuing with MPUs only")
 
     # concurrent LISTs against the same bucket
-    lister = utils.client_script(
-        """
+    lister = utils.client_script("""
 def main():
     import time
     params = PARAMS
@@ -592,8 +574,7 @@ def main():
     latencies.sort()
     RESULT({"n": len(latencies), "p50": latencies[len(latencies)//2] if latencies else 0,
             "max": latencies[-1] if latencies else 0, "errors": errors[:10]})
-"""
-    )
+""")
     result = utils.run_client_script(
         ctx.client,
         lister,
@@ -606,9 +587,7 @@ def main():
 
     # bring the killed daemon back
     if killed:
-        utils.run_ceph(
-            ctx.admin, f"orch daemon start {daemon['daemon_name']}"
-        )
+        utils.run_ceph(ctx.admin, f"orch daemon start {daemon['daemon_name']}")
         utils.wait_for_healthy(ctx.admin, timeout=900)
 
     threshold = ctx.config.get("latency_threshold", 30)
@@ -633,9 +612,7 @@ def main():
 
 def _kill9_daemon(ctx, daemon_name, hostname):
     """SIGKILL a cephadm daemon container from its host."""
-    node = next(
-        (n for n in ctx.rgw_nodes if n.hostname == hostname), ctx.rgw_nodes[0]
-    )
+    node = next((n for n in ctx.rgw_nodes if n.hostname == hostname), ctx.rgw_nodes[0])
     try:
         node.exec_command(
             sudo=True,

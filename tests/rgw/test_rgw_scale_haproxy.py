@@ -12,9 +12,8 @@ Config keys: zones, rgw_port, haproxy_port, rgw_per_zone.
 """
 
 from ceph.waiter import WaitUntil
-from utility.log import Log
-
 from tests.rgw.scale import utils
+from utility.log import Log
 
 log = Log(__name__)
 
@@ -57,9 +56,7 @@ backend rgw_backend
 
 
 def _install(node):
-    node.exec_command(
-        sudo=True, cmd="yum install -y haproxy", timeout=900
-    )
+    node.exec_command(sudo=True, cmd="yum install -y haproxy", timeout=900)
 
 
 def _write_conf(node, port, servers):
@@ -117,20 +114,15 @@ def run(**kw):
         )
         _install(haproxy)
         _write_conf(haproxy, haproxy_port, servers)
-        haproxy.exec_command(
-            sudo=True, cmd="systemctl restart haproxy", timeout=300
-        )
-        haproxy.exec_command(
-            sudo=True, cmd="systemctl enable haproxy", timeout=120
-        )
+        haproxy.exec_command(sudo=True, cmd="systemctl restart haproxy", timeout=300)
+        haproxy.exec_command(sudo=True, cmd="systemctl enable haproxy", timeout=120)
 
         # backends must come up: gate on the RGW server count
         for waiter in WaitUntil(timeout=600, interval=15):
             if _healthy_backends(haproxy, rgw_per_zone):
                 break
             log.info(
-                f"waiting for {zone} haproxy backends "
-                f"({rgw_per_zone} RGW servers)"
+                f"waiting for {zone} haproxy backends " f"({rgw_per_zone} RGW servers)"
             )
         else:
             # non-fatal: socat/stats may be unavailable; the fill step will
