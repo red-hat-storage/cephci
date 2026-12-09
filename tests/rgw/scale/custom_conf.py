@@ -28,8 +28,6 @@ Options deliberately NOT applied and why (see scenarios doc §1.2 / §4):
                                          matters more than diagnosability
 """
 
-import json
-
 from ceph.ceph import CommandFailed
 from tests.rgw.scale import utils
 from utility.log import Log
@@ -120,8 +118,11 @@ def apply_custom_config(cluster, config=None):
     Args:
         cluster: cephci cluster object
         config (dict):
-            rgw_service_id (str): apply client.rgw options to this service
-                section (default: every rgw service found via orch)
+            rgw_service_id (str|list): apply client.rgw options to this
+                service section, as a bare id ("zone-1") or a full orch
+                service name ("rgw.zone-1", as ``orch ls`` reports and the
+                suites configure); default: every rgw service found via
+                orch
             apply_memory_targets (bool): also apply the 128G/40G memory
                 targets (default False — lab nodes are smaller)
             apply_debug_quiet (bool): also set debug_rgw=0/5 (default False)
@@ -146,18 +147,22 @@ def apply_custom_config(cluster, config=None):
         for section, opts in DEBUG_QUIET.items():
             sections.setdefault(section, {}).update(opts)
 
-    # resolve rgw service sections
+    # resolve rgw service sections; both bare ids ("zone-1") and full
+    # service names ("rgw.zone-1", as orch ls reports and the suites
+    # configure) are accepted and normalized to the bare id
     rgw_sections = []
     service_id = config.get("rgw_service_id")
     if isinstance(service_id, list):
-        rgw_sections = [f"client.rgw.{s}" for s in service_id]
+        rgw_sections = [
+            f"client.rgw.{utils.normalize_service_id(s)}" for s in service_id
+        ]
     elif service_id:
-        rgw_sections = [f"client.rgw.{service_id}"]
+        rgw_sections = [f"client.rgw.{utils.normalize_service_id(service_id)}"]
     else:
         # service names from orch ls look like "rgw.<svc_id>"; the config
         # section for every daemon of that service is "client.rgw.<svc_id>"
         # (a prefix of each daemon name "rgw.<svc_id>.<host>")
-        rgw_sections = [f"client.{svc}" for svc in run_orch_services(admin)]
+        rgw_sections = [f"client.{svc}" for svc in utils.rgw_service_names(admin)]
     if not rgw_sections:
         rgw_sections = ["client.rgw"]
 
@@ -259,23 +264,19 @@ def verify_custom_config(cluster, config=None):
 
 
 def restart_rgw_services(cluster, config=None):
-    """Restart all rgw services so stored config takes effect."""
+    """Restart all rgw services so stored config takes effect.
+
+    rgw_service_id accepts the same forms as apply_custom_config (a bare
+    id, a full service name, or a list of either); the default restarts
+    every rgw service the orchestrator knows.
+    """
     config = config or {}
     admin = utils.get_admin_node(cluster)
     service_id = config.get("rgw_service_id")
     if isinstance(service_id, list):
-        return [utils.restart_rgw_service(admin, s) for s in service_id]
-    if service_id:
-        return [utils.restart_rgw_service(admin, service_id)]
-
-    services = run_orch_services(admin)
-    restarted = []
-    for svc in services:
-        restarted.append(utils.restart_rgw_service(admin, svc))
-    return restarted
-
-
-def run_orch_services(admin):
-    """Distinct rgw service names (rgw.<id>) known to orchestrator."""
-    out = utils.run_ceph(admin, "orch ls --service-type rgw --format json")
-    return [svc["service_name"] for svc in json.loads(out)]
+        ids = [utils.normalize_service_id(s) for s in service_id]
+    elif service_id:
+        ids = [utils.normalize_service_id(service_id)]
+    else:
+        ids = [utils.normalize_service_id(s) for s in utils.rgw_service_names(admin)]
+    return [utils.restart_rgw_service(admin, i) for i in ids]

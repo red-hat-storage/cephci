@@ -6,8 +6,9 @@ services so the options take effect, and verifies the effective values on
 the live daemons.
 
 Config keys (all optional):
-    rgw_service_id:        limit client.rgw options to one service (str or
-                           list of services)
+    rgw_service_id:        limit client.rgw options to these services (str
+                           or list; bare id "zone-1" or full service name
+                           "rgw.zone-1")
     apply_memory_targets:  also apply 128G mon / 40G osd targets (lab: no)
     apply_debug_quiet:     also set debug_rgw=0/5 (default: keep logs)
     skip:                  list of option names to skip
