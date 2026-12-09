@@ -1,0 +1,73 @@
+# System Under Test environment configuration for the RGW scale review
+# MULTISITE scenarios (R4, R16, R17 — ordered-bucket conversion vs peer
+# sync, LC truncation divergence, reshard under lagging secondary).
+#
+# Small two-cluster topology run under the custom chunk-size configuration
+# (16M chunks / 64M windows etc., applied post-deploy by the config-store
+# step in the matching multisite suite under suites/umbrella/rgw/).
+#
+# Two clusters (primary + secondary) form one realm; the realm/zonegroup/
+# zone wiring is done by that suite after both clusters are deployed.
+# Each cluster: mon/mgr/osd + 1 RGW node + client.
+globals:
+  - ceph-cluster:
+      name: ceph-pri
+
+      node1:
+        disk-size: 15
+        no-of-volumes: 3
+        role:
+          - _admin
+          - installer
+          - mgr
+          - mon
+          - osd
+
+      node2:
+        disk-size: 15
+        no-of-volumes: 3
+        role:
+          - mon
+          - osd
+
+      node3:
+        disk-size: 15
+        no-of-volumes: 3
+        role:
+          - osd
+          - rgw
+
+      node4:
+        role:
+          - client
+
+  - ceph-cluster:
+      name: ceph-sec
+
+      node1:
+        disk-size: 15
+        no-of-volumes: 3
+        role:
+          - _admin
+          - installer
+          - mgr
+          - mon
+          - osd
+
+      node2:
+        disk-size: 15
+        no-of-volumes: 3
+        role:
+          - mon
+          - osd
+
+      node3:
+        disk-size: 15
+        no-of-volumes: 3
+        role:
+          - osd
+          - rgw
+
+      node4:
+        role:
+          - client

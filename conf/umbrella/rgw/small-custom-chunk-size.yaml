@@ -1,0 +1,62 @@
+# System Under Test environment configuration for the RGW scale review
+# campaign (R1-R33, rgw_scale_review_test_scenarios.md).
+#
+# Mirrors the shape of the production deployment being studied (110 RGW
+# daemons on ~107 hosts, multisite peer) scaled down to an S-class lab:
+#   - 3 RGW daemons on 3 dedicated nodes (cross-daemon cache/notify and
+#     racing-Complete scenarios need >= 2 independent daemons)
+#   - mon/mgr + OSD nodes with enough volumes for the index pools
+#   - 1 client node driving the boto3 workloads
+#
+# The custom option landscape itself (rgw_max_chunk_size=16M, 97-shard
+# index override, 10M-entry LRU, ops log, ...) is applied post-deploy by
+# tests/rgw/test_rgw_scale_apply_custom_config.py — it must NOT be baked
+# into the deployment, so the cluster starts from stock defaults and the
+# apply step is the thing under observation.
+globals:
+  - ceph-cluster:
+      name: ceph
+
+      node1:
+        disk-size: 15
+        no-of-volumes: 3
+        role:
+          - _admin
+          - installer
+          - mgr
+          - mon
+          - osd
+
+      node2:
+        disk-size: 15
+        no-of-volumes: 3
+        role:
+          - mgr
+          - mon
+          - osd
+
+      node3:
+        disk-size: 15
+        no-of-volumes: 3
+        role:
+          - mon
+          - osd
+          - rgw
+
+      node4:
+        disk-size: 15
+        no-of-volumes: 3
+        role:
+          - osd
+          - rgw
+
+      node5:
+        disk-size: 15
+        no-of-volumes: 3
+        role:
+          - osd
+          - rgw
+
+      node6:
+        role:
+          - client
