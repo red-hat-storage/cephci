@@ -128,25 +128,46 @@ def wait_for_healthy(node, timeout=600, interval=15):
 # RGW service / daemon helpers
 # ---------------------------------------------------------------------------
 def get_rgw_daemons(node, service_id=None):
-    """List rgw daemon names (and hostnames) via ceph orch ps."""
+    """List rgw daemons (name, hostname, status) via ceph orch ps."""
     daemons = run_ceph_json(node, "orch ps --service-type rgw --format json")
     result = []
     for d in daemons:
         if service_id and not d["daemon_name"].startswith(f"rgw.{service_id}"):
             continue
-        result.append({"daemon_name": d["daemon_name"], "hostname": d["hostname"]})
+        result.append(
+            {
+                "daemon_name": d["daemon_name"],
+                "hostname": d["hostname"],
+                "status": d.get("status_desc", ""),
+            }
+        )
     return result
 
 
 def restart_rgw_service(node, service_id, timeout=600):
-    """Restart an rgw service and wait for daemons to come back."""
+    """Restart an rgw service and wait for its daemons to run again.
+
+    ``orch restart`` returns once the restart is scheduled, and orch ps
+    keeps listing stopped or restarting daemons, so "the daemons are
+    listed" says nothing about their state. The wait therefore checks
+    ``status_desc == running`` for every daemon of the service, like the
+    deploy gates do. The first poll is skipped so the orchestrator has a
+    beat to actually stop the daemons -- otherwise the pre-restart
+    "running" status would satisfy the check immediately.
+    """
     run_ceph(node, f"orch restart rgw.{service_id}", timeout=timeout)
+    first_poll = True
     for waiter in WaitUntil(timeout=timeout, interval=10):
         daemons = get_rgw_daemons(node, service_id)
-        if daemons and all(d["daemon_name"] for d in daemons):
-            # orch ps lists daemons again once restarted; give them a beat
+        if (
+            not first_poll
+            and daemons
+            and all(d["status"] == "running" for d in daemons)
+        ):
+            # all daemons report running; give them a beat to serve traffic
             time.sleep(10)
             return daemons
+        first_poll = False
         log.info(f"waiting for rgw.{service_id} daemons to restart")
     raise RuntimeError(f"rgw.{service_id} did not restart within {timeout}s")
 
