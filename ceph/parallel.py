@@ -58,6 +58,15 @@ from utility.log import clear_log_context, get_log_context, set_log_context
 
 logger = logging.getLogger(__name__)
 
+# Default worker count for the thread pool. ThreadPoolExecutor's own
+# default (min(32, cpu_count + 4)) couples the suite's concurrency to the
+# runner's CPU count: the same suite paced differently per agent, and the
+# call sites without an explicit bound ran 12-wide on an 8-vCPU agent no
+# matter how I/O-bound their tasks were. A fixed default decouples worker
+# concurrency from the host. Call sites needing a different width still
+# pass max_workers explicitly (provisioning, cleanup, install_prereq: 50).
+DEFAULT_MAX_WORKERS = 25
+
 
 def _run_with_log_context(fun, context, *args, **kwargs):
     """Run fun with the submitter's log context restored on this thread.
@@ -90,8 +99,15 @@ class parallel:
             thread_pool (bool)          Whether to use threads or processes.
             timeout (int | float)       Maximum allowed time.
             shutdown_cancel_pending (bool) If enabled, it would cancel pending tasks.
+            max_workers (int)           Worker count. Unspecified thread pools
+                                        use DEFAULT_MAX_WORKERS instead of the
+                                        executor's CPU-count-derived default;
+                                        process pools keep the executor
+                                        default (one per CPU).
         """
         if thread_pool:
+            if max_workers is None:
+                max_workers = DEFAULT_MAX_WORKERS
             self._executor = ThreadPoolExecutor(max_workers=max_workers)
         else:
             self._executor = ProcessPoolExecutor(max_workers=max_workers)
