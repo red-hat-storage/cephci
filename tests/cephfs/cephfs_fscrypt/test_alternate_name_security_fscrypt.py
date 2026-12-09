@@ -31,9 +31,9 @@ def tc_privilege(ctx):
     alt_utils.set_mode_and_remount(ctx, backup=True)
     alt_utils.unlock_enc(ctx, enc, ctx["src_params"])
     client.exec_command(sudo=True, cmd=f"chmod 644 {path}")
-    out, rc = client.exec_command(
-        sudo=True,
-        cmd=f"sudo -u nobody setfattr -n {XATTR} -v x {path}",
+    _, rc = alt_utils.exec_with_rc(
+        client,
+        f"sudo -u nobody setfattr -n {XATTR} -v x {path}",
         check_ec=False,
     )
     if rc == 0:
@@ -62,7 +62,7 @@ def tc_locked_cipher_read(ctx):
         return 1
 
     # Cleartext path should not work while locked
-    out, rc = client.exec_command(sudo=True, cmd=f"cat {path}", check_ec=False)
+    out, rc = alt_utils.exec_with_rc(client, f"cat {path}", check_ec=False)
     if rc == 0 and "plaintext-payload" in out:
         log.error("Locked+Normal unexpectedly returned plaintext")
         return 1
@@ -127,8 +127,14 @@ def tc_rename_long(ctx):
     )
     newest = out.strip()
     val, rc = alt_utils.getfattr(client, newest, check_ec=False)
-    if rc != 0 or not val.strip():
-        log.error("Renamed long name missing alternate_name on %s", newest)
+    # alternate_name is binary — do not .strip()
+    if rc != 0 or not alt_utils.xattr_nonempty(val):
+        log.error(
+            "Renamed long name missing alternate_name on %s rc=%s val=%r",
+            newest,
+            rc,
+            val,
+        )
         return 1
     return 0
 

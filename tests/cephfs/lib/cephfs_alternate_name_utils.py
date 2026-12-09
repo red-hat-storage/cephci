@@ -109,22 +109,38 @@ def unlock_enc(ctx, enc_path, encrypt_params):
     )
 
 
+def exec_with_rc(client, cmd, check_ec=True, **kw):
+    """
+    Run a remote command and return (stdout, exit_code).
+
+    CephNode.exec_command returns (stdout, stderr), not an exit code. Callers that
+    need the real status must read client.node.exit_status (set by exec_command).
+    """
+    out, _err = client.exec_command(sudo=True, cmd=cmd, check_ec=check_ec, **kw)
+    return (out or ""), client.node.exit_status
+
+
+def xattr_nonempty(val):
+    """True if getfattr returned a non-empty value (binary-safe; do not strip)."""
+    return bool(val)
+
+
 def setfattr(client, path, value, check_ec=True):
-    _, rc = client.exec_command(
-        sudo=True,
-        cmd=f"setfattr -n {XATTR} -v '{value}' '{path}'",
+    _, rc = exec_with_rc(
+        client,
+        f"setfattr -n {XATTR} -v '{value}' '{path}'",
         check_ec=check_ec,
     )
     return rc
 
 
 def getfattr(client, path, check_ec=True):
-    out, rc = client.exec_command(
-        sudo=True,
-        cmd=f"getfattr -n {XATTR} --only-values --absolute-names '{path}' 2>/dev/null",
+    out, rc = exec_with_rc(
+        client,
+        f"getfattr -n {XATTR} --only-values --absolute-names '{path}' 2>/dev/null",
         check_ec=check_ec,
     )
-    return (out or ""), rc
+    return out, rc
 
 
 def ls_names(client, path):
@@ -144,8 +160,8 @@ def setxattr_bytes(client, path, payload_hex):
         "print('OK' if got==payload else 'MISMATCH')\n"
         "PY"
     )
-    out, rc = client.exec_command(sudo=True, cmd=script, check_ec=False)
-    return (out or "").strip(), rc
+    out, rc = exec_with_rc(client, script, check_ec=False)
+    return out.strip(), rc
 
 
 def setup_encrypted_pair(ceph_cluster, kw):

@@ -103,7 +103,7 @@ def tc_short_vs_long(ctx):
     found_empty = False
     for _, p in files:
         v, r = alt_utils.getfattr(client, p, check_ec=False)
-        if r != 0 or not (v or "").strip():
+        if r != 0 or not alt_utils.xattr_nonempty(v):
             short_path = p
             found_empty = True
             break
@@ -114,11 +114,12 @@ def tc_short_vs_long(ctx):
 
     val_f, rc_f = alt_utils.getfattr(client, longf_path, check_ec=False)
     val_d, rc_d = alt_utils.getfattr(client, longd_path, check_ec=False)
-    if rc_f != 0 or not val_f.strip():
-        log.error("Long file missing alternate_name: rc=%s val=%s", rc_f, val_f)
+    # alternate_name is binary ciphertext — do not .strip()
+    if rc_f != 0 or not alt_utils.xattr_nonempty(val_f):
+        log.error("Long file missing alternate_name: rc=%s val=%r", rc_f, val_f)
         return 1
-    if rc_d != 0 or not val_d.strip():
-        log.error("Long dir missing alternate_name: rc=%s val=%s", rc_d, val_d)
+    if rc_d != 0 or not alt_utils.xattr_nonempty(val_d):
+        log.error("Long dir missing alternate_name: rc=%s val=%r", rc_d, val_d)
         return 1
     log.info("Long file/dir have non-empty ceph.alternate_name")
     return 0
@@ -151,8 +152,8 @@ def tc_set_rules(ctx):
     if val.strip() != "blobA":
         log.error("Value changed after rejected set: %s", val)
         return 1
-    out, rc = client.exec_command(
-        sudo=True, cmd=f"setfattr -x {XATTR} {path}", check_ec=False
+    _, rc = alt_utils.exec_with_rc(
+        client, f"setfattr -x {XATTR} {path}", check_ec=False
     )
     if rc == 0:
         log.error("Remove alternate_name should be EINVAL")
@@ -246,14 +247,16 @@ c.shutdown()
 """
     remote = "/tmp/test_altname_hardlink.py"
     client.exec_command(sudo=True, cmd=f"cat > {remote} << 'PYEOF'\n{script}\nPYEOF")
-    out, rc = client.exec_command(
-        sudo=True,
-        cmd=f"python3 {remote} {ctx['fs_name']} {ctx['subvol_path']}",
+    out, rc = alt_utils.exec_with_rc(
+        client,
+        f"python3 {remote} {ctx['fs_name']} {ctx['subvol_path']}",
         check_ec=False,
     )
     log.info(out)
     if rc != 0 or "PASS_LIBCEPHFS_HARDLINK" not in out:
-        log.error("libcephfs hardlink alternate_name validation failed")
+        log.error(
+            "libcephfs hardlink alternate_name validation failed rc=%s out=%s", rc, out
+        )
         return 1
     return 0
 
@@ -374,12 +377,12 @@ for e in meta:
             print("setxattr file warn", path, n, ex)
 print("imported", len(meta))
 """
-    out, rc = client.exec_command(
-        sudo=True, cmd=f"python3 - <<'PY'\n{import_py}\nPY", check_ec=False
+    out, rc = alt_utils.exec_with_rc(
+        client, f"python3 - <<'PY'\n{import_py}\nPY", check_ec=False
     )
     log.info(out)
     if rc != 0 or "imported" not in out:
-        log.error("Import failed")
+        log.error("Import failed rc=%s out=%s", rc, out)
         return 1
 
     # Normal + unlock target, compare
@@ -394,8 +397,8 @@ print("imported", len(meta))
             f"sed 's|.*/e2e_tree||' /tmp/tgt_tree.txt | sort > /tmp/tgt_rel.txt"
         ),
     )
-    out, rc = client.exec_command(
-        sudo=True, cmd="diff -u /tmp/src_rel.txt /tmp/tgt_rel.txt", check_ec=False
+    out, rc = alt_utils.exec_with_rc(
+        client, "diff -u /tmp/src_rel.txt /tmp/tgt_rel.txt", check_ec=False
     )
     if rc != 0:
         log.error("TREE mismatch:\n%s", out)
@@ -407,8 +410,8 @@ print("imported", len(meta))
             "awk '{print $1, $NF}' /tmp/tgt_sha256.txt | sed 's|.*/||' | sort > /tmp/tgt_h.txt"
         ),
     )
-    out, rc = client.exec_command(
-        sudo=True, cmd="diff -u /tmp/src_h.txt /tmp/tgt_h.txt", check_ec=False
+    out, rc = alt_utils.exec_with_rc(
+        client, "diff -u /tmp/src_h.txt /tmp/tgt_h.txt", check_ec=False
     )
     if rc != 0:
         log.error("HASH mismatch:\n%s", out)
@@ -432,6 +435,8 @@ def tc_config_gate_single_flags(ctx):
     ]
     for name, kwargs in matrix:
         alt_utils.set_mode_and_remount(ctx, **kwargs)
+        # Remount drops fscrypt unlock; restore plaintext path before set/get.
+        alt_utils.unlock_enc(ctx, enc, ctx["src_params"])
         rc = alt_utils.setfattr(client, path, f"v-{name}", check_ec=False)
         val, grc = alt_utils.getfattr(client, path, check_ec=False)
         if name == "backup_both":
@@ -485,6 +490,8 @@ def tc_remount_mds_fail_persist(ctx):
         log.error("pre-remount get failed: %s", val)
         return 1
     alt_utils.remount_fuse(ctx)
+    # Unlock again — remount drops fscrypt unlock; xattr lives on the inode.
+    alt_utils.unlock_enc(ctx, enc, ctx["src_params"])
     val, rc = alt_utils.getfattr(client, path, check_ec=False)
     if rc != 0 or val.strip() != "persist-test-blob":
         log.error("post-remount get failed: %s rc=%s", val, rc)
