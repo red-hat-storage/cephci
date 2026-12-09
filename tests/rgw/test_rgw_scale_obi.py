@@ -500,10 +500,27 @@ def main():
     sys.stdout.flush()
     for t in threads:
         t.join()
+    # surface uploader failures: the scenario greps the log for these
+    print("UPLOADER_ERRORS:", errors)
 """)
-    # run uploaders as a background process on the client
+    # run uploaders as a background process on the client; the script
+    # reads bucket/parts/part_size/part_delay/uploaders, all of which must
+    # be in PARAMS -- s3_params() alone carries only the credentials
     upload_path = "/tmp/r7_uploaders.py"
-    payload = "PARAMS = " + repr(ctx.s3_params()) + "\n" + uploaders
+    payload = (
+        "PARAMS = "
+        + repr(
+            ctx.s3_params(
+                bucket=bucket,
+                uploaders=ctx.config.get("uploaders", 4),
+                parts=ctx.config.get("parts", 10),
+                part_size=ctx.config.get("part_size", 1024 * 1024),
+                part_delay=ctx.config.get("part_delay", 2),
+            )
+        )
+        + "\n"
+        + uploaders
+    )
     with ctx.client.remote_file(sudo=True, file_name=upload_path, file_mode="w") as fh:
         fh.write(payload)
     ctx.client.exec_command(
@@ -554,6 +571,35 @@ def main():
     if killed:
         utils.run_ceph(ctx.admin, f"orch daemon start {daemon['daemon_name']}")
         utils.wait_for_healthy(ctx.admin, timeout=900)
+
+    # the background uploaders must actually have been in flight: a
+    # crashed uploader script would leave the LISTs running against an
+    # idle bucket and the scenario would pass vacuously
+    uploader_log = ""
+    for waiter in WaitUntil(
+        timeout=ctx.config.get("uploader_timeout", 600), interval=10
+    ):
+        out, _ = ctx.client.exec_command(
+            sudo=False,
+            cmd="cat /tmp/r7_uploaders.log 2>/dev/null",
+            timeout=60,
+            check_ec=False,
+        )
+        uploader_log = utils._read(out)
+        if "UPLOADER_ERRORS" in uploader_log:
+            break
+    else:
+        log.error(
+            "R7 FAILED: background uploaders still running after the lister "
+            "window — the LIST measurement did not overlap in-flight MPUs"
+        )
+        return False
+    if "UPLOADER_ERRORS: []" not in uploader_log or "Traceback" in uploader_log:
+        log.error(
+            "R7 FAILED: background uploaders did not run cleanly:\n"
+            f"{uploader_log[-2000:]}"
+        )
+        return False
 
     threshold = ctx.config.get("latency_threshold", 30)
     log.info(
