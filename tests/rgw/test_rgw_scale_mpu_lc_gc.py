@@ -18,41 +18,6 @@ from utility.log import Log
 log = Log(__name__)
 
 
-class ScaleContext:
-    """Nodes + S3 credentials shared by every scenario in a module run."""
-
-    def __init__(self, cluster, config):
-        self.cluster = cluster
-        self.config = config
-        self.admin = utils.get_admin_node(cluster)
-        self.rgw_nodes = utils.get_rgw_nodes(cluster)
-        if not self.rgw_nodes:
-            raise RuntimeError("no rgw nodes in cluster")
-        # ops node: carries the admin keyring (radosgw-admin / rados /
-        # cephadm shell); RGW hosts themselves have neither the binary nor
-        # the keyring on cephadm deployments
-        self.ops = self.admin
-        self.rgw = self.rgw_nodes[0]
-        # client + endpoints honor the scale-run keys ("client" node id,
-        # "endpoints" e.g. per-zone haproxy URLs); defaults keep the small
-        # lab behaviour (first client, one endpoint per rgw node)
-        self.client, self.endpoints = utils.resolve_client_and_endpoints(
-            cluster, config
-        )
-        self.port = config.get("rgw_port", 80)
-        utils.ensure_boto3(self.client)
-        self.user = utils.create_s3_user(self.ops, uid=config.get("uid"))
-
-    def s3_params(self, **extra):
-        params = {
-            "endpoint": self.endpoints[0],
-            "access_key": self.user["access_key"],
-            "secret_key": self.user["secret_key"],
-        }
-        params.update(extra)
-        return params
-
-
 # ---------------------------------------------------------------------------
 # shared helpers
 # ---------------------------------------------------------------------------
@@ -73,15 +38,8 @@ def set_lc_debug_interval(ctx, interval=None):
             str(interval),
         )
     # restart via orch so the option is picked up
-    for svc in _rgw_services(ctx):
-        utils.run_ceph(ctx.admin, f"orch restart {svc}", timeout=600)
-    time.sleep(30)
+    utils.restart_all_rgw_services(ctx.admin)
     return interval
-
-
-def _rgw_services(ctx):
-    out = utils.run_ceph(ctx.admin, "orch ls --service-type rgw --format json")
-    return [svc["service_name"] for svc in json.loads(out)]
 
 
 def apply_lc_rule(ctx, bucket, rule):
@@ -605,9 +563,7 @@ def r11_mp_lock_renewal_race(ctx):
         )
         return False
     utils.ceph_config_set(ctx.admin, target, "rgw_mp_lock_inject_delay", "5")
-    for svc in _rgw_services(ctx):
-        utils.run_ceph(ctx.admin, f"orch restart {svc}", timeout=600)
-    time.sleep(30)
+    utils.restart_all_rgw_services(ctx.admin)
 
     bucket, key = "rgwscale-r11", "lock-race-obj"
     _create_bucket(ctx, bucket)
@@ -675,9 +631,7 @@ def main():
         ctx.admin, target, "rgw_mp_lock_inject_renewal_error", "false"
     )
     utils.ceph_config_set(ctx.admin, target, "rgw_mp_lock_inject_delay", "0")
-    for svc in _rgw_services(ctx):
-        utils.run_ceph(ctx.admin, f"orch restart {svc}", timeout=600)
-    time.sleep(30)
+    utils.restart_all_rgw_services(ctx.admin)
 
     # pass criteria: the committed object is intact and readable
     if not object_exists_via_get(
@@ -837,7 +791,7 @@ SCENARIOS = {
 def run(**kw):
     config = kw.get("config") or {}
     cluster = kw["ceph_cluster"]
-    ctx = ScaleContext(cluster, config)
+    ctx = utils.ScaleContext(cluster, config)
 
     requested = config.get("scenarios") or sorted(SCENARIOS)
     failures = []

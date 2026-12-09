@@ -172,6 +172,36 @@ def restart_rgw_service(node, service_id, timeout=600):
     raise RuntimeError(f"rgw.{service_id} did not restart within {timeout}s")
 
 
+def normalize_service_id(service):
+    """Bare rgw service id from either form: "zone-1" or "rgw.zone-1".
+
+    The orchestrator reports full service names (``orch ls`` ->
+    "rgw.zone-1") while specs and config sections identify services by
+    their bare id ("zone-1" -> section ``client.rgw.zone-1``, daemons
+    ``rgw.zone-1.<host>``). Both spellings show up in suite configs, so
+    every consumer normalizes through here.
+    """
+    if isinstance(service, str) and service.startswith("rgw."):
+        return service[len("rgw.") :]
+    return service
+
+
+def rgw_service_names(node):
+    """Distinct rgw service names (rgw.<id>) known to the orchestrator."""
+    out = run_ceph(node, "orch ls --service-type rgw --format json")
+    return [svc["service_name"] for svc in json.loads(out)]
+
+
+def restart_all_rgw_services(node, timeout=600):
+    """Restart every rgw service (by name) and wait for its daemons."""
+    restarted = []
+    for name in rgw_service_names(node):
+        restarted.append(
+            restart_rgw_service(node, normalize_service_id(name), timeout=timeout)
+        )
+    return restarted
+
+
 def get_rgw_endpoints(cluster, port=80, scheme="http"):
     """Return one endpoint URL per rgw node."""
     endpoints = []
@@ -665,3 +695,96 @@ def run_on_nodes(nodes, fn, max_workers=16):
             except Exception as exc:  # noqa: broad
                 results.append((node, exc))
     return results
+
+
+# ---------------------------------------------------------------------------
+# scenario context (shared by the R1-R33 scenario modules)
+# ---------------------------------------------------------------------------
+class ScaleContext:
+    """Nodes + S3 credentials shared by every scenario in a module run.
+
+    Formerly copy-pasted into each scenario module; the copies drifted
+    (missing daemon snapshots, diverging restart helpers), so the module
+    boundary now owns exactly one version.
+    """
+
+    def __init__(self, cluster, config):
+        self.cluster = cluster
+        self.config = config
+        self.admin = get_admin_node(cluster)
+        self.rgw_nodes = get_rgw_nodes(cluster)
+        if not self.rgw_nodes:
+            raise RuntimeError("no rgw nodes in cluster")
+        # ops node: carries the admin keyring (radosgw-admin / rados /
+        # cephadm shell); RGW hosts themselves have neither the binary nor
+        # the keyring on cephadm deployments
+        self.ops = self.admin
+        self.rgw = self.rgw_nodes[0]
+        # client + endpoints honor the scale-run keys ("client" node id,
+        # "endpoints" e.g. per-zone haproxy URLs); defaults keep the small
+        # lab behaviour (first client, one endpoint per rgw node)
+        self.client, self.endpoints = resolve_client_and_endpoints(cluster, config)
+        self.port = config.get("rgw_port", 80)
+        ensure_boto3(self.client)
+        self.user = create_s3_user(self.ops, uid=config.get("uid"))
+        self.daemons = get_rgw_daemons(self.admin)
+
+    def s3_params(self, **extra):
+        params = {
+            "endpoint": self.endpoints[0],
+            "access_key": self.user["access_key"],
+            "secret_key": self.user["secret_key"],
+        }
+        params.update(extra)
+        return params
+
+    def max_rss_gib(self):
+        rss_kb = 0
+        for node in self.rgw_nodes:
+            for daemon in self.daemons:
+                if daemon["hostname"] == node.hostname:
+                    rss_kb = max(rss_kb, daemon_rss_kb(node, daemon["daemon_name"]))
+        return rss_kb / 1024 / 1024
+
+
+# ---------------------------------------------------------------------------
+# background client scripts (poll via a .done marker; result via the log)
+# ---------------------------------------------------------------------------
+def run_bg_script(client, script, params, name):
+    """Upload a script and run it in the background on the client node."""
+    path = f"/tmp/{name}.py"
+    payload = "PARAMS = " + repr(params) + "\n" + script
+    with client.remote_file(sudo=True, file_name=path, file_mode="w") as fh:
+        fh.write(payload)
+    client.exec_command(
+        sudo=False,
+        cmd=f"rm -f /tmp/{name}.done; nohup sh -c 'python3 {path}; "
+        f"echo $? > /tmp/{name}.done' > /tmp/{name}.log 2>&1 &",
+        long_running=True,
+        check_ec=False,
+    )
+    return path
+
+
+def bg_running(client, name):
+    out, _ = client.exec_command(
+        sudo=False, cmd=f"test -f /tmp/{name}.done; echo $?", timeout=60
+    )
+    return _read(out).strip() == "1"
+
+
+def bg_result(client, name, timeout=3600):
+    """Wait for a background script's done marker; return parsed result."""
+    for waiter in WaitUntil(timeout=timeout, interval=15):
+        if not bg_running(client, name):
+            break
+    else:
+        raise RuntimeError(f"background script {name} did not finish in {timeout}s")
+    out, _ = client.exec_command(sudo=False, cmd=f"cat /tmp/{name}.log", timeout=120)
+    stdout = _read(out)
+    result = _extract_result(stdout)
+    if result is None:
+        raise RuntimeError(
+            f"background script {name} produced no result:\n{stdout[-4000:]}"
+        )
+    return result

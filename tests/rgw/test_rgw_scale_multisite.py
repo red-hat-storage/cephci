@@ -468,8 +468,8 @@ def main():
         time.sleep(0.1)
     RESULT({"written": i})
 """)
-    _run_bg(
-        ctx,
+    utils.run_bg_script(
+        ctx.client,
         writer,
         ctx.s3_params(bucket=bucket, duration=flaps * (down_secs + 30) + 120),
         name="r22_writer",
@@ -491,7 +491,9 @@ def main():
         time.sleep(30)
         log.info(f"R22: flap {flap + 1}/{flaps} done")
 
-    result = _bg_result(ctx, "r22_writer", timeout=flaps * (down_secs + 30) + 900)
+    result = utils.bg_result(
+        ctx.client, "r22_writer", timeout=flaps * (down_secs + 30) + 900
+    )
     recovered = wait_for_sync(ctx, timeout=ctx.config.get("catchup_timeout", 1800))
 
     # error repo must not have become an omap hot spot
@@ -531,47 +533,6 @@ def _sync_error_count(ctx):
     except (CommandFailed, ValueError) as exc:
         log.warning(f"sync error list unavailable: {exc}")
         return 0
-
-
-def _run_bg(ctx, script, params, name):
-    """Upload a script and run it in the background on the primary client."""
-    path = f"/tmp/{name}.py"
-    payload = "PARAMS = " + repr(params) + "\n" + script
-    with ctx.client.remote_file(sudo=True, file_name=path, file_mode="w") as fh:
-        fh.write(payload)
-    ctx.client.exec_command(
-        sudo=False,
-        cmd=f"rm -f /tmp/{name}.done; nohup sh -c 'python3 {path}; "
-        f"echo $? > /tmp/{name}.done' > /tmp/{name}.log 2>&1 &",
-        long_running=True,
-        check_ec=False,
-    )
-    return path
-
-
-def _bg_running(ctx, name):
-    out, _ = ctx.client.exec_command(
-        sudo=False, cmd=f"test -f /tmp/{name}.done; echo $?", timeout=60
-    )
-    return utils._read(out).strip() == "1"
-
-
-def _bg_result(ctx, name, timeout=3600):
-    for waiter in WaitUntil(timeout=timeout, interval=15):
-        if not _bg_running(ctx, name):
-            break
-    else:
-        raise RuntimeError(f"background script {name} did not finish in {timeout}s")
-    out, _ = ctx.client.exec_command(
-        sudo=False, cmd=f"cat /tmp/{name}.log", timeout=120
-    )
-    stdout = utils._read(out)
-    result = utils._extract_result(stdout)
-    if result is None:
-        raise RuntimeError(
-            f"background script {name} produced no result:\n{stdout[-4000:]}"
-        )
-    return result
 
 
 # ---------------------------------------------------------------------------
@@ -617,8 +578,8 @@ def main():
 """)
     prefix = f"rgwscale-r23-{int(time.time())}"
     duration = stall_secs + ctx.config.get("drain_secs", 600)
-    _run_bg(
-        ctx,
+    utils.run_bg_script(
+        ctx.client,
         writer,
         ctx.s3_params(prefix=prefix, buckets=buckets, duration=duration),
         name="r23_writer",
@@ -671,7 +632,7 @@ def main():
             break
         time.sleep(30)
 
-    result = _bg_result(ctx, "r23_writer", timeout=duration + 900)
+    result = utils.bg_result(ctx.client, "r23_writer", timeout=duration + 900)
     log.info(
         f"R23: {result['written']} writes across {result['buckets']} buckets; "
         f"secondary (sync) RGW RSS peak = {sec_rss_peak / 1024 / 1024:.2f} GiB"

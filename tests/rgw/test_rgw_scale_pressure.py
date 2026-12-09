@@ -24,94 +24,6 @@ from utility.log import Log
 log = Log(__name__)
 
 
-class ScaleContext:
-    """Nodes + S3 credentials shared by every scenario in a module run."""
-
-    def __init__(self, cluster, config):
-        self.cluster = cluster
-        self.config = config
-        self.admin = utils.get_admin_node(cluster)
-        self.rgw_nodes = utils.get_rgw_nodes(cluster)
-        if not self.rgw_nodes:
-            raise RuntimeError("no rgw nodes in cluster")
-        # ops node: carries the admin keyring (radosgw-admin / rados /
-        # cephadm shell); RGW hosts themselves have neither the binary nor
-        # the keyring on cephadm deployments
-        self.ops = self.admin
-        self.rgw = self.rgw_nodes[0]
-        # client + endpoints honor the scale-run keys ("client" node id,
-        # "endpoints" e.g. per-zone haproxy URLs); defaults keep the small
-        # lab behaviour (first client, one endpoint per rgw node)
-        self.client, self.endpoints = utils.resolve_client_and_endpoints(
-            cluster, config
-        )
-        self.port = config.get("rgw_port", 80)
-        utils.ensure_boto3(self.client)
-        self.user = utils.create_s3_user(self.ops, uid=config.get("uid"))
-        self.daemons = utils.get_rgw_daemons(self.admin)
-
-    def s3_params(self, **extra):
-        params = {
-            "endpoint": self.endpoints[0],
-            "access_key": self.user["access_key"],
-            "secret_key": self.user["secret_key"],
-        }
-        params.update(extra)
-        return params
-
-    def max_rss_gib(self):
-        rss_kb = 0
-        for node in self.rgw_nodes:
-            for daemon in self.daemons:
-                if daemon["hostname"] == node.hostname:
-                    rss_kb = max(
-                        rss_kb, utils.daemon_rss_kb(node, daemon["daemon_name"])
-                    )
-        return rss_kb / 1024 / 1024
-
-
-def _run_bg(ctx, script, params, name):
-    """Upload a script and run it in the background on the client."""
-    path = f"/tmp/{name}.py"
-    payload = "PARAMS = " + repr(params) + "\n" + script
-    with ctx.client.remote_file(sudo=True, file_name=path, file_mode="w") as fh:
-        fh.write(payload)
-    ctx.client.exec_command(
-        sudo=False,
-        cmd=f"rm -f /tmp/{name}.done; nohup sh -c 'python3 {path}; "
-        f"echo $? > /tmp/{name}.done' > /tmp/{name}.log 2>&1 &",
-        long_running=True,
-        check_ec=False,
-    )
-    return path
-
-
-def _bg_running(ctx, name):
-    out, _ = ctx.client.exec_command(
-        sudo=False, cmd=f"test -f /tmp/{name}.done; echo $?", timeout=60
-    )
-    return utils._read(out).strip() == "1"
-
-
-def _bg_result(ctx, name, timeout=3600):
-    """Wait for a background script's done marker; return parsed result."""
-    for waiter in WaitUntil(timeout=timeout, interval=15):
-        if not _bg_running(ctx, name):
-            break
-    else:
-        raise RuntimeError(f"background script {name} did not finish in {timeout}s")
-    out, _ = ctx.client.exec_command(
-        sudo=False, cmd=f"cat /tmp/{name}.log", timeout=120
-    )
-    stdout = utils._read(out)
-    result = utils._extract_result(stdout)
-    if result is None:
-        raise RuntimeError(
-            f"background script {name} produced no result:\n{stdout[-4000:]}"
-        )
-    return result
-
-
 # ---------------------------------------------------------------------------
 # R19 — quota burst across many frontends
 # ---------------------------------------------------------------------------
@@ -283,8 +195,8 @@ def main():
     RESULT({"errors": errors[:10], "elapsed": time.time() - t0})
 """)
     # start uploads in the background and sample RSS while in flight
-    _run_bg(
-        ctx,
+    utils.run_bg_script(
+        ctx.client,
         script,
         ctx.s3_params(
             bucket=bucket,
@@ -296,11 +208,11 @@ def main():
     )
     peak = rss_baseline
     for _ in range(ctx.config.get("rss_samples", 20)):
-        if not _bg_running(ctx, "r20_uploads"):
+        if not utils.bg_running(ctx.client, "r20_uploads"):
             break
         peak = max(peak, ctx.max_rss_gib())
         time.sleep(ctx.config.get("rss_interval", 15))
-    result = _bg_result(ctx, "r20_uploads", timeout=7200)
+    result = utils.bg_result(ctx.client, "r20_uploads", timeout=7200)
 
     # wait for drain and re-check RSS
     for waiter in WaitUntil(timeout=600, interval=30):
@@ -429,10 +341,7 @@ def _lc_entry_summary(text):
 
 
 def _restart_rgw(ctx):
-    services = utils.run_ceph(ctx.admin, "orch ls --service-type rgw --format json")
-    for svc in json.loads(services):
-        utils.run_ceph(ctx.admin, f"orch restart {svc}", timeout=600)
-    time.sleep(30)
+    utils.restart_all_rgw_services(ctx.admin)
 
 
 # ---------------------------------------------------------------------------
@@ -593,8 +502,8 @@ def main():
             except Exception:
                 pass
 """)
-    _run_bg(
-        ctx,
+    utils.run_bg_script(
+        ctx.client,
         script,
         ctx.s3_params(
             connections=ctx.config.get("connections", 1200),
@@ -604,7 +513,7 @@ def main():
         name="r25_trickle",
     )
     time.sleep(ctx.config.get("trickle_duration", 120) + 10)
-    result = _bg_result(ctx, "r25_trickle", timeout=600)
+    result = utils.bg_result(ctx.client, "r25_trickle", timeout=600)
     log.info(f"R25: held {result['held']} trickle connections")
 
     # phase 2: large in-flight upload, then SIGTERM the receiving daemon
@@ -624,7 +533,9 @@ def main():
         c.put_object(Bucket=params["bucket"], Key=f"stop/obj-{i}", Body=body)
     RESULT({"uploaded": 50})
 """)
-    _run_bg(ctx, upload, ctx.s3_params(bucket=bucket), name="r25_upload")
+    utils.run_bg_script(
+        ctx.client, upload, ctx.s3_params(bucket=bucket), name="r25_upload"
+    )
 
     time.sleep(20)  # let the upload reach steady state
     daemon = ctx.daemons[0]
@@ -666,7 +577,7 @@ def main():
     )
 
     # let the upload finish (daemon restarted by orch) and verify health
-    upload_result = _bg_result(ctx, "r25_upload", timeout=1800)
+    upload_result = utils.bg_result(ctx.client, "r25_upload", timeout=1800)
     utils.wait_for_healthy(ctx.admin, timeout=900)
     log.info(
         f"R25 PASS: stop behaviour recorded (exit after {stop_secs:.0f}s, "
@@ -983,8 +894,8 @@ def main():
         time.sleep(0.05)
     RESULT({"ok": ok, "busy": busy, "err": err})
 """)
-    _run_bg(
-        ctx,
+    utils.run_bg_script(
+        ctx.client,
         writer,
         ctx.s3_params(bucket=bucket, duration=ctx.config.get("load_duration", 900)),
         name="r28_writer",
@@ -1001,8 +912,8 @@ def main():
     utils.rgw_admin(ctx.ops, "reshard process", timeout=3600)
     reshard_secs = time.time() - started
 
-    result = _bg_result(
-        ctx, "r28_writer", timeout=ctx.config.get("load_duration", 900) + 900
+    result = utils.bg_result(
+        ctx.client, "r28_writer", timeout=ctx.config.get("load_duration", 900) + 900
     )
     log.info(
         f"R28: reshard took {reshard_secs:.0f}s under load; writes: "
@@ -1253,8 +1164,8 @@ def main():
         time.sleep(0.05)
     RESULT({"written": i})
 """)
-    _run_bg(
-        ctx,
+    utils.run_bg_script(
+        ctx.client,
         load,
         ctx.s3_params(bucket=bucket, duration=ctx.config.get("load_duration", 1800)),
         name="r31_load",
@@ -1288,7 +1199,9 @@ def main():
         name="r31_complete",
         timeout=ctx.config.get("upload_timeout", 14400),
     )
-    _bg_result(ctx, "r31_load", timeout=ctx.config.get("load_duration", 1800) + 900)
+    utils.bg_result(
+        ctx.client, "r31_load", timeout=ctx.config.get("load_duration", 1800) + 900
+    )
 
     # OSD op-size warnings in the cluster log
     health = utils.run_ceph(ctx.admin, "health detail")
@@ -1399,7 +1312,7 @@ SCENARIOS = {
 def run(**kw):
     config = kw.get("config") or {}
     cluster = kw["ceph_cluster"]
-    ctx = ScaleContext(cluster, config)
+    ctx = utils.ScaleContext(cluster, config)
 
     requested = config.get("scenarios") or sorted(SCENARIOS)
     failures = []

@@ -28,41 +28,6 @@ from utility.log import Log
 log = Log(__name__)
 
 
-class ScaleContext:
-    """Nodes + S3 credentials shared by every scenario in a module run."""
-
-    def __init__(self, cluster, config):
-        self.cluster = cluster
-        self.config = config
-        self.admin = utils.get_admin_node(cluster)
-        self.rgw_nodes = utils.get_rgw_nodes(cluster)
-        if not self.rgw_nodes:
-            raise RuntimeError("no rgw nodes in cluster")
-        # ops node: carries the admin keyring (radosgw-admin / rados /
-        # cephadm shell); RGW hosts themselves have neither the binary nor
-        # the keyring on cephadm deployments
-        self.ops = self.admin
-        self.rgw = self.rgw_nodes[0]
-        # client + endpoints honor the scale-run keys ("client" node id,
-        # "endpoints" e.g. per-zone haproxy URLs); defaults keep the small
-        # lab behaviour (first client, one endpoint per rgw node)
-        self.client, self.endpoints = utils.resolve_client_and_endpoints(
-            cluster, config
-        )
-        self.port = config.get("rgw_port", 80)
-        utils.ensure_boto3(self.client)
-        self.user = utils.create_s3_user(self.ops, uid=config.get("uid"))
-
-    def s3_params(self, **extra):
-        params = {
-            "endpoint": self.endpoints[0],
-            "access_key": self.user["access_key"],
-            "secret_key": self.user["secret_key"],
-        }
-        params.update(extra)
-        return params
-
-
 # ---------------------------------------------------------------------------
 # shared bucket helpers
 # ---------------------------------------------------------------------------
@@ -640,7 +605,7 @@ SCENARIOS = {
 def run(**kw):
     config = kw.get("config") or {}
     cluster = kw["ceph_cluster"]
-    ctx = ScaleContext(cluster, config)
+    ctx = utils.ScaleContext(cluster, config)
 
     requested = config.get("scenarios") or sorted(SCENARIOS)
     failures = []
