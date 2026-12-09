@@ -14,7 +14,9 @@ from ceph.utils import (
     get_public_network_ipv6,
     setup_repos,
 )
+from ceph.waiter import WaitUntil
 from cephci.utils.build_info import CephTestManifest
+from cli.utilities.utils import enable_fips_mode, is_fips_mode_enabled, reboot_node
 from utility.log import Log
 from utility.odf_defaults import (
     APPLY_ODF_DEFAULTS_KEY,
@@ -649,13 +651,21 @@ class BootstrapMixin:
                             restore_err,
                         )
 
-        # The path to ssh public key mentioned in either output-pub-ssh-key or
-        # ssh-public-key options will be considered for distributing the ssh public key,
-        # if these are not specified, then the default ssh key path /etc/ceph/ceph.pub
-        # will be considered.
-        self.distribute_cephadm_gen_pub_key(
-            args.get("output-pub-ssh-key") or args.get("ssh-public-key")
-        )
+        # --skip-ssh does not write /etc/ceph/ceph.pub. A normal bootstrap
+        # distributes that key so later host adds can use it.
+        if args.get("skip-ssh"):
+            logger.info(
+                "skip-ssh bootstrap did not create /etc/ceph/ceph.pub; "
+                "not distributing the cephadm public key"
+            )
+        else:
+            # The path to ssh public key mentioned in either output-pub-ssh-key or
+            # ssh-public-key options will be considered for distributing the ssh
+            # public key. If these are not specified, the default path
+            # /etc/ceph/ceph.pub is used.
+            self.distribute_cephadm_gen_pub_key(
+                args.get("output-pub-ssh-key") or args.get("ssh-public-key")
+            )
 
         # Copy all the ceph configuration files to default path /etc/ceph
         # if they are already not present in the default path
@@ -752,3 +762,159 @@ class BootstrapMixin:
                 )
 
         return out, err
+
+    def register_ssh_key(self, config: Dict = None):
+        """Create an orchestrator SSH key and install it on the cluster nodes.
+
+        bootstrap --skip-ssh does not write /etc/ceph/ceph.pub and does not
+        store a private key on the mgr. ceph orch host add uses that key
+        (CephadmOrchestrator.tkey), so it has to be created and placed in
+        authorized_keys before the host add.
+        """
+        priv = "/etc/ceph/cephadm-ssh"
+        pub = f"{priv}.pub"
+        logger.info("Generating orchestrator SSH key at %s", priv)
+        self.installer.exec_command(
+            sudo=True,
+            cmd=(
+                f"rm -f {priv} {pub} && "
+                f"ssh-keygen -t ed25519 -N '' -f {priv} && "
+                f"chmod 600 {priv}"
+            ),
+        )
+        self.distribute_cephadm_gen_pub_key(ssh_key_path=pub)
+        # cephadm shell uses the cluster config directory as /etc/ceph, so the
+        # host key is not visible there. Mount each file in explicitly.
+        for host_path, container_path, kind in (
+            (priv, "/mnt/cephadm-ssh", "priv-key"),
+            (pub, "/mnt/cephadm-ssh.pub", "pub-key"),
+        ):
+            self.installer.exec_command(
+                sudo=True,
+                cmd=(
+                    f"cephadm shell --mount {host_path}:{container_path} -- "
+                    f"ceph cephadm set-{kind} -i {container_path}"
+                ),
+            )
+        logger.info("Orchestrator SSH key is registered and installed on the nodes")
+
+    def register_fips_ssh_key(self, config: Dict = None):
+        """Install an ECDSA P-256 orchestrator key before kernel FIPS is enabled.
+
+        After fips=1 the mgr cannot load the OpenSSH key written at bootstrap.
+        Hosts then stay Offline and upgrade start stops before the license
+        MD5 check. Register this key while FIPS is still off.
+        """
+        priv = "/etc/ceph/cephadm-ssh"
+        pub = f"{priv}.pub"
+        logger.info("Generating ECDSA orchestrator SSH key at %s", priv)
+        self.installer.exec_command(
+            sudo=True,
+            cmd=(
+                f"rm -f {priv} {pub} && "
+                f"ssh-keygen -t ecdsa -b 256 -N '' -f {priv} && "
+                f"chmod 600 {priv}"
+            ),
+        )
+        self.distribute_cephadm_gen_pub_key(ssh_key_path=pub)
+        # cephadm shell uses the cluster config directory as /etc/ceph, so the
+        # host key is not visible there. Mount each file in explicitly.
+        for host_path, container_path, kind in (
+            (priv, "/mnt/cephadm-ssh", "priv-key"),
+            (pub, "/mnt/cephadm-ssh.pub", "pub-key"),
+        ):
+            self.installer.exec_command(
+                sudo=True,
+                cmd=(
+                    f"cephadm shell --mount {host_path}:{container_path} -- "
+                    f"ceph cephadm set-{kind} -i {container_path}"
+                ),
+            )
+        logger.info("ECDSA orchestrator SSH key is registered")
+
+    def enable_kernel_fips(self, config: Dict = None):
+        """Set kernel fips=1 on each cluster node and reboot.
+
+        Only the kernel boot argument is set. The crypto policy is left
+        unchanged, and dracut is not run.
+        """
+        nodes = self.cluster.get_nodes(ignore="client")
+        installer = self.installer
+        ordered = [
+            node
+            for node in nodes
+            if node.ip_address != installer.ip_address
+            and node.hostname != installer.hostname
+        ]
+        ordered.append(installer)
+        for node in ordered:
+            logger.info("Enabling kernel fips=1 on %s", node.hostname)
+            if not enable_fips_mode(node):
+                raise CommandFailed(f"Failed to set fips=1 on {node.hostname}")
+            if not reboot_node(node):
+                raise CommandFailed(f"Node {node.hostname} did not return after reboot")
+            if not is_fips_mode_enabled(node):
+                raise CommandFailed(f"fips_enabled is not 1 on {node.hostname}")
+        self._wait_for_hosts_online()
+
+    def _wait_for_hosts_online(self, timeout: int = 600, interval: int = 20):
+        """Poll ceph orch host ls until no host is Offline."""
+        cmd = "cephadm shell -- ceph orch host ls --format json"
+        for wait in WaitUntil(timeout=timeout, interval=interval):
+            try:
+                out, _ = self.installer.exec_command(sudo=True, cmd=cmd)
+                offline = self._offline_hosts(out)
+            except (CommandFailed, json.JSONDecodeError, ValueError) as err:
+                logger.info("ceph orch host ls is not ready, retrying: %s", err)
+                continue
+            if not offline:
+                logger.info("All orchestrator hosts are online")
+                return
+            logger.info("Hosts still offline: %s", ", ".join(offline))
+        if wait.expired:
+            raise CommandFailed(
+                "Hosts stayed offline after fips=1. Upgrade start was not run."
+            )
+
+    @staticmethod
+    def _offline_hosts(host_ls_out: str):
+        text = (host_ls_out or "").strip()
+        start = text.find("[")
+        if start < 0:
+            start = text.find("{")
+        if start < 0:
+            return ["host ls returned no JSON"]
+        payload, _ = json.JSONDecoder().raw_decode(text[start:])
+        if isinstance(payload, dict):
+            payload = payload.get("hosts", [])
+        if not payload:
+            return ["no hosts reported"]
+        offline = []
+        for host in payload:
+            status = str(host.get("status") or "")
+            if "offline" in status.lower():
+                offline.append(host.get("hostname") or status)
+        return offline
+
+    def fips_upgrade_start(self, config: Dict = None):
+        """Start an upgrade to the IBM 9.2 nightly image.
+
+        The target is independent of the cluster --build. A non-zero exit
+        fails the test. On an unfixed mgr this is the license MD5 ValueError.
+        """
+        manifest = CephTestManifest(
+            product="ibm",
+            release="9.2",
+            build_type="nightly",
+            platform="rhel-10",
+        )
+        image = manifest.ceph_image
+        logger.info("Starting upgrade to %s (ceph %s)", image, manifest.ceph_version)
+        out, err = self.installer.exec_command(
+            sudo=True,
+            cmd=(
+                "cephadm shell -- ceph orch upgrade start "
+                f"--image {image} --automatically-accept-license"
+            ),
+        )
+        logger.info("Upgrade start output: %s %s", out, err)
