@@ -38,6 +38,9 @@ def run(ceph_cluster, **kw):
         if not fs_details:
             fs_util.create_fs(client1, "cephfs")
         fs_details = fs_util.get_fs_info(client1)
+        client1.exec_command(
+            sudo=True, cmd="ceph fs flag set enable_multiple true", check_ec=False
+        )
         out, rc = client1.exec_command(
             sudo=True,
             cmd=f"ceph fs new cephfs1 {fs_details['metadata_pool_name']} {fs_details['data_pool_name']}",
