@@ -184,6 +184,34 @@ def install_prereq(
         )
 
 
+def _is_netem_qdisc_loaded(ceph):
+    """Return True when the default-route interface already runs netem.
+
+    The inventory cloud-init sets ``net.core.default_qdisc=netem`` and
+    systemd-sysctl applies it before the interfaces are configured, so a
+    freshly provisioned node normally has the netem qdisc in place. The
+    qdisc reboot is only required for images where the interface came up
+    with a different qdisc (seen on some RHEL-8 images).
+
+    Any failure to inspect the qdisc is treated as "not loaded" so that the
+    caller falls back to the reboot.
+    """
+    try:
+        # Same default-route device selection used by configure-tc
+        out, _ = ceph.exec_command(
+            sudo=True,
+            cmd=(
+                "tc qdisc show dev $(ip route show | "
+                "awk '/default/ { print $5 }' | uniq)"
+            ),
+        )
+    except Exception as err:
+        log.warning(f"Unable to inspect qdisc on {ceph.hostname}: {err}")
+        return False
+
+    return "netem" in out
+
+
 def _install_prereq(
     ceph,
     test_data=None,  # Default value for test_data
@@ -292,7 +320,12 @@ def _install_prereq(
 
         # Restarting the node for qdisc filter to be loaded. This is required for
         # RHEL-8
-        if not distro_ver.startswith("7"):
+        # The inventory cloud-init writes net.core.default_qdisc=netem, which
+        # systemd-sysctl applies before the network comes up on a fresh boot,
+        # so the netem qdisc is normally already in place and a reboot would
+        # only burn 2+ minutes per node. Reboot only when the default-route
+        # interface actually came up with a different qdisc.
+        if not distro_ver.startswith("7") and not _is_netem_qdisc_loaded(ceph):
             # reboot_node issues the reboot and polls for SSH to come back
             # (10s interval, up to 300s) instead of sleeping a fixed 80s, so
             # nodes that return quickly do not burn the wait and nodes that
