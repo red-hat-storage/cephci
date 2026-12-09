@@ -10,6 +10,7 @@ from os.path import dirname
 from time import sleep
 from typing import Optional
 
+import yaml
 from dateutil import parser
 from jinja2 import Template
 from looseversion import LooseVersion
@@ -69,6 +70,9 @@ class GenerateServiceSpec:
         "node-exporter",
         "prometheus",
     ]
+
+    # Service types whose rendered spec is a plain config file, not YAML.
+    NON_YAML_SPEC_TYPES = ("snmp-destination",)
 
     def __init__(self, node, cluster, specs):
         """
@@ -968,9 +972,13 @@ class GenerateServiceSpec:
             method = self._get_render_method(spec["service_type"])
             if not method:
                 raise UnknownSpecFound(f"unknown spec found - {spec}")
-            spec_content += method(spec=spec)
+            # Jinja strips the template's trailing newline, so a template that
+            # ends on a value line (osd.jinja) would otherwise be glued to the
+            # next document's "---" separator and silently merged with it.
+            spec_content += method(spec=spec).rstrip("\n") + "\n"
 
         LOG.info(f"Spec yaml file content:\n{spec_content}")
+        self._validate_spec_content(spec_content)
         # Create spec yaml file
         temp_file = tempfile.NamedTemporaryFile(dir="/tmp", suffix=".yaml")
         spec_file = self.node.node.remote_file(
@@ -980,6 +988,34 @@ class GenerateServiceSpec:
         spec_file.flush()
 
         return temp_file.name
+
+    def _validate_spec_content(self, spec_content):
+        """Ensure every service spec is rendered as its own YAML document.
+
+        A dropped document separator silently merges two service specs into
+        one, and the orchestrator then applies only the merged (wrong) spec
+        while the test continues.
+        """
+        if any(s["service_type"] in self.NON_YAML_SPEC_TYPES for s in self.specs):
+            return
+
+        try:
+            docs = [d for d in yaml.safe_load_all(spec_content) if isinstance(d, dict)]
+        except yaml.YAMLError as err:
+            raise UnknownSpecFound(f"generated spec file is not valid YAML: {err}")
+
+        def _key(obj):
+            return (obj.get("service_type"), obj.get("service_id") or None)
+
+        rendered = {_key(d) for d in docs if d.get("service_type") != "host"}
+        for spec in self.specs:
+            if spec["service_type"] == "host":
+                continue
+            if _key(spec) not in rendered:
+                raise UnknownSpecFound(
+                    f"spec for '{spec['service_type']}' was not rendered as its own "
+                    "YAML document; generated spec file is malformed"
+                )
 
     def create_snmp_conf_file(self):
         """
