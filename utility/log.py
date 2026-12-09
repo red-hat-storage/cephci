@@ -380,9 +380,7 @@ class SensitiveLogFilter(logging.Filter):
                     for key in record.args:
                         record.args[key] = self.redact(record.args[key])
                 else:
-                    record.args = tuple(
-                        self.redact(arg) for arg in record.args or ()
-                    )
+                    record.args = tuple(self.redact(arg) for arg in record.args or ())
 
         if record.exc_info and record.exc_info[0] is not None:
             if not record.exc_text:

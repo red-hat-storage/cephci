@@ -281,9 +281,7 @@ def _install_prereq(
         # long_running: a timeout raises even with check_ec=False, and the
         # 600s default is not enough for a full upgrade on every node of a
         # large fleet sharing CDN bandwidth.
-        ceph.exec_command(
-            cmd="sudo yum -y upgrade", long_running=True, check_ec=False
-        )
+        ceph.exec_command(cmd="sudo yum -y upgrade", long_running=True, check_ec=False)
 
         rpm_all_packages = " ".join(rpm_packages.get("all"))
         if distro_ver.startswith("7"):

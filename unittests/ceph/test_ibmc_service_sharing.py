@@ -142,7 +142,9 @@ class TestAddDnsRecordsUsesZoneCache:
             ibm_vpc, "_resolve_dns_zone", return_value=("zone-123", "inst-456")
         ) as resolve, patch.object(
             vm, "_list_resource_records_page", return_value={}
-        ) as list_page, patch.object(vm, "_create_resource_record") as create:
+        ) as list_page, patch.object(
+            vm, "_create_resource_record"
+        ) as create:
             vm._add_dns_records(
                 zone_name=ZONE_NAME,
                 dns_svc_id=DNS_SVC_ID,
@@ -203,7 +205,9 @@ class TestRemoveDnsRecordsByQuery:
             vm,
             "_list_resource_records_page",
             return_value={"resource_records": [record]},
-        ), patch.object(ibm_vpc, "retry_on_rate_limit") as retry:
+        ), patch.object(
+            ibm_vpc, "retry_on_rate_limit"
+        ) as retry:
             vm.remove_dns_records(ZONE_NAME, DNS_SVC_ID)
 
         assert retry.call_count == 2
@@ -223,16 +227,16 @@ class TestRemoveDnsRecordsByQuery:
             ibm_vpc, "_resolve_dns_zone", return_value=("zone-123", "inst-456")
         ), patch.object(
             vm, "_list_resource_records_page", return_value={}
-        ), patch.object(ibm_vpc, "retry_on_rate_limit") as retry:
+        ), patch.object(
+            ibm_vpc, "retry_on_rate_limit"
+        ) as retry:
             vm.remove_dns_records(ZONE_NAME, DNS_SVC_ID)
 
         retry.assert_not_called()
 
     def test_node_without_a_name_skips_the_lookup(self):
         vm = self._vm(node={"id": "vsi-1"})
-        with patch.object(
-            ibm_vpc, "_resolve_dns_zone"
-        ) as resolve, patch.object(
+        with patch.object(ibm_vpc, "_resolve_dns_zone") as resolve, patch.object(
             vm, "_list_resource_records_page"
         ) as list_page:
             vm.remove_dns_records(ZONE_NAME, DNS_SVC_ID)

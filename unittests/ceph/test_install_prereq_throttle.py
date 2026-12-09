@@ -25,13 +25,9 @@ def _nodes(count):
 class TestInstallPrereqThrottle:
     def _run(self, nodes, config=None):
         """Run install_prereq.run; return the parallel, pool and time mocks."""
-        with patch(
-            "tests.misc_env.install_prereq.parallel"
-        ) as parallel, patch(
+        with patch("tests.misc_env.install_prereq.parallel") as parallel, patch(
             "tests.misc_env.install_prereq.install_prereq"
-        ) as install, patch(
-            "tests.misc_env.install_prereq.time"
-        ) as time_mock:
+        ) as install, patch("tests.misc_env.install_prereq.time") as time_mock:
             install_prereq.run(
                 ceph_nodes=nodes, config=config if config is not None else {}
             )

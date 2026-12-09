@@ -47,9 +47,7 @@ class TestLogContext(unittest.TestCase):
     def test_nested_contexts_merge_and_restore(self):
         with log_context(node="node1"):
             with log_context(zone="zone-2"):
-                self.assertEqual(
-                    get_log_context(), {"node": "node1", "zone": "zone-2"}
-                )
+                self.assertEqual(get_log_context(), {"node": "node1", "zone": "zone-2"})
             self.assertEqual(get_log_context(), {"node": "node1"})
         self.assertEqual(get_log_context(), {})
 

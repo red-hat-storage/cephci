@@ -1405,9 +1405,7 @@ class CephVMNodeIBM:
 
         for record in result.get("resource_records") or []:
             if record.get("linked_ptr_record"):
-                LOG.info(
-                    f"Deleting PTR record {record['linked_ptr_record']['name']}"
-                )
+                LOG.info(f"Deleting PTR record {record['linked_ptr_record']['name']}")
                 retry_on_rate_limit(
                     self.dns_service.delete_resource_record,
                     instance_id=dns_svc_id,

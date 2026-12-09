@@ -133,9 +133,7 @@ class TestRootHandlerRedaction(unittest.TestCase):
 
     def setUp(self):
         self._root = logging.getLogger()
-        self._saved_filters = [
-            (h, list(h.filters)) for h in self._root.handlers
-        ]
+        self._saved_filters = [(h, list(h.filters)) for h in self._root.handlers]
 
     def tearDown(self):
         for handler, filters in self._saved_filters:
