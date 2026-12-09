@@ -91,13 +91,22 @@ def _contextual_record_factory(
     Installed as the process-wide record factory so records from any logger
     -- cephci's handlers as well as third-party libraries emitting to the
     root handlers -- carry the concurrency context of their thread.
+
+    Structured messages (dict/list/tuple) are not prefixed here: the
+    f-string interpolation would stringify them before SensitiveLogFilter
+    can redact them by key. The tag is stashed on the record instead, and
+    the filter prepends it once the redacted message is rendered.
     """
     record = _base_record_factory(
         name, level, fn, lno, msg, args, exc_info, func=func, sinfo=sinfo, **kwargs
     )
     fields = getattr(_log_context, "fields", None)
     if fields:
-        record.msg = f"{_format_context_tag(fields)} {record.msg}"
+        tag = _format_context_tag(fields)
+        if isinstance(record.msg, str):
+            record.msg = f"{tag} {record.msg}"
+        else:
+            record.context_tag = tag
     return record
 
 
@@ -336,6 +345,26 @@ class SensitiveLogFilter(logging.Filter):
         # Basic types that require no processing
         return data
 
+    def _redact_value(self, value, key=None):
+        """Return a redacted copy of a structured value.
+
+        Mirrors the redact_dict/redact_list semantics without the deepcopy:
+        log arguments may carry objects that cannot be deep-copied, so the
+        containers are rebuilt instead.
+        """
+        if key is not None and key in self.excluded_words:
+            return "<masked>"
+        if isinstance(value, dict):
+            return {k: self._redact_value(v, key=k) for k, v in value.items()}
+        if isinstance(value, list):
+            return [self._redact_value(v) for v in value]
+        if isinstance(value, tuple):
+            return tuple(self._redact_value(v) for v in value)
+        if isinstance(value, (str, bytearray, bytes)):
+            data = value if isinstance(value, str) else str(value, "utf-8")
+            return self.redact_str(data)
+        return value
+
     def filter(self, record):
         """Modifies the log record.
 
@@ -345,42 +374,49 @@ class SensitiveLogFilter(logging.Filter):
         - logging of passwords when registering the server
         - logging of password using as authentication.
 
+        Structured messages and arguments (dict, list, tuple) are redacted
+        by key BEFORE anything renders them: the record factory's context
+        tag, getMessage() and the formatter all stringify such values, and
+        the text regex cannot mask a value hidden inside a repr'd dict.
+
         The record's %-formatting is rendered eagerly so the redaction sees
         the final text: masking the format string alone would drop its
         placeholders, break the interpolation, and leak the raw arguments
-        through logging's own error report. Structured messages (dict, list,
-        tuple) are deep-redacted by key instead -- stringifying them first
-        would lose the key-based masking of multi-word values. Tracebacks
+        through logging's own error report. Tracebacks
         and stack traces are rendered by the formatter at emit time --
         after this filter -- so they are pre-rendered and redacted here;
         assigning ``exc_text`` makes the formatter reuse the redacted text
         instead of regenerating it.
         """
-        if isinstance(record.msg, (dict, list, tuple)) and not record.args:
-            record.msg = self.redact(record.msg)
-        else:
-            if isinstance(record.args, dict):
-                # A sensitive key must mask its value before interpolation:
-                # the keyword does not appear next to it in the rendered text.
-                for key in record.args:
-                    if key in self.excluded_words:
-                        record.args[key] = "<masked>"
+        # 1. key-based redaction while the structure is still a structure
+        if isinstance(record.msg, (dict, list, tuple)):
+            record.msg = self._redact_value(record.msg)
+        if record.args:
+            record.args = self._redact_value(record.args)
 
+        # 2. render and apply the text regex, so patterns spanning the
+        #    format string and its arguments are caught as well
+        if isinstance(record.msg, str):
             try:
                 message = record.getMessage()
-            except Exception:  # noqa - malformed interpolation; redact parts
+            except Exception:  # noqa - malformed interpolation; args redacted above
                 message = None
-
             if message is not None:
                 record.msg = self.redact_str(message)
                 record.args = ()
-            else:
-                record.msg = self.redact(record.msg)
-                if isinstance(record.args, dict):
-                    for key in record.args:
-                        record.args[key] = self.redact(record.args[key])
-                else:
-                    record.args = tuple(self.redact(arg) for arg in record.args or ())
+        elif not record.args:
+            # structured message: render it (already masked) so the
+            # formatter and the context tag below see plain text
+            record.msg = str(record.msg)
+
+        # 3. a context tag that could not be embedded in a structured
+        #    message without stringifying it before redaction
+        tag = getattr(record, "context_tag", None)
+        if tag:
+            record.context_tag = None
+            if not isinstance(record.msg, str):
+                record.msg = str(record.msg)
+            record.msg = f"{tag} {record.msg}"
 
         if record.exc_info and record.exc_info[0] is not None:
             if not record.exc_text:
