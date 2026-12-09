@@ -1,0 +1,59 @@
+# Conf for Crimson OSD + CephFS (Umbrella): 1 OSD vol/host, MDS on node4–6,
+# 4 clients on node7–10. Suites: tier-2_cephfs_crimson_{bluestore,seastore}.yaml
+# FUSE-only: --custom-config cephfs_client_backends=fuse
+globals:
+  - ceph-cluster:
+      name: ceph
+
+      node1:
+        role:
+          - _admin
+          - mon
+          - mgr
+          - installer
+
+      node2:
+        role:
+          - mon
+          - mgr
+          - osd
+        no-of-volumes: 1
+        disk-size: 30
+
+      node3:
+        role:
+          - osd
+          - mon
+        no-of-volumes: 1
+        disk-size: 30
+
+      node4:
+        role:
+          - mds
+
+      node5:
+        role:
+          - osd
+          - mds
+        no-of-volumes: 1
+        disk-size: 30
+
+      node6:
+        role:
+          - mds
+
+      node7:
+        role:
+          - client
+
+      node8:
+        role:
+          - client
+
+      node9:
+        role:
+          - client
+
+      node10:
+        role:
+          - client

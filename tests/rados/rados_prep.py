@@ -298,5 +298,12 @@ def run(ceph_cluster, **kw):
     if config.get("setup-crimson-pre-req"):
         rados_obj.setup_crimson_pre_req(**config)
 
+    if config.get("verify-crimson-osds"):
+        try:
+            rados_obj.verify_crimson_osds(**config)
+        except Exception as e:
+            log.error("Crimson OSD metadata verification failed: %s", e)
+            return 1
+
     log.info("All the test cases have been completed. Pass")
     return 0

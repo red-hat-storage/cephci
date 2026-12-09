@@ -105,6 +105,12 @@ class MountPointBusy(FsBaseException):
     pass
 
 
+class MountBackendNotAllowed(FsBaseException):
+    """Raised when a mount backend is disabled via cephfs_client_backends."""
+
+    pass
+
+
 # --------------------------------------
 # 4. Subvolume Operations
 # --------------------------------------
