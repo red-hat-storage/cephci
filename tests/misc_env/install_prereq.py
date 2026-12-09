@@ -111,9 +111,13 @@ def run(**kw):
     # The historical fixed 20s stagger capped throughput at three nodes a
     # minute -- ~85 minutes of submission delay alone on a 249-node run --
     # and the unbounded pool sized workers by the runner's CPU count.
-    # Override via the test config: spawn_interval=<secs>, max_workers=<n>.
-    spawn_interval = config.get("spawn_interval", 2.0)
-    max_workers = config.get("max_workers", 50)
+    # Override via --custom-config: parallel_spawn_interval=<secs>,
+    # parallel_max_worker=<n>. The suite-YAML spawn_interval/max_workers
+    # keys still work as a fallback.
+    spawn_interval = float(
+        config.get("parallel_spawn_interval", config.get("spawn_interval", 2.0))
+    )
+    max_workers = int(config.get("parallel_max_worker", config.get("max_workers", 50)))
 
     with parallel(max_workers=max_workers, timeout=86400) as p:
         for ceph in ceph_nodes:

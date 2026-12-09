@@ -245,6 +245,9 @@ def create_nodes(
             --custom-config openstack_vm_profile=c1.standard.xl
             --custom-config openstack_networks=provider_net_cci_1
             --custom-config use_ipv6=true
+            # node-parallel bootstrap pacing (ceph_admin loops, install_prereq)
+            --custom-config parallel_spawn_interval=2
+            --custom-config parallel_max_worker=50
 
         If these values are not provided then the defaults would be used.
         openstack_networks (single or comma-separated) overrides cluster conf for all OpenStack VMs.
@@ -1210,6 +1213,19 @@ def run(args):
 
                 if "podman-auth-file" in custom_config_dict:
                     config["podman_auth_file"] = custom_config_dict["podman-auth-file"]
+
+                # Node-parallel bootstrap pacing (ceph_admin node loops and
+                # install_prereq): parallel_spawn_interval=<secs>,
+                # parallel_max_worker=<n>
+                if "parallel_spawn_interval" in custom_config_dict:
+                    config["parallel_spawn_interval"] = custom_config_dict[
+                        "parallel_spawn_interval"
+                    ]
+
+                if "parallel_max_worker" in custom_config_dict:
+                    config["parallel_max_worker"] = custom_config_dict[
+                        "parallel_max_worker"
+                    ]
 
             config["ceph_docker_registry"] = docker_registry
             config["ceph_docker_image"] = docker_image

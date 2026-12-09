@@ -15,6 +15,7 @@ from cli.utilities.configure import setup_ibm_licence
 from utility.log import Log
 
 from .bootstrap import BootstrapMixin
+from .common import parallel_for_nodes
 from .registry_login import RegistryLoginMixin
 from .shell import ShellMixin
 
@@ -80,18 +81,18 @@ class CephAdmin(BootstrapMixin, ShellMixin, RegistryLoginMixin):
 
         nodes = nodes if isinstance(nodes, list) else [nodes]
 
-        for each_node in nodes:
-            each_node.exec_command(sudo=True, cmd="install -d -m 0700 /root/.ssh")
+        def _distribute_key(node):
+            node.exec_command(sudo=True, cmd="install -d -m 0700 /root/.ssh")
 
-            keys_file = each_node.remote_file(
+            keys_file = node.remote_file(
                 sudo=True, file_name="/root/.ssh/authorized_keys", file_mode="a"
             )
             keys_file.write(ceph_pub_key)
             keys_file.flush()
 
-            each_node.exec_command(
-                sudo=True, cmd="chmod 0600 /root/.ssh/authorized_keys"
-            )
+            node.exec_command(sudo=True, cmd="chmod 0600 /root/.ssh/authorized_keys")
+
+        parallel_for_nodes(nodes, _distribute_key, self.config)
 
     def set_tool_repo(self, repo=None):
         """Add the given repo on every node part of the cluster.
@@ -106,30 +107,11 @@ class CephAdmin(BootstrapMixin, ShellMixin, RegistryLoginMixin):
         hotfix_repo = self.config.get("hotfix_repo")
         base_url = self.config["base_url"]
         if hotfix_repo:
-            for node in self.cluster.get_nodes():
-                logger.info(
-                    "Adding hotfix repo {repo} to {sn}".format(
-                        repo=hotfix_repo,
-                        sn=node.shortname,
-                    )
-                )
-                node.exec_command(
-                    sudo=True,
-                    cmd="curl -o /etc/yum.repos.d/rh_hotfix_repo.repo {repo}".format(
-                        repo=hotfix_repo,
-                    ),
-                )
-                node.exec_command(sudo=True, cmd="yum update metadata", check_ec=False)
+            cmd = f"curl -o /etc/yum.repos.d/rh_hotfix_repo.repo {hotfix_repo}"
         elif repo:
-            base_url = repo
-            cmd = f"yum-config-manager --add-repo {base_url}"
-            for node in self.cluster.get_nodes():
-                node.exec_command(sudo=True, cmd=cmd)
-
+            cmd = f"yum-config-manager --add-repo {repo}"
         elif base_url.endswith(".repo"):
             cmd = f"yum-config-manager --add-repo {base_url}"
-            for node in self.cluster.get_nodes():
-                node.exec_command(sudo=True, cmd=cmd)
         else:
             if not base_url.endswith("/"):
                 base_url += "/"
@@ -138,8 +120,14 @@ class CephAdmin(BootstrapMixin, ShellMixin, RegistryLoginMixin):
             else:
                 base_url += "compose/Tools/x86_64/os/"
             cmd = f"yum-config-manager --add-repo {base_url}"
-            for node in self.cluster.get_nodes():
-                node.exec_command(sudo=True, cmd=cmd)
+
+        logger.info(f"Adding tool repo on all nodes: {cmd}")
+
+        parallel_for_nodes(
+            self.cluster.get_nodes(),
+            lambda node: node.exec_command(sudo=True, cmd=cmd),
+            self.config,
+        )
 
     def set_cdn_tool_repo(
         self, release: Optional[str] = None, ctm: Optional[CephTestManifest] = None
@@ -166,8 +154,11 @@ class CephAdmin(BootstrapMixin, ShellMixin, RegistryLoginMixin):
             _repo = ctm.build_info["repositories"]["default"][self.config["platform"]]
             cmd = f"dnf config-manager --add-repo {_repo}"
 
-        for node in self.cluster.get_nodes(ignore="client"):
-            node.exec_command(sudo=True, cmd=cmd)
+        parallel_for_nodes(
+            self.cluster.get_nodes(ignore="client"),
+            lambda node: node.exec_command(sudo=True, cmd=cmd),
+            self.config,
+        )
 
     def setup_upstream_repository(self, repo_url=None):
         """Download upstream repository to inidividual nodes.
@@ -178,12 +169,12 @@ class CephAdmin(BootstrapMixin, ShellMixin, RegistryLoginMixin):
         if not repo_url:
             repo_url = self.config["base_url"]
 
-        for node in self.cluster.get_nodes():
+        def _setup_upstream_repo(node):
             # Ceph Repo
             node.exec_command(
-                sudo=True, cmd=f"curl -o /etc/yum.repos.d/upstream_ceph.repo {repo_url}"
+                sudo=True,
+                cmd=f"curl -o /etc/yum.repos.d/upstream_ceph.repo {repo_url}",
             )
-            node.exec_command(sudo=True, cmd="yum update metadata", check_ec=False)
 
             # Install EPEL based on RHEL version
             epel_repo = ""
@@ -223,6 +214,8 @@ class CephAdmin(BootstrapMixin, ShellMixin, RegistryLoginMixin):
                 check_ec=False,
             )
 
+        parallel_for_nodes(self.cluster.get_nodes(), _setup_upstream_repo, self.config)
+
     def install(self, **kwargs: Dict) -> None:
         """Install the cephadm package in all node(s).
 
@@ -252,20 +245,22 @@ class CephAdmin(BootstrapMixin, ShellMixin, RegistryLoginMixin):
             if kwargs.get("upgrade_client", True):
                 nodes = self.cluster.get_nodes()  # list of all nodes, includes clients
 
-            for node in nodes:
+            upd_cmd = "yum update --nogpgcheck -y 'ceph*'"
+            if kwargs.get("rpm_version", None):
+                upd_cmd = f"{upd_cmd}-{kwargs['rpm_version']}"
+
+            def _upgrade_node(node):
                 if self.config.get("ibm_build"):
                     setup_ibm_licence(node, build_type=None)
-
-                node.exec_command(sudo=True, cmd="yum update metadata", check_ec=False)
-                upd_cmd = "yum update --nogpgcheck -y 'ceph*'"
-                if kwargs.get("rpm_version", None):
-                    upd_cmd = f"{upd_cmd}-{kwargs['rpm_version']}"
 
                 node.exec_command(sudo=True, cmd=upd_cmd)
                 node.exec_command(cmd="rpm -qa | grep ceph")
 
+            parallel_for_nodes(nodes, _upgrade_node, self.config)
+
         else:
-            for node in nodes:
+
+            def _install_node(node):
                 if self.config["product"] == "ibm":
                     setup_ibm_licence(node, build_type=None)
 
@@ -276,6 +271,8 @@ class CephAdmin(BootstrapMixin, ShellMixin, RegistryLoginMixin):
                 )
 
                 node.exec_command(cmd="rpm -qa | grep cephadm")
+
+            parallel_for_nodes(nodes, _install_node, self.config)
 
     def get_cluster_state(self, commands):
         """Retrieve the state of Ceph Cluster.

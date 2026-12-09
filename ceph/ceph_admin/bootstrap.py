@@ -39,7 +39,7 @@ from utility.utils import (
 )
 
 from ..ceph import CommandFailed, ResourceNotFoundError
-from .common import config_dict_to_string
+from .common import config_dict_to_string, parallel_for_nodes
 from .helper import GenerateServiceSpec, create_ceph_config_file, validate_spec_services
 from .typing_ import CephAdmProtocol
 
@@ -349,15 +349,18 @@ class BootstrapMixin:
         elif custom_repo:
             self.set_tool_repo(repo=custom_repo)
         else:
-            for node in self.cluster.get_nodes():
-                setup_repos(
+            parallel_for_nodes(
+                self.cluster.get_nodes(),
+                lambda node: setup_repos(
                     ceph=node,
                     base_url=base_url,
                     platform=manifest_obj.platform,
                     repos=["Tools"],
                     cloud_type=cloud_type,
                     ibm_build=ibm_build,
-                )
+                ),
+                self.config,
+            )
 
         ansible_run = config.get("cephadm-ansible", None)
         if ansible_run:
@@ -636,7 +639,8 @@ class BootstrapMixin:
             # post-bootstrap file (current wins) so CDN hosts return and the baseline
             # host bootstrap just seeded is kept.
             if saved_podman_auths and not use_container_auth_json:
-                for node in self.cluster.get_nodes(ignore="client"):
+
+                def _restore_podman_auth(node):
                     try:
                         current = read_podman_auth_file(node)
                         merged = merge_auths(saved_podman_auths, current)
@@ -648,6 +652,12 @@ class BootstrapMixin:
                             getattr(node, "hostname", node),
                             restore_err,
                         )
+
+                parallel_for_nodes(
+                    self.cluster.get_nodes(ignore="client"),
+                    _restore_podman_auth,
+                    self.config,
+                )
 
         # The path to ssh public key mentioned in either output-pub-ssh-key or
         # ssh-public-key options will be considered for distributing the ssh public key,

@@ -33,6 +33,9 @@
 # Run against an ibmc VPC with zone_aliases/subnet_catalog for zone-1/2/3:
 #   --cluster-conf conf/umbrella/scale/agent/249-node-agent-scale.yaml
 #   --custom-config ibmc_vpc=vpc-scale-tokyo
+# Node-setup / bootstrap pacing (install_prereq + ceph_admin node loops):
+#   --custom-config parallel_spawn_interval=2
+#   --custom-config parallel_max_worker=50
 # Guest image from --inventory (conf/inventory/ibm-rhel-9.8.yaml or
 # ibm-rhel-10.2.yaml). See tests/cephadm/cephadm_agent/CONTEXT.md.
 # ==================================================================================
@@ -41,11 +44,6 @@ tests:
       name: Install ceph pre-requisites
       desc: Installation of ceph pre-requisites
       module: install_prereq.py
-      config:
-        # Node-setup pacing: entry interval (secs) between node spawns and
-        # the worker pool size running per-node setup concurrently.
-        spawn_interval: 2
-        max_workers: 50
       abort-on-fail: true
       destroy-cluster: false
 
