@@ -94,6 +94,51 @@ tests:
   # NFS Ganesha log_to_file (IBMCEPH-13289): cephadm spec log_to_file=true makes
   # ganesha.nfsd log to a host file; false/absent sends logs to STDERR.
   - test:
+      abort-on-fail: true
+      config:
+        command: add
+        id: client.2
+        node: node5
+        install_packages:
+          - ceph-common
+          - ceph-fuse
+        copy_admin_keyring: true
+      desc: Configure NFS client
+      destroy-cluster: false
+      module: test_client.py
+      name: configure client
+
+  - test:
+      abort-on-fail: true
+      config:
+        command: add
+        id: client.3
+        node: node6
+        install_packages:
+          - ceph-common
+          - ceph-fuse
+        copy_admin_keyring: true
+      desc: Configure NFS client
+      destroy-cluster: false
+      module: test_client.py
+      name: configure client
+
+  - test:
+      abort-on-fail: true
+      config:
+        command: add
+        id: client.4
+        node: node7
+        install_packages:
+          - ceph-common
+          - ceph-fuse
+        copy_admin_keyring: true
+      desc: Configure NFS client
+      destroy-cluster: false
+      module: test_client.py
+      name: configure client
+
+  - test:
       name: NFS log to file - record build
       module: test_nfs_log_to_file.py
       desc: Record the build and bring up one NFS daemon
@@ -151,6 +196,7 @@ tests:
       desc: Verify export recreate while file logging is on
       polarion-id: CEPH-83633108
       abort-on-fail: true
+      comments: IBMCEPH-23242 in 10.0
       config:
         <<: *log_to_file
         cases: export_recreate

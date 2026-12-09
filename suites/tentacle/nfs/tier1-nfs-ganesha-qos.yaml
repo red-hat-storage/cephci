@@ -506,6 +506,7 @@ tests:
       desc: Verify QoS PerShare_PerClient on export level; update QoS values and validate that updated QoS values for PerShare_PerClient are in play
       polarion-id: CEPH-83615834
       abort-on-fail: false
+      comments: IBMCEPH-23093
       config:
         cephfs_volume: cephfs
         cluster_name: cephfs-nfs
