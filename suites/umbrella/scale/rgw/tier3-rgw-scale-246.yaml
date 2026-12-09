@@ -1,0 +1,554 @@
+# ==================================================================================
+# Tier-level: 3
+# Test-Suite: tier3-rgw-scale-246.yaml
+#
+# RGW scale review — scaled campaign on the 246-node conf
+# (conf/umbrella/scale/rgw/246-node-scaled-rgw.yaml): 3 zones x [1 mon-mgr
+# (cxf-4x16) + 45 osd (bxf-4x16, 8 disks) + 20 rgw (bxf-2x8) + 1 haproxy
+# (cxf-4x8) + 15 clients (cxf-2x4)] -> 198 ceph hosts, 1080 OSDs, 60 RGW
+# daemons, per-zone haproxy front doors, independent clients.
+#
+# Flow:
+#   1. bootstrap with --deploy-cephadm-agent (single host)
+#   2. single-burst host/service deploy through the agent (deploy module
+#      gates: 198 hosts, 1080 OSDs, 3x20 RGW daemons, clients/haproxy
+#      NEVER added as ceph hosts)
+#   3. Custom option landscape applied to all three rgw.<zone> services
+#   4. per-zone haproxy (zone-local load balancing over the 20 RGWs)
+#   5. clients fill the cluster to 10% with VARIED object sizes, then
+#      5 clients/zone flip to a 70% read / 30% write mix that runs until
+#      the final stop step; the other 10 clients/zone serve the scenarios
+#   6. the single-cluster R1-R33 review scenarios (multisite rows R4/R16/
+#      R17/R22/R23 are out of scope for this campaign), each through the
+#      zone haproxy endpoints at doc-scale counts
+#   7. TC-ZD: one zone's RGW set down, cross-zone writes to the same bucket
+#   8. TC-ZR: zone reconfig under the live 70/30 IO (impact measured)
+#   9. stop the background IO
+#
+# Run against an ibmc VPC with zone_aliases/subnet_catalog for zone-1/2/3:
+#   --cluster-conf conf/umbrella/scale/rgw/246-node-scaled-rgw.yaml
+#   --custom-config ibmc_vpc=vpc-scale-tokyo
+# Node-setup pacing (as with the agent scale suites):
+#   --custom-config parallel_spawn_interval=2 --custom-config parallel_max_worker=50
+# Guest image from --inventory (conf/inventory/ibm-rhel-9.8.yaml or
+# ibm-rhel-10.2.yaml).
+# ==================================================================================
+tests:
+  - test:
+      name: Install ceph pre-requisites
+      desc: Installation of ceph pre-requisites
+      module: install_prereq.py
+      abort-on-fail: true
+      destroy-cluster: false
+
+  - test:
+      name: Cephadm Bootstrap (1 host, --deploy-cephadm-agent)
+      desc: Bootstrap single-host cluster deploying the cephadm agent
+      module: test_bootstrap.py
+      abort-on-fail: true
+      destroy-cluster: false
+      config:
+        command: bootstrap
+        base_cmd_args:
+          verbose: true
+        args:
+          custom_image: true
+          mon-ip: "node1"
+          orphan-initial-daemons: true
+          skip-monitoring-stack: true
+          # the cephadm agent carries the fleet-wide host add / service
+          # placement for the rest of the suite
+          deploy-cephadm-agent: true
+
+  - test:
+      name: Scaled RGW burst deployment (hosts, mon/mgr, OSDs, RGW per zone)
+      desc: >
+        TC-1: single orch apply host-spec burst for all 198 ceph hosts via
+        the cephadm agent; mon/mgr one pair per zone; one OSD drivegroup
+        (1080 OSDs); rgw.zone-1/2/3 services with 20 daemons each;
+        node-exporter/crash fleet + monitoring on node1. Gates: host count
+        exactly 198 with no client/haproxy hostnames present, OSD and RGW
+        daemon counts, health.
+      module: test_rgw_scale_deploy.py
+      abort-on-fail: true
+      destroy-cluster: false
+      config:
+        expected_hosts: 198
+        expected_osds: 1080
+        zones: [zone-1, zone-2, zone-3]
+        mon_count: 3
+        mgr_count: 3
+        rgw_per_zone: 20
+        rgw_port: 80
+        host_timeout: 7200
+        osd_timeout: 14400
+        service_timeout: 3600
+
+  - test:
+      name: Apply custom RGW configuration (all zones)
+      desc: >
+        Introduce the production-mirrored option landscape on every rgw.<zone>
+        service (16M chunks, 64M windows, 97-shard index override, 10M LRU
+        with no expiry, ops log, graceful stop, 6h MP lock). Dev-tier
+        options are asserted accepted before any scenario runs.
+      module: test_rgw_scale_apply_custom_config.py
+      abort-on-fail: true
+      destroy-cluster: false
+      config:
+        rgw_service_id: [rgw.zone-1, rgw.zone-2, rgw.zone-3]
+        apply_memory_targets: false
+        apply_debug_quiet: false
+        expect_dev_options: true
+
+  - test:
+      name: Configure per-zone HAProxy load balancing
+      desc: >
+        One haproxy per zone (independent party) balancing that zone's 20
+        RGW daemons on port 5000; zone clients reach RGW only through
+        their zone's front door.
+      module: test_rgw_scale_haproxy.py
+      abort-on-fail: true
+      destroy-cluster: false
+      config:
+        zones: [zone-1, zone-2, zone-3]
+        rgw_port: 80
+        haproxy_port: 5000
+        rgw_per_zone: 20
+
+  - test:
+      name: Fill cluster to 10% (varied object sizes) and start background 70/30 IO
+      desc: >
+        All 45 clients fill the cluster to 10% raw usage through their
+        zone's haproxy with varied object sizes (64KiB-16MiB); then 5
+        clients per zone switch to a 70% read / 30% write mix that runs
+        until the final stop step. The remaining 10 clients per zone are
+        free for scenario validation.
+      module: test_rgw_scale_fill.py
+      abort-on-fail: true
+      destroy-cluster: false
+      config:
+        zones: [zone-1, zone-2, zone-3]
+        haproxy_port: 5000
+        uid: rgwscale
+        access_key: RGWSCALECAMPAINKEY1
+        secret_key: rgwScaleCampaignSecretValue001
+        fill_target_percent: 10
+        object_size_range: [65536, 16777216]
+        read_ratio: 0.7
+        bg_clients_per_zone: 5
+        fill_timeout: 86400
+
+  # ---- RGW scale review scenarios (single-cluster set; multisite rows ---
+  # ---- R4/R16/R17/R22/R23 intentionally excluded from this campaign) ----
+  # Shared run keys: scenario client = first scenario-free client of
+  # zone-2 (bg workers own indexes 0-4); traffic through the three zone
+  # haproxy front doors.
+  - test:
+      name: R1 ordered bucket delimiter listing
+      desc: >
+        GET /?delimiter=/&prefix=photos/ on an ordered bucket must match
+        the same content in a hashed bucket (suspect:
+        list_objects_by_shard drops the delimiter).
+      module: test_rgw_scale_obi.py
+      config: &rgw_scale_run
+        client:
+          zone: zone-2
+          index: 5
+        haproxy_zones: [zone-1, zone-2, zone-3]
+        haproxy_port: 5000
+        scenarios: [R1]
+        shards: 16
+
+  - test:
+      name: R2 queued ordered reshard executes as ordered
+      desc: >
+        reshard add --bucket-index-type=ordered via the background worker
+        must yield an ordered layout (suspect: process_entry drops the
+        requested type).
+      module: test_rgw_scale_obi.py
+      config:
+        <<: *rgw_scale_run
+        scenarios: [R2]
+        shards: 32
+
+  - test:
+      name: R3 OBI shard-count metadata vs stats
+      desc: >
+        Ordered reshard + bucket quota/stats must complete with correct
+        counts (suspect: stored num_shards vs sampled shard set; async
+        stats pendings never reach 0).
+      module: test_rgw_scale_obi.py
+      config:
+        <<: *rgw_scale_run
+        scenarios: [R3]
+        shards: 64
+        objects_count: 200
+
+  - test:
+      name: R5 ordered bucket with skewed keys (doc scale)
+      desc: >
+        ~300k lowercase-skewed keys into an ordered bucket: no
+        OMAP-near-limit failures, bucket stays rebalanceable (suspect: 14
+        hardcoded split points; ordered buckets cannot be rebalanced).
+      module: test_rgw_scale_obi.py
+      config:
+        <<: *rgw_scale_run
+        scenarios: [R5]
+        objects_count: 300000
+        shards: 64
+
+  - test:
+      name: R6 hostile LIST on 97-shard bucket
+      desc: >
+        No-match prefix + marker-into-filtered-region LISTs against a
+        97-shard bucket: bounded latency, no OOM (suspect: full shard
+        fan-out with retry expansion up to 2^10x).
+      module: test_rgw_scale_obi.py
+      config:
+        <<: *rgw_scale_run
+        scenarios: [R6]
+        shards: 97
+        objects_count: 20000
+        iterations: 20
+
+  - test:
+      name: R7 LIST vs in-flight and crashed multipart uploads
+      desc: >
+        LIST with in-flight MPUs and one RGW killed mid-UploadPart:
+        bounded latency, no suggest-changes storm.
+      module: test_rgw_scale_obi.py
+      config:
+        <<: *rgw_scale_run
+        scenarios: [R7]
+        iterations: 30
+
+  - test:
+      name: R8 LC abort racing a slow or retry-exhausted Complete
+      desc: >
+        AbortIncompleteMultipartUpload LC rule inside a Complete window
+        must not destroy committed object data (suspect: LC abort bypasses
+        the multipart cls lock).
+      module: test_rgw_scale_mpu_lc_gc.py
+      config:
+        <<: *rgw_scale_run
+        scenarios: [R8]
+        parts: 300
+        part_size_mb: 8
+        lc_debug_interval: 10
+
+  - test:
+      name: R9 part re-upload storm
+      desc: >
+        500 re-uploads of one part number then Complete: bounded Complete
+        latency, GC queue not flooded (suspect: unbounded past_prefixes).
+      module: test_rgw_scale_mpu_lc_gc.py
+      config:
+        <<: *rgw_scale_run
+        scenarios: [R9]
+        reuploads: 500
+        part_size_mb: 16
+
+  - test:
+      name: R10 large MPU with an omap gap
+      desc: >
+        ListParts/Complete on a many-part MPU with a parts-omap gap:
+        bounded memory/latency, correct results (suspect: full-omap get_all
+        fallback per batch).
+      module: test_rgw_scale_mpu_lc_gc.py
+      config:
+        <<: *rgw_scale_run
+        scenarios: [R10]
+        parts: 10000
+        part_size_kb: 64
+
+  - test:
+      name: R11 MP-lock renewal failure with racing retry-Complete
+      desc: >
+        MP-lock renewal failure (dev-tier injectors) plus racing Complete
+        on another zone's front door: no double-commit, object intact.
+      module: test_rgw_scale_mpu_lc_gc.py
+      config:
+        <<: *rgw_scale_run
+        scenarios: [R11]
+        parts: 50
+        part_size_mb: 8
+
+  - test:
+      name: R12 GC omap-to-FIFO cache flag orphans
+      desc: >
+        GC entries written after an empty-list drain must not be silently
+        skipped (suspect: objv.ver==1 empty read poisons the cache flag).
+      module: test_rgw_scale_mpu_lc_gc.py
+      config:
+        <<: *rgw_scale_run
+        scenarios: [R12]
+        objects_count: 200
+
+  - test:
+      name: R13 watch bounce cache collapse
+      desc: >
+        Brief control-pool OSD outage: metadata latency must recover
+        (suspect: do_invalidate_all zeroes lru_window permanently).
+      module: test_rgw_scale_cache_notify.py
+      config:
+        <<: *rgw_scale_run
+        scenarios: [R13]
+        bounce_secs: 90
+
+  - test:
+      name: R14 stale metadata with no cache expiry
+      desc: >
+        Metadata write through one zone's front door during the
+        watch-disconnect window must converge on another zone's (suspect:
+        missed notify + rgw_cache_expiry_interval=0 = stale forever).
+      module: test_rgw_scale_cache_notify.py
+      config:
+        <<: *rgw_scale_run
+        scenarios: [R14]
+        dark_secs: 30
+        convergence_bound: 300
+
+  - test:
+      name: R15 watcher reinit abort cascade
+      desc: >
+        Hard control-pool OSD flapping must not crash the 60-daemon RGW
+        fleet (suspect: RGWWatcher::reinit abort() after 100 attempts).
+      module: test_rgw_scale_cache_notify.py
+      config:
+        <<: *rgw_scale_run
+        scenarios: [R15]
+        flap_cycles: 12
+        down_secs: 45
+        up_secs: 20
+
+  - test:
+      name: R18 noncurrent expiration on a >500-shard versioned bucket
+      desc: >
+        NoncurrentVersionExpiration above rgw_lc_ordered_list_threshold:
+        exactly the expected noncurrent versions expire (suspect:
+        num_noncurrent adjacency on the unordered path).
+      module: test_rgw_scale_cache_notify.py
+      config:
+        <<: *rgw_scale_run
+        scenarios: [R18]
+        shards: 501
+        keys: 50
+        versions_per_key: 5
+        keep_noncurrent: 1
+
+  - test:
+      name: R19 quota burst across frontends
+      desc: >
+        Parallel PUTs beyond rgw_bucket_quota_ttl against a tight bucket
+        quota: overrun within the predicted bound (suspect: per-daemon
+        RGWQuotaCache check-then-write race — 60 daemons here).
+      module: test_rgw_scale_pressure.py
+      config:
+        <<: *rgw_scale_run
+        scenarios: [R19]
+        quota_objects: 100
+        object_kb: 1024
+        duration: 660
+        concurrency: 32
+
+  - test:
+      name: R20 upload memory profile
+      desc: >
+        Concurrent >=64MiB PUTs: per-daemon RSS growth profiled across the
+        60 daemons; no OOM kill, recovery after drain (suspect: no window
+        shrink under load).
+      module: test_rgw_scale_pressure.py
+      config:
+        <<: *rgw_scale_run
+        scenarios: [R20]
+        parts: 40
+        part_size_mb: 64
+        uploaders: 64
+
+  - test:
+      name: R21 LC lock storm
+      desc: >
+        LC-enabled buckets skewed into one LC shard with 60 daemons x 3
+        workers active: LC progress, no worker starvation (suspect:
+        bucket_lc_post retries -EBUSY forever with blocking sleep(5)).
+      module: test_rgw_scale_pressure.py
+      config:
+        <<: *rgw_scale_run
+        scenarios: [R21]
+        lc_buckets: 100
+        lc_debug_interval: 10
+
+  - test:
+      name: R24 ops log under sustained RPS
+      desc: >
+        Mixed RPS with the ops log on across 60 daemons: latency coupling
+        and the single hourly ops-log object recorded (suspect: JSON
+        formatting under one mutex; one object for all daemons).
+      module: test_rgw_scale_pressure.py
+      config:
+        <<: *rgw_scale_run
+        scenarios: [R24]
+        duration: 600
+        concurrency: 16
+
+  - test:
+      name: R25 beast trickle connections and graceful stop
+      desc: >
+        1200 trickle connections beyond the 1024 thread pool, then SIGTERM
+        with in-flight uploads: shutdown behaviour documented (120s alarm,
+        _exit(0) status while dropping unflushed state).
+      module: test_rgw_scale_pressure.py
+      config:
+        <<: *rgw_scale_run
+        scenarios: [R25]
+        connections: 1200
+        trickle_duration: 120
+
+  - test:
+      name: R26 paused daemon blocks robust_notify
+      desc: >
+        SIGSTOP one RGW while another zone writes metadata: cluster-wide
+        metadata-write blocking bounded (suspect: robust_notify
+        synchronous in the write path — worst case ~5.5 min).
+      module: test_rgw_scale_pressure.py
+      config:
+        <<: *rgw_scale_run
+        scenarios: [R26]
+        iterations: 5
+
+  - test:
+      name: R27 ordered vs hashed throughput
+      desc: >
+        Concurrent PUT/GET on an ordered bucket vs identical hashed
+        bucket: quantify the per-op synchronous OMAP read hotspot.
+      module: test_rgw_scale_pressure.py
+      config:
+        <<: *rgw_scale_run
+        scenarios: [R27]
+        bench_duration: 300
+        concurrency: 32
+
+  - test:
+      name: R28 reshard under live write traffic
+      desc: >
+        Hashed->ordered reshard on a write-active bucket: measure the
+        ERR_BUSY_RESHARDING window (suspect: block-write mode for the
+        whole copy).
+      module: test_rgw_scale_pressure.py
+      config:
+        <<: *rgw_scale_run
+        scenarios: [R28]
+        objects_count: 10000
+        shards: 64
+        load_duration: 1800
+
+  - test:
+      name: R29 range GETs with slow tail OSD
+      desc: >
+        Range GETs on a hot multi-part object with one tail OSD slowed:
+        head-of-line blocking measured (suspect: get_obj_data::flush
+        strictly by offset order).
+      module: test_rgw_scale_pressure.py
+      config:
+        <<: *rgw_scale_run
+        scenarios: [R29]
+        parts: 64
+        part_size_mb: 16
+        iterations: 200
+
+  - test:
+      name: R30 UploadPartCopy amplification
+      desc: >
+        UploadPartCopy of a large part vs plain PUT: amplification bounded,
+        object byte-identical (suspect: per-16MiB-chunk head-stat,
+        serialized read->write).
+      module: test_rgw_scale_pressure.py
+      config:
+        <<: *rgw_scale_run
+        scenarios: [R30]
+        part_size_mb: 1024
+
+  - test:
+      name: R31 10000-part Complete omap transaction
+      desc: >
+        Complete a 10000-part MPU under bucket load: no OSD op-size
+        warnings, index op latency bounded (suspect: one cls_obj_complete
+        transaction per shard).
+      module: test_rgw_scale_pressure.py
+      config:
+        <<: *rgw_scale_run
+        scenarios: [R31]
+        parts: 10000
+        part_size_kb: 32
+        load_duration: 3600
+
+  - test:
+      name: R32 counters-cache A/B
+      desc: >
+        Mixed workload with the dev-tier counters caches on vs off:
+        hot-path overhead bounded (suspect: per-request global
+        PerfCountersCache::m_lock).
+      module: test_rgw_scale_pressure.py
+      config:
+        <<: *rgw_scale_run
+        scenarios: [R32]
+        bench_duration: 300
+        concurrency: 32
+
+  - test:
+      name: R33 cache list under load with the 10M LRU
+      desc: >
+        Metadata churn plus `cache list` on the admin socket while loaded:
+        the daemon must not stall (suspect: cache list holds a lock that
+        blocks writers).
+      module: test_rgw_scale_cache_notify.py
+      config:
+        <<: *rgw_scale_run
+        scenarios: [R33]
+        churn_buckets: 500
+        churn_secs: 600
+
+  # ---- zone-level campaign cases -----------------------------------------
+  - test:
+      name: TC-ZD zone RGW outage vs cross-zone writes
+      desc: >
+        Stop zone-1's entire rgw.zone-1 service (20 daemons); writers from
+        zones 2/3 keep writing the SAME bucket through their own zone
+        haproxy; listing verifies; zone restarted and recovers.
+      module: test_rgw_scale_zone_ops.py
+      config:
+        <<: *rgw_scale_run
+        scenarios: [zone_down]
+        down_zone: zone-1
+        writers_per_zone: 3
+        objects_per_writer: 200
+        object_kb: 256
+        access_key: RGWSCALECAMPAINKEY1
+        secret_key: rgwScaleCampaignSecretValue001
+
+  - test:
+      name: TC-ZR zone reconfiguration under live IO
+      desc: >
+        ceph orch reconfig rgw.zone-2 while the 15 background 70/30
+        clients run: IO rate sampled before/during/after; workers stay
+        alive, IO recovers.
+      module: test_rgw_scale_zone_ops.py
+      config:
+        <<: *rgw_scale_run
+        scenarios: [zone_reconfig]
+        reconfig_zone: zone-2
+        bg_clients_per_zone: 5
+        sample_secs: 60
+        settle_secs: 180
+
+  - test:
+      name: Stop background IO and report totals
+      desc: >
+        Final step: stop every background IO worker cleanly and report
+        the campaign-wide fill/steady/error totals.
+      module: test_rgw_scale_bgio.py
+      destroy-cluster: false
+      config:
+        action: stop
+        zones: [zone-1, zone-2, zone-3]
+        stop_timeout: 300
