@@ -32,9 +32,7 @@ class TestParallelWorkerDefaults(unittest.TestCase):
         # forcing 25 processes on a smaller agent would thrash it.
         with parallel(thread_pool=False) as p:
             with ProcessPoolExecutor() as reference:
-                self.assertEqual(
-                    p._executor._max_workers, reference._max_workers
-                )
+                self.assertEqual(p._executor._max_workers, reference._max_workers)
 
     def test_default_pool_completes_more_tasks_than_workers(self):
         seen = []

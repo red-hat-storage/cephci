@@ -11,7 +11,6 @@ stack traces, and propagated console records.
 
 import io
 import logging
-import sys
 import unittest
 
 from utility.log import LOG_FORMAT, Log, SensitiveLogFilter
