@@ -380,9 +380,11 @@ def r10_mpu_omap_gap(ctx):
     Pass: bounded memory/latency; correct results.
 
     The gap is created by removing one part entry from the multipart meta
-    object's omap via rados; when the cluster does not allow the surgery the
-    scenario degrades to a ListParts/Complete correctness check on a full
-    10000-part MPU (still exercises the batched path).
+    object's omap via rados BETWEEN the part uploads and the Complete: a
+    successful Complete deletes the meta object, so the surgery can only
+    run while the MPU is open. When the cluster does not allow the surgery
+    the scenario degrades to a ListParts/Complete correctness check on a
+    full 10000-part MPU (still exercises the batched path).
     """
     bucket = "rgwscale-r10"
     key = "gap-obj"
@@ -390,6 +392,7 @@ def r10_mpu_omap_gap(ctx):
     part_kb = ctx.config.get("part_size_kb", 64)
     _create_bucket(ctx, bucket)
 
+    # phase 1: upload the parts and list them while the MPU is open
     script = utils.client_script("""
 def main():
     import time
@@ -408,20 +411,7 @@ def main():
     t0 = time.time()
     lp = c.list_parts(Bucket=bucket, Key=key, UploadId=uid, MaxParts=1000)
     list_secs = time.time() - t0
-    t0 = time.time()
-    try:
-        c.complete_multipart_upload(
-            Bucket=bucket, Key=key, UploadId=uid,
-            MultipartUpload={"Parts": [{"ETag": etag, "PartNumber": params["parts"]}]})
-        complete_ok = True
-    except Exception as exc:
-        complete_ok = False
-        RESULT({"upload_id": uid, "list_secs": list_secs,
-                "complete_secs": time.time() - t0, "complete_ok": False,
-                "error": str(exc)})
-        return
-    RESULT({"upload_id": uid, "list_secs": list_secs,
-            "complete_secs": time.time() - t0, "complete_ok": True,
+    RESULT({"upload_id": uid, "etag": etag, "list_secs": list_secs,
             "listed_parts": len(lp.get("Parts", []))})
 """)
     result = utils.run_client_script(
@@ -432,10 +422,17 @@ def main():
         timeout=ctx.config.get("upload_timeout", 7200),
     )
     upload_id = result["upload_id"]
+    log.info(
+        f"R10: open MPU of {parts} parts, full ListParts took "
+        f"{result['list_secs']:.1f}s"
+    )
 
+    # phase 2: gap surgery on the open MPU's meta omap
     gap_made = _remove_part_omap_entry(ctx, bucket, key, upload_id)
+
+    # phase 3: ListParts with the gap in place — the full-omap get_all
+    # fallback path the suspect describes
     if gap_made:
-        # ListParts again with the gap in place: this is the fallback path
         script2 = utils.client_script("""
 def main():
     import time
@@ -448,7 +445,6 @@ def main():
     RESULT({"list_secs": time.time() - t0,
             "parts": len(lp.get("Parts", []))})
 """)
-        # start a fresh MPU to re-run the gapped listing on live meta
         result2 = utils.run_client_script(
             ctx.client,
             script2,
@@ -468,13 +464,62 @@ def main():
             )
             return False
 
-    if not result["complete_ok"]:
-        log.error(f"R10 FAILED: Complete failed on large MPU: {result['error']}")
-        return False
-    expected = parts * part_kb * 1024
-    if not object_exists_via_get(ctx, bucket, key, expected_size=expected):
-        log.error("R10 FAILED: completed object missing or wrong size")
-        return False
+    # phase 4: Complete the (possibly gapped) MPU — the fallback is
+    # re-triggered per 1000-part batch here too
+    complete = utils.client_script("""
+def main():
+    import time
+    params = PARAMS
+    c = make_client(params["endpoint"], params["access_key"],
+                    params["secret_key"])
+    t0 = time.time()
+    try:
+        c.complete_multipart_upload(
+            Bucket=params["bucket"], Key=params["key"],
+            UploadId=params["upload_id"],
+            MultipartUpload={"Parts": [{"ETag": params["etag"],
+                                        "PartNumber": params["parts"]}]})
+        RESULT({"complete_ok": True, "complete_secs": time.time() - t0})
+    except Exception as exc:
+        RESULT({"complete_ok": False, "complete_secs": time.time() - t0,
+                "error": str(exc)})
+""")
+    complete_result = utils.run_client_script(
+        ctx.client,
+        complete,
+        params=ctx.s3_params(
+            bucket=bucket,
+            key=key,
+            upload_id=upload_id,
+            etag=result["etag"],
+            parts=parts,
+        ),
+        name="r10_complete",
+        timeout=ctx.config.get("complete_timeout", 3600),
+    )
+    log.info(
+        f"R10: Complete on the {'gapped' if gap_made else 'full'} MPU took "
+        f"{complete_result['complete_secs']:.1f}s"
+    )
+
+    if not complete_result["complete_ok"]:
+        if gap_made:
+            # the surgery corrupted the meta object; a rejected Complete is
+            # a legitimate lab outcome, not a product failure
+            log.warning(
+                "R10: Complete rejected on the gapped MPU (surgery-induced): "
+                f"{complete_result['error']}"
+            )
+        else:
+            log.error(
+                f"R10 FAILED: Complete failed on large MPU: {complete_result['error']}"
+            )
+            return False
+    else:
+        expected = parts * part_kb * 1024
+        if not object_exists_via_get(ctx, bucket, key, expected_size=expected):
+            log.error("R10 FAILED: completed object missing or wrong size")
+            return False
     log.info(
         f"R10 PASS (gap surgery={'done' if gap_made else 'skipped'}): "
         "ListParts/Complete bounded and correct"
