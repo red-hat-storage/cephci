@@ -2,10 +2,11 @@
 
 import re
 import socket
+import threading
 from copy import deepcopy
 from datetime import datetime, timedelta
 from time import sleep
-from typing import Any, Dict, Iterator, List, Optional
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 from urllib.parse import parse_qs, urlparse
 
 from ibm_cloud_networking_services import DnsSvcsV1
@@ -15,6 +16,7 @@ from ibm_cloud_networking_services.dns_svcs_v1 import (
 )
 from ibm_cloud_sdk_core.api_exception import ApiException
 from ibm_cloud_sdk_core.authenticators import IAMAuthenticator
+from ibm_cloud_sdk_core.http_adapter import SSLHTTPAdapter
 from ibm_vpc import VpcV1  # noqa
 from requests.exceptions import ConnectionError, ReadTimeout, RequestException
 
@@ -41,6 +43,27 @@ DNS_RETRY_EXCEPTIONS = (ApiException, ConnectionError, ReadTimeout, RequestExcep
 RATE_LIMIT_STATUS = 429
 RATE_LIMIT_TRIES = 5
 RATE_LIMIT_MAX_WAIT = 600
+
+# Shared service clients, keyed by (client kind, access key, service URL).
+# At fleet scale (200+ nodes) building one client per node meant one IAM
+# token fetch and one TLS connection pool per node, multiplying the request
+# and handshake load on the IBM API edges. A shared client reuses keep-alive
+# connections and authenticates once per process.
+_SERVICE_CLIENTS: Dict[Tuple[str, str, str], Any] = {}
+_SERVICE_CLIENTS_LOCK = threading.Lock()
+
+# The default requests connection pool holds 10 connections; the provisioning
+# worker pool (default max_workers=50) would overflow it, discarding pooled
+# connections and forcing a fresh TLS handshake per call. Size the shared
+# clients' pools to the worker concurrency instead.
+_SERVICE_POOL_SIZE = 64
+
+# (connect, read) timeout applied to the shared clients. A stalled TLS
+# handshake (edge throttling at fleet scale) otherwise blocks for the full
+# read timeout before surfacing; failing the handshake fast lets the retry
+# decorators recover within seconds.
+_CONNECT_TIMEOUT = 15
+_READ_TIMEOUT = 130
 
 
 class ResourceRecordIterator:
@@ -195,21 +218,66 @@ class ResourceRecordIterator:
             self.current_index = 0
 
 
+def _get_shared_service(cache_key: Tuple[str, str, str], factory) -> Any:
+    """
+    Return the cached service client for cache_key, building it via factory once.
+
+    Client construction performs no network calls (the IAM token is fetched
+    lazily on first use), so holding the lock while building is cheap.
+
+    Args:
+        cache_key (Tuple[str, str, str]): Cache key of the client.
+        factory: Zero-argument callable constructing the service client.
+
+    Returns:
+        The shared service client.
+    """
+    with _SERVICE_CLIENTS_LOCK:
+        if cache_key not in _SERVICE_CLIENTS:
+            _SERVICE_CLIENTS[cache_key] = factory()
+        return _SERVICE_CLIENTS[cache_key]
+
+
+def _enlarge_connection_pool(service: Any) -> None:
+    """
+    Mount adapters sized for the provisioning worker concurrency.
+
+    Args:
+        service: The IBM SDK service client to re-pool.
+    """
+    adapter = SSLHTTPAdapter(
+        pool_connections=_SERVICE_POOL_SIZE, pool_maxsize=_SERVICE_POOL_SIZE
+    )
+    service.http_client.mount("https://", adapter)
+    service.http_client.mount("http://", adapter)
+
+
 def get_ibm_service(access_key: str, service_url: str):
     """
     Return the authenticated connection from the given service_url.
+
+    The client is shared per (access key, service URL): one per process
+    instead of one per node, so a fleet run reuses connections and the IAM
+    token rather than opening a TLS handshake per node.
 
     Args:
         access_key (str):   The access key(API key) of the user.
         service_url (str):  VPC endpoint to be used for provisioning.
     """
-    authenticator = IAMAuthenticator(access_key)
 
-    service = VpcV1(authenticator=authenticator)
-    service.set_service_url(service_url=service_url)
-    service.set_http_config({"timeout": 130})  # Increase to 130s
+    def _build():
+        authenticator = IAMAuthenticator(access_key)
 
-    return service
+        service = VpcV1(authenticator=authenticator)
+        service.set_service_url(service_url=service_url)
+        service.set_http_config(
+            {"timeout": (_CONNECT_TIMEOUT, _READ_TIMEOUT)}
+        )  # Increase read timeout to 130s
+
+        _enlarge_connection_pool(service)
+        return service
+
+    return _get_shared_service(("vpc", access_key, service_url), _build)
 
 
 def get_dns_service(
@@ -218,32 +286,41 @@ def get_dns_service(
 ):
     """
     Return the authenticated connection from the given endpoint.
+
+    The client is shared per (access key, service URL): one per process
+    instead of one per node, so a fleet run reuses connections and the IAM
+    token rather than opening a TLS handshake per node.
+
     Args:
         access_key (str): The access key(API key) of the user.
         service_url (str): DNS Services endpoint URL.
     """
-    authenticator = IAMAuthenticator(access_key)
 
-    dnssvc = DnsSvcsV1(authenticator=authenticator)
-    dnssvc.set_service_url(service_url=service_url)
+    def _build():
+        authenticator = IAMAuthenticator(access_key)
 
-    # Configure HTTP settings
-    # Note: Cloudflare rate limiting happens at the edge based on IP and request frequency,
-    # not headers. The retry decorator with exponential backoff is the primary solution
-    # for handling rate limits. Only set timeout - let SDK handle headers to avoid conflicts.
-    dnssvc.set_default_headers(
-        {
-            "User-Agent": "ibmcloud-dns-sdk/1.0 (safe-fetch-script)",
-            "Accept": "application/json",
-        }
-    )
+        dnssvc = DnsSvcsV1(authenticator=authenticator)
+        dnssvc.set_service_url(service_url=service_url)
 
-    http_config = {
-        "timeout": 130,  # Increase timeout to 130s for long-running operations
-    }
-    dnssvc.set_http_config(http_config)
+        # Configure HTTP settings
+        # Note: Cloudflare rate limiting happens at the edge based on IP and request frequency,
+        # not headers. The retry decorator with exponential backoff is the primary solution
+        # for handling rate limits. Only set timeout - let SDK handle headers to avoid conflicts.
+        dnssvc.set_default_headers(
+            {
+                "User-Agent": "ibmcloud-dns-sdk/1.0 (safe-fetch-script)",
+                "Accept": "application/json",
+            }
+        )
 
-    return dnssvc
+        # Fail a stalled TLS handshake fast; long-running operations keep
+        # the generous read timeout.
+        dnssvc.set_http_config({"timeout": (_CONNECT_TIMEOUT, _READ_TIMEOUT)})
+
+        _enlarge_connection_pool(dnssvc)
+        return dnssvc
+
+    return _get_shared_service(("dns", access_key, service_url), _build)
 
 
 def retry_on_rate_limit(fn, *args, **kwargs):
@@ -387,6 +464,47 @@ def get_dns_zone_instance_id(zone_name: str, response: Any) -> str:
         if i["name"] == zone_name:
             return i["instance_id"]
     raise ResourceNotFound(f"Failed to retrieve the ID of {zone_name}.")
+
+
+# Resolved DNS zone lookups, keyed by (DNS service GUID, zone name), so a
+# fleet run resolves the zone IDs once instead of once per node.
+_DNS_ZONE_CACHE: Dict[Tuple[str, str], Tuple[str, str]] = {}
+
+
+def _resolve_dns_zone(
+    dns_service: Any, dns_svc_id: str, zone_name: str
+) -> Tuple[str, str]:
+    """
+    Return the (zone ID, zone instance ID) for zone_name, cached per run.
+
+    Every node's DNS operations used to list the DNS zones to resolve these
+    IDs; at fleet scale that is hundreds of identical read-only queries
+    against the same zone. Only successful resolutions are cached; a failed
+    lookup raises and is retried by the caller's retry decorator. A
+    concurrent fill at most repeats one read-only query.
+
+    Args:
+        dns_service:        The DNS service client.
+        dns_svc_id (str):   GUID of the DNS Service.
+        zone_name (str):    DNS Zone name.
+
+    Returns:
+        Tuple of (DNS zone ID, DNS zone instance ID).
+
+    Raises:
+        ResourceNotFound:   when the zone is not found in the service.
+    """
+    key = (dns_svc_id, zone_name)
+    if key not in _DNS_ZONE_CACHE:
+        # Absorb a rate-limited (HTTP 429) response; other failures raise
+        # and are retried by the caller's retry decorator.
+        zones = retry_on_rate_limit(dns_service.list_dnszones, dns_svc_id)
+        result = zones.get_result()
+        _DNS_ZONE_CACHE[key] = (
+            get_dns_zone_id(zone_name, result),
+            get_dns_zone_instance_id(zone_name, result),
+        )
+    return _DNS_ZONE_CACHE[key]
 
 
 class CephVMNodeIBM:
@@ -1132,8 +1250,7 @@ class CephVMNodeIBM:
             RequestException: If request fails after retries.
         """
         LOG.debug(f"Creating DNS records for {node_name} with IP {node_ip}")
-        dns_zone = self.dns_service.list_dnszones(dns_svc_id)
-        dns_zone_id = get_dns_zone_id(zone_name, dns_zone.get_result())
+        dns_zone_id, _ = _resolve_dns_zone(self.dns_service, dns_svc_id, zone_name)
 
         # Step 1: Fetch PTR record by IP address (one record at a time)
         ptr_result = self._list_resource_records_page(
@@ -1249,9 +1366,9 @@ class CephVMNodeIBM:
         if not self.node:
             return
 
-        zones = retry_on_rate_limit(self.dns_service.list_dnszones, dns_svc_id)
-        zone_id = get_dns_zone_id(zone_name, zones.get_result())
-        zone_instance_id = get_dns_zone_instance_id(zone_name, zones.get_result())
+        zone_id, zone_instance_id = _resolve_dns_zone(
+            self.dns_service, dns_svc_id, zone_name
+        )
 
         # Use pagination to list all resource records (iterator pattern)
         for record in self._list_resource_records_with_pagination(
