@@ -174,6 +174,7 @@ def main():
     c.create_bucket(Bucket=params["bucket"])
     body = bytes([80]) * (params["part_mb"] * 1024 * 1024)
     errors = []
+    completed = []
 
     def put(slot):
         try:
@@ -181,6 +182,7 @@ def main():
             for i in range(params["parts"]):
                 cl.put_object(Bucket=params["bucket"],
                               Key=f"mem/{slot}-{i}", Body=body)
+            completed.append(slot)
         except Exception as exc:
             errors.append(str(exc)[:200])
 
@@ -189,10 +191,13 @@ def main():
     t0 = time.time()
     for t in threads:
         t.start()
-    peak_sample = []
+    # join without a timeout: printing the result and exiting here would
+    # kill the still-running daemon threads and truncate the in-flight
+    # memory-pressure window the scenario is measuring
     for t in threads:
-        t.join(timeout=60)
-    RESULT({"errors": errors[:10], "elapsed": time.time() - t0})
+        t.join()
+    RESULT({"errors": errors[:10], "elapsed": time.time() - t0,
+            "completed": len(completed), "uploaders": params["uploaders"]})
 """)
     # start uploads in the background and sample RSS while in flight
     utils.run_bg_script(
@@ -226,6 +231,13 @@ def main():
     if result["errors"]:
         log.error(
             f"R20 FAILED: upload errors under memory pressure: {result['errors']}"
+        )
+        return False
+    if result.get("completed", 0) < result.get("uploaders", 0):
+        log.error(
+            f"R20 FAILED: only {result.get('completed', 0)}/"
+            f"{result.get('uploaders', 0)} uploaders finished — the "
+            "measurement window was truncated before steady-state pressure"
         )
         return False
     # OOM check: any rgw daemon restarts during the window
