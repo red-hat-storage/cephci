@@ -54,7 +54,33 @@ from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from datetime import datetime, timedelta
 from time import sleep
 
+from utility.log import clear_log_context, get_log_context, set_log_context
+
 logger = logging.getLogger(__name__)
+
+# Default worker count for the thread pool. ThreadPoolExecutor's own
+# default (min(32, cpu_count + 4)) couples the suite's concurrency to the
+# runner's CPU count: the same suite paced differently per agent, and the
+# call sites without an explicit bound ran 12-wide on an 8-vCPU agent no
+# matter how I/O-bound their tasks were. A fixed default decouples worker
+# concurrency from the host. Call sites needing a different width still
+# pass max_workers explicitly (provisioning, cleanup, install_prereq: 50).
+DEFAULT_MAX_WORKERS = 25
+
+
+def _run_with_log_context(fun, context, *args, **kwargs):
+    """Run fun with the submitter's log context restored on this thread.
+
+    Worker threads are reused across tasks, so the context is cleared when
+    the task ends -- successful or not -- to keep it from leaking onto the
+    next task's records.
+    """
+    if context:
+        set_log_context(**context)
+    try:
+        return fun(*args, **kwargs)
+    finally:
+        clear_log_context()
 
 
 class parallel:
@@ -73,11 +99,19 @@ class parallel:
             thread_pool (bool)          Whether to use threads or processes.
             timeout (int | float)       Maximum allowed time.
             shutdown_cancel_pending (bool) If enabled, it would cancel pending tasks.
+            max_workers (int)           Worker count. Unspecified thread pools
+                                        use DEFAULT_MAX_WORKERS instead of the
+                                        executor's CPU-count-derived default;
+                                        process pools keep the executor
+                                        default (one per CPU).
         """
         if thread_pool:
+            if max_workers is None:
+                max_workers = DEFAULT_MAX_WORKERS
             self._executor = ThreadPoolExecutor(max_workers=max_workers)
         else:
             self._executor = ProcessPoolExecutor(max_workers=max_workers)
+        self._thread_pool = thread_pool
         self._timeout = timeout
         self._cancel_pending = shutdown_cancel_pending
         self._futures = list()
@@ -95,6 +129,11 @@ class parallel:
     def spawn(self, fun, *args, **kwargs):
         """Triggers the first class method.
 
+        On the thread pool, the submitting thread's log context is captured
+        and restored on the worker thread, so records emitted by the task
+        carry the same concurrency tags as the submitter's. (Process pools
+        cannot run the context wrapper, so it is skipped there.)
+
         Args:
             func:       Function to be executed.
             args:       A list of variables to be passed to the function.
@@ -103,7 +142,12 @@ class parallel:
         Returns:
             None
         """
-        _future = self._executor.submit(fun, *args, **kwargs)
+        if self._thread_pool:
+            _future = self._executor.submit(
+                _run_with_log_context, fun, get_log_context(), *args, **kwargs
+            )
+        else:
+            _future = self._executor.submit(fun, *args, **kwargs)
         self._futures.append(_future)
 
     def __enter__(self):

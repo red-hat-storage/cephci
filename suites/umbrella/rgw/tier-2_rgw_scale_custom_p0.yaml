@@ -1,0 +1,299 @@
+# ==================================================================================
+# Tier-level: 2
+# Test-Suite: tier-2_rgw_scale_custom_p0.yaml
+#
+# RGW scale review — P0 functional correctness under the custom chunk-size configuration.
+#
+# Source: rgw_scale_review_test_scenarios.md (code review of
+# release-10.umbrella @ b5c6f4f290d against the mirrored production config dump).
+# Deploys an S-class cluster, introduces the custom option landscape via the
+# config store (the "global conf" step), then runs the P0 scenarios that
+# gate sign-off:
+#
+#   Group A (OBI):     R1 R2 R3 R5 R6 R7      (R4 is multisite, separate suite)
+#   Group B (MPU/LC/GC): R8 R9 R10 R11 R12
+#   Group C (cache):   R13 R14 R15 R18 R33
+#
+# Each scenario names the suspected mechanism it exists to confirm; see the
+# module docstrings and the scenarios doc §2.1 / §4.
+#
+# conf: conf/umbrella/rgw/small-custom-chunk-size.yaml
+# ==================================================================================
+tests:
+  - test:
+      name: Install ceph pre-requisites
+      desc: Installation of ceph pre-requisites
+      module: install_prereq.py
+      abort-on-fail: true
+      destroy-cluster: false
+
+  - test:
+      name: Deploy RHCS cluster using cephadm
+      desc: Bootstrap and deploy mon/mgr/osd plus rgw.1 on nodes 3-5
+      module: test_cephadm.py
+      abort-on-fail: true
+      destroy-cluster: false
+      config:
+        verify_cluster_health: true
+        steps:
+          - config:
+              command: bootstrap
+              service: cephadm
+              args:
+                registry-url: registry.redhat.io
+                mon-ip: node1
+                initial-dashboard-password: admin@123
+                dashboard-password-noupdate: true
+                orphan-initial-daemons: true
+                skip-monitoring-stack: true
+          - config:
+              command: add_hosts
+              service: host
+              args:
+                attach_ip_address: true
+                labels: apply-all-labels
+          - config:
+              command: apply
+              service: osd
+              args:
+                all-available-devices: true
+          - config:
+              command: apply
+              service: rgw
+              pos_args:
+                - rgw.1
+              args:
+                placement:
+                  nodes:
+                    - node3
+                    - node4
+                    - node5
+
+  - test:
+      name: Configure the RGW client system
+      desc: Install ceph-common and admin keyring on the client node
+      module: test_client.py
+      abort-on-fail: true
+      destroy-cluster: false
+      config:
+        command: add
+        id: client.1
+        node: node6
+        install_packages:
+          - ceph-common
+        copy_admin_keyring: true
+
+  - test:
+      name: Apply custom RGW configuration
+      desc: >
+        Introduce the production-mirrored option landscape (16M chunks, 64M windows,
+        1024 threads, 97-shard index override, 10M-entry LRU with no expiry,
+        ops log, graceful stop, 6h MP lock) via the central config store,
+        restart RGW, verify effective values. Dev-tier options are asserted
+        accepted — a rejection fails the suite before any scenario runs.
+      module: test_rgw_scale_apply_custom_config.py
+      abort-on-fail: true
+      destroy-cluster: false
+      config:
+        rgw_service_id: rgw.1
+        apply_memory_targets: false
+        apply_debug_quiet: false
+        expect_dev_options: true
+
+  # ---- Group A: ordered bucket index (OBI) -------------------------------
+  - test:
+      name: R1 ordered bucket delimiter listing
+      desc: >
+        GET /?delimiter=/&prefix=photos/ on an ordered bucket must match the
+        same content in a hashed bucket (suspect: list_objects_by_shard
+        passes an empty delimiter, CommonPrefixes never filled).
+      module: test_rgw_scale_obi.py
+      config:
+        scenarios: [R1]
+        shards: 16
+
+  - test:
+      name: R2 queued ordered reshard executes as ordered
+      desc: >
+        reshard add --bucket-index-type=ordered processed by the background
+        worker must yield an ordered layout (suspect: process_entry drops
+        the requested type).
+      module: test_rgw_scale_obi.py
+      config:
+        scenarios: [R2]
+        shards: 32
+
+  - test:
+      name: R3 OBI shard-count metadata vs stats
+      desc: >
+        Reshard to ordered --num-shards=64, then bucket quota + stats must
+        complete with correct counts (suspect: stored num_shards never
+        matches the sampled shard set; async stats pendings never reach 0).
+      module: test_rgw_scale_obi.py
+      config:
+        scenarios: [R3]
+        shards: 64
+        objects_count: 200
+
+  - test:
+      name: R5 ordered bucket with skewed keys
+      desc: >
+        ~50k lowercase-skewed keys into an ordered bucket: no OMAP-near-limit
+        failures and the bucket stays rebalanceable (suspect: 14 hardcoded
+        split points -> hot shards; ordered buckets cannot be rebalanced).
+      module: test_rgw_scale_obi.py
+      config:
+        scenarios: [R5]
+        objects_count: 50000
+        shards: 64
+
+  - test:
+      name: R6 hostile LIST on 97-shard bucket
+      desc: >
+        No-match prefix + marker-into-filtered-region LISTs against a
+        97-shard bucket: bounded latency, no OOM (suspect: full shard fan-out
+        with retry expansion up to 2^10x, 0-result loop without early exit).
+      module: test_rgw_scale_obi.py
+      config:
+        scenarios: [R6]
+        shards: 97
+        objects_count: 5000
+        iterations: 20
+
+  - test:
+      name: R7 LIST vs in-flight and crashed multipart uploads
+      desc: >
+        LIST concurrently with in-flight MPUs after kill -9 of one RGW
+        mid-UploadPart: bounded latency, no suggest-changes storm (suspect:
+        per-entry check_disk_state sync reads + cls_rgw_suggest_changes
+        blind writes).
+      module: test_rgw_scale_obi.py
+      config:
+        scenarios: [R7]
+        iterations: 30
+
+  # ---- Group B: multipart / LC / GC races --------------------------------
+  - test:
+      name: R8 LC abort racing a slow or retry-exhausted Complete
+      desc: >
+        AbortIncompleteMultipartUpload LC rule firing inside a Complete
+        window must not destroy committed object data (suspect: LC abort
+        bypasses the multipart cls lock). Sub-cases: (a) slow Complete,
+        (b) cls_version retry exhaustion leaving live meta.
+      module: test_rgw_scale_mpu_lc_gc.py
+      config:
+        scenarios: [R8]
+        parts: 300
+        part_size_mb: 8
+        lc_debug_interval: 10
+
+  - test:
+      name: R9 part re-upload storm
+      desc: >
+        500 re-uploads of one part number then Complete: bounded Complete
+        latency, GC queue not flooded (suspect: unbounded past_prefixes;
+        cleanup_part_history iterates every prefix x stripe).
+      module: test_rgw_scale_mpu_lc_gc.py
+      config:
+        scenarios: [R9]
+        reuploads: 500
+        part_size_mb: 16
+
+  - test:
+      name: R10 large MPU with an omap gap
+      desc: >
+        ListParts/Complete/Abort on a many-part MPU with a gap in the parts
+        omap: bounded memory/latency, correct results (suspect: full-omap
+        get_all fallback re-triggered per 1000-part batch).
+      module: test_rgw_scale_mpu_lc_gc.py
+      config:
+        scenarios: [R10]
+        parts: 2000
+        part_size_kb: 64
+
+  - test:
+      name: R11 MP-lock renewal failure with racing retry-Complete
+      desc: >
+        MP-lock renewal failure (dev-tier injectors) plus a racing Complete
+        on another daemon: no double-commit, object intact (suspect:
+        is_locked() check not atomic with commit).
+      module: test_rgw_scale_mpu_lc_gc.py
+      config:
+        scenarios: [R11]
+        parts: 50
+        part_size_mb: 8
+
+  - test:
+      name: R12 GC omap-to-FIFO cache flag orphans
+      desc: >
+        GC entries written after an empty-list drain must not be silently
+        skipped: no permanent orphans in the data pool (suspect: empty
+        objv.ver==1 read permanently sets the transitioned_objects_cache
+        flag).
+      module: test_rgw_scale_mpu_lc_gc.py
+      config:
+        scenarios: [R12]
+        objects_count: 200
+
+  # ---- Group C: cache / notify / LC truncation ---------------------------
+  - test:
+      name: R13 watch bounce cache collapse
+      desc: >
+        Brief control-pool OSD outage then metadata latency must recover
+        (suspect: do_invalidate_all zeroes lru_window permanently — every
+        cache get takes the write lock until restart).
+      module: test_rgw_scale_cache_notify.py
+      config:
+        scenarios: [R13]
+        bounce_secs: 90
+
+  - test:
+      name: R14 stale metadata with no cache expiry
+      desc: >
+        Metadata write on daemon A during the watch-disconnect window must
+        converge on daemon B once connectivity returns (suspect: notify not
+        durable + rgw_cache_expiry_interval=0 = stale forever).
+      module: test_rgw_scale_cache_notify.py
+      config:
+        scenarios: [R14]
+        dark_secs: 30
+        convergence_bound: 300
+
+  - test:
+      name: R15 watcher reinit abort cascade
+      desc: >
+        Hard control-pool OSD flapping must not crash the RGW fleet
+        (suspect: RGWWatcher::reinit abort() after 100 failed attempts).
+      module: test_rgw_scale_cache_notify.py
+      config:
+        scenarios: [R15]
+        flap_cycles: 12
+        down_secs: 45
+        up_secs: 20
+
+  - test:
+      name: R18 noncurrent expiration on a >500-shard versioned bucket
+      desc: >
+        NoncurrentVersionExpiration on a versioned bucket above
+        rgw_lc_ordered_list_threshold: exactly the expected noncurrent
+        versions expire (suspect: num_noncurrent adjacency computation on
+        the unordered path).
+      module: test_rgw_scale_cache_notify.py
+      config:
+        scenarios: [R18]
+        shards: 501
+        keys: 50
+        versions_per_key: 5
+        keep_noncurrent: 1
+
+  - test:
+      name: R33 cache list under load with the 10M LRU
+      desc: >
+        Metadata churn to fill the (10M-entry) LRU plus `cache list` on
+        the admin socket while loaded: the daemon must not stall (suspect:
+        cache list iterates all entries under a lock that blocks writers).
+      module: test_rgw_scale_cache_notify.py
+      config:
+        scenarios: [R33]
+        churn_buckets: 200
+        churn_secs: 300

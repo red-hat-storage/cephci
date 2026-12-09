@@ -21,6 +21,9 @@
 # Run against an ibmc VPC with zone_aliases/subnet_catalog for zone-1/2/3:
 #   --cluster-conf conf/umbrella/scale/agent/414-node-agent-scale.yaml
 #   --custom-config ibmc_vpc=vpc-scale-tokyo
+# Node-setup / bootstrap pacing (install_prereq + ceph_admin node loops):
+#   --custom-config parallel_spawn_interval=2
+#   --custom-config parallel_max_worker=50
 # Guest image from --inventory (conf/inventory/ibm-rhel-9.8.yaml or
 # ibm-rhel-10.2.yaml). See tests/cephadm/cephadm_agent/CONTEXT.md.
 # ==================================================================================
@@ -64,7 +67,10 @@ tests:
       config:
         scale: &agent_burst_scale_414
           # topology of conf/umbrella/scale/agent/414-node-agent-scale.yaml
-          expected_hosts: 414
+          # 414 VMs total, of which 384 are ceph hosts (30 pure-client VMs
+          # are excluded from the host add — waiting for them in orch would
+          # hang forever)
+          expected_hosts: 384
           expected_osds: 2400
           zones: [zone-1, zone-2, zone-3]
           mon_count: 3

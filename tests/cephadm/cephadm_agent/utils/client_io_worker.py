@@ -217,9 +217,21 @@ def main():
     mode = cfg.get("mode", "fill")
     read_ratio = float(cfg.get("read_ratio", 0.7))
     object_size = int(cfg.get("object_size", 4 * 1024 * 1024))
+    # optional [min, max] byte range: every write picks a random size within
+    # it (varied-size fills); ignored when absent, so existing configs that
+    # set only object_size keep the fixed-size behaviour
+    size_range = cfg.get("object_size_range")
+    if size_range and len(size_range) == 2:
+        size_lo = int(size_range[0])
+        size_hi = int(size_range[1])
+    else:
+        size_lo = size_hi = object_size
     fill_limit = int(cfg.get("fill_bytes_limit", 0))
     index_cap = int(cfg.get("index_cap", 20000))
     stats_interval = float(cfg.get("stats_interval", 10))
+
+    def next_blob():
+        return os.urandom(random.randint(size_lo, size_hi))
 
     stats = {
         "version": STATS_VERSION,
@@ -250,7 +262,6 @@ def main():
         atomic_json(stats_file, stats)
         return 1
 
-    data = os.urandom(object_size)
     # Stagger worker starts so 15-30 clients do not act in lockstep.
     time.sleep(random.uniform(0, float(cfg.get("start_jitter_max", 10))))
     last_stats = 0.0
@@ -266,6 +277,7 @@ def main():
                 if fill_limit and stats["fill_bytes_written"] >= fill_limit:
                     time.sleep(5)  # share written; wait for mode change
                 else:
+                    data = next_blob()
                     name = store.write(data)
                     stats["fill_ops_write"] += 1
                     stats["fill_bytes_written"] += len(data)
@@ -284,6 +296,7 @@ def main():
                     stats["steady_ops_read"] += 1
                     stats["steady_bytes_read"] += len(blob)
                 else:
+                    data = next_blob()
                     name = store.write(data)
                     stats["steady_ops_write"] += 1
                     stats["steady_bytes_written"] += len(data)

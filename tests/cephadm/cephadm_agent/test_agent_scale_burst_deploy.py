@@ -80,6 +80,18 @@ def execute_tc_b1(ceph_cluster, installer, scale, timings, monitor, orch, agent_
     expected_hosts = int(scale["expected_hosts"])
     expected_osds = int(scale["expected_osds"])
 
+    # fail fast on a conf/suite mismatch instead of hanging the host
+    # timeout: cluster_nodes() excludes pure-client VMs, so expected_hosts
+    # must equal the CEPH host count, not the total VM count of the conf
+    ceph_host_count = len(cluster_nodes(ceph_cluster))
+    if expected_hosts != ceph_host_count:
+        raise AssertionError(
+            "suite expected_hosts={0} does not match the conf: {1} ceph "
+            "hosts found (client VMs are never added to ceph orch — set "
+            "expected_hosts to the ceph-host count, not the total VM "
+            "count)".format(expected_hosts, ceph_host_count)
+        )
+
     # ---- 1. single-burst host add -------------------------------------
     present = online_hostnames(installer)
     to_add = [

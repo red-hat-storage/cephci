@@ -18,7 +18,7 @@ from cli.utilities.utils import (
     reboot_node,
     set_service_state,
 )
-from utility.log import Log
+from utility.log import Log, log_context
 from utility.registry_auth import CDN_REGISTRY_HOSTS, write_podman_auth_file
 from utility.utils import (
     get_cephci_config,
@@ -105,7 +105,21 @@ def run(**kw):
             log.error(f"Failed to validate podman auth file: {e}")
             raise
 
-    with parallel() as p:
+    # Provisioning throttle: a constant inter-spawn interval and a bounded
+    # worker pool keep subscription-manager / CDN load reasonable without
+    # serializing node setup behind a delay that grows with the fleet size.
+    # The historical fixed 20s stagger capped throughput at three nodes a
+    # minute -- ~85 minutes of submission delay alone on a 249-node run --
+    # and the unbounded pool sized workers by the runner's CPU count.
+    # Override via --custom-config: parallel_spawn_interval=<secs>,
+    # parallel_max_worker=<n>. The suite-YAML spawn_interval/max_workers
+    # keys still work as a fallback.
+    spawn_interval = float(
+        config.get("parallel_spawn_interval", config.get("spawn_interval", 2.0))
+    )
+    max_workers = int(config.get("parallel_max_worker", config.get("max_workers", 50)))
+
+    with parallel(max_workers=max_workers, timeout=86400) as p:
         for ceph in ceph_nodes:
             p.spawn(
                 install_prereq,
@@ -120,7 +134,8 @@ def run(**kw):
                 firewall,
                 config,
             )
-            time.sleep(20)
+            if spawn_interval:
+                time.sleep(spawn_interval)
 
     # TODO: remove this method once the openssl issue resolved in
     # upstream tentacle build, https://tracker.ceph.com/issues/71250
@@ -152,8 +167,74 @@ def install_prereq(
     firewall=False,
     config=None,
 ):
+    """Install the pre-requisites on one node, tagging its log records.
+
+    The per-node work runs on a worker thread of the run() pool; the log
+    context prefixes every record this thread emits -- retries, SSH command
+    logs, errors -- with the node so concurrent setups are attributable.
+    """
+    with log_context(node=ceph.shortname):
+        _install_prereq(
+            ceph,
+            test_data,
+            skip_subscription,
+            repo,
+            enable_eus,
+            skip_enabling_rhel_rpms,
+            cloud_type,
+            fips_mode,
+            firewall,
+            config,
+        )
+
+
+def _is_netem_qdisc_loaded(ceph):
+    """Return True when the default-route interface already runs netem.
+
+    The inventory cloud-init sets ``net.core.default_qdisc=netem`` and
+    systemd-sysctl applies it before the interfaces are configured, so a
+    freshly provisioned node normally has the netem qdisc in place. The
+    qdisc reboot is only required for images where the interface came up
+    with a different qdisc (seen on some RHEL-8 images).
+
+    Any failure to inspect the qdisc is treated as "not loaded" so that the
+    caller falls back to the reboot.
+    """
+    try:
+        # Same default-route device selection used by configure-tc
+        out, _ = ceph.exec_command(
+            sudo=True,
+            cmd=(
+                "tc qdisc show dev $(ip route show | "
+                "awk '/default/ { print $5 }' | uniq)"
+            ),
+        )
+    except Exception as err:
+        log.warning(f"Unable to inspect qdisc on {ceph.hostname}: {err}")
+        return False
+
+    return "netem" in out
+
+
+def _install_prereq(
+    ceph,
+    test_data=None,  # Default value for test_data
+    skip_subscription=False,
+    repo=False,
+    enable_eus=False,
+    skip_enabling_rhel_rpms=False,
+    cloud_type="openstack",
+    fips_mode=False,
+    firewall=False,
+    config=None,
+):
     log.info("Waiting for cloud config to complete on " + ceph.hostname)
-    ceph.exec_command(cmd="while [ ! -f /ceph-qa-ready ]; do sleep 15; done")
+    # At fleet scale cloud-init on the late-provisioned nodes can still be
+    # running when this module starts; the default 600s command timeout is
+    # not always enough and a timeout raises regardless of check_ec.
+    ceph.exec_command(
+        cmd="while [ ! -f /ceph-qa-ready ]; do sleep 15; done", timeout=1800
+    )
     log.info("cloud config to completed on " + ceph.hostname)
     _is_client = len(ceph.role.role_list) == 1 and "client" in ceph.role.role_list
 
@@ -229,7 +310,10 @@ def install_prereq(
         if repo:
             setup_addition_repo(ceph, repo)
 
-        ceph.exec_command(cmd="sudo yum -y upgrade", timeout=600, check_ec=False)
+        # long_running: a timeout raises even with check_ec=False, and the
+        # 600s default is not enough for a full upgrade on every node of a
+        # large fleet sharing CDN bandwidth.
+        ceph.exec_command(cmd="sudo yum -y upgrade", long_running=True, check_ec=False)
 
         rpm_all_packages = " ".join(rpm_packages.get("all"))
         if distro_ver.startswith("7"):
@@ -240,16 +324,18 @@ def install_prereq(
 
         # Restarting the node for qdisc filter to be loaded. This is required for
         # RHEL-8
-        if not distro_ver.startswith("7"):
-            # Avoiding early channel close and ignoring channel exception thrown during
-            # reboot
-            time.sleep(10)
-            ceph.exec_command(sudo=True, cmd="reboot", check_ec=False)
-
-            # Sleep before and after reconnect
-            time.sleep(60)
-            ceph.reconnect()
-            time.sleep(10)
+        # The inventory cloud-init writes net.core.default_qdisc=netem, which
+        # systemd-sysctl applies before the network comes up on a fresh boot,
+        # so the netem qdisc is normally already in place and a reboot would
+        # only burn 2+ minutes per node. Reboot only when the default-route
+        # interface actually came up with a different qdisc.
+        if not distro_ver.startswith("7") and not _is_netem_qdisc_loaded(ceph):
+            # reboot_node issues the reboot and polls for SSH to come back
+            # (10s interval, up to 300s) instead of sleeping a fixed 80s, so
+            # nodes that return quickly do not burn the wait and nodes that
+            # return late are not reconnected too early.
+            if not reboot_node(ceph):
+                log.warning(f"{ceph.hostname} did not reconnect after qdisc reboot")
 
         if skip_enabling_rhel_rpms and skip_subscription:
             # Ansible is required for RHCS 4.x

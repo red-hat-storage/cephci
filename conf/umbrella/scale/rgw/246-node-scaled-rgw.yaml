@@ -1,0 +1,2449 @@
+# ==================================================================================
+# Scaled RGW campaign layout — 246 nodes (3 zones).
+#
+# Mirrors the studied production deployment shape at lab scale (see
+# rgw_scale_review_test_scenarios.md): 3 zones, 198 ceph hosts, 60 RGW
+# daemons, per-zone HAProxy front doors and independent clients.
+#
+# Per-zone shape:
+#
+#   role      per zone   total   flavor
+#   mon-mgr       1         3    cxf-4x16 (4 vCPU / 16 GiB); node1 (zone-1)
+#                                   is also bootstrap/_admin + monitoring
+#   osd          45       135    bxf-4x16 (4 vCPU / 16 GiB); 8 data volumes
+#                                   each -> 1080 OSDs
+#   rgw          20        60    bxf-2x8 (2 vCPU / 8 GiB) -> rgw.<zone>
+#                                   service, 20 daemons per zone
+#   haproxy       1         3    cxf-4x8 (4 vCPU / 8 GiB); NOT a ceph host
+#                                   (independent party, zone-local LB)
+#   client        15       45    cxf-2x4 (2 vCPU / 4 GiB); NOT ceph hosts
+#                                   (independent parties: 5/zone run the
+#                                   background 70/30 IO, 10/zone serve the
+#                                   scenario validation)
+#
+# Zone blocks:
+#   zone-1: node1 mon-mgr | node2-node46 osd | node47-node66 rgw | node67 haproxy | node68-node82 client
+#   zone-2: node83 mon-mgr | node84-node128 osd | node129-node148 rgw | node149 haproxy | node150-node164 client
+#   zone-3: node165 mon-mgr | node166-node210 osd | node211-node230 rgw | node231 haproxy | node232-node246 client
+#
+# Totals: 246 nodes; ceph hosts = 198 (clients + haproxy are never added to
+# the cluster); 1080 OSD data volumes (15 GiB) + 246 boot volumes.
+#
+# Quota check (vpc-scale-tokyo region budget: 1600 vCPU, 6000 volumes):
+#   vCPU   : 3x cxf-4x16 (12) + 135x bxf-4x16 (540) + 60x bxf-2x8 (120)
+#            + 3x cxf-4x8 (12) + 45x cxf-2x4 (90) = 774 of 1600
+#   volumes: 1080 data + 246 boot = 1326 of 6000
+#   memory : ~2.9 TiB fleet RAM (2892 GiB)
+#
+# Environment-agnostic like the agent confs: zones are canonical labels
+# (zone-1/2/3) resolved to real datacenters by the ibmc VPC conf via
+# zone_aliases; run with --custom-config ibmc_vpc=<name>. Guest image from
+# --inventory (ibm-rhel-9.8.yaml / ibm-rhel-10.2.yaml).
+#
+# Suite: suites/umbrella/scale/rgw/tier3-rgw-scale-246.yaml
+# (bootstrap passes --deploy-cephadm-agent; host add is a single orch apply
+#  burst through the agent)
+# ==================================================================================
+globals:
+  - ceph-cluster:
+      name: ceph
+
+      # ---- zone-1: mon-mgr + 45 osd + 20 rgw + 1 haproxy + 15 clients ----
+      node1:
+        role:
+          - _admin
+          - installer
+          - mon
+          - mgr
+          - node-exporter
+          - alertmanager
+          - grafana
+          - prometheus
+          - crash
+        location:
+          ibmc: zone-1
+        flavor:
+          ibmc: cxf-4x16
+      node2:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-1
+        flavor:
+          ibmc: bxf-4x16
+      node3:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-1
+        flavor:
+          ibmc: bxf-4x16
+      node4:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-1
+        flavor:
+          ibmc: bxf-4x16
+      node5:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-1
+        flavor:
+          ibmc: bxf-4x16
+      node6:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-1
+        flavor:
+          ibmc: bxf-4x16
+      node7:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-1
+        flavor:
+          ibmc: bxf-4x16
+      node8:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-1
+        flavor:
+          ibmc: bxf-4x16
+      node9:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-1
+        flavor:
+          ibmc: bxf-4x16
+      node10:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-1
+        flavor:
+          ibmc: bxf-4x16
+      node11:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-1
+        flavor:
+          ibmc: bxf-4x16
+      node12:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-1
+        flavor:
+          ibmc: bxf-4x16
+      node13:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-1
+        flavor:
+          ibmc: bxf-4x16
+      node14:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-1
+        flavor:
+          ibmc: bxf-4x16
+      node15:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-1
+        flavor:
+          ibmc: bxf-4x16
+      node16:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-1
+        flavor:
+          ibmc: bxf-4x16
+      node17:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-1
+        flavor:
+          ibmc: bxf-4x16
+      node18:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-1
+        flavor:
+          ibmc: bxf-4x16
+      node19:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-1
+        flavor:
+          ibmc: bxf-4x16
+      node20:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-1
+        flavor:
+          ibmc: bxf-4x16
+      node21:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-1
+        flavor:
+          ibmc: bxf-4x16
+      node22:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-1
+        flavor:
+          ibmc: bxf-4x16
+      node23:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-1
+        flavor:
+          ibmc: bxf-4x16
+      node24:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-1
+        flavor:
+          ibmc: bxf-4x16
+      node25:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-1
+        flavor:
+          ibmc: bxf-4x16
+      node26:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-1
+        flavor:
+          ibmc: bxf-4x16
+      node27:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-1
+        flavor:
+          ibmc: bxf-4x16
+      node28:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-1
+        flavor:
+          ibmc: bxf-4x16
+      node29:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-1
+        flavor:
+          ibmc: bxf-4x16
+      node30:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-1
+        flavor:
+          ibmc: bxf-4x16
+      node31:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-1
+        flavor:
+          ibmc: bxf-4x16
+      node32:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-1
+        flavor:
+          ibmc: bxf-4x16
+      node33:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-1
+        flavor:
+          ibmc: bxf-4x16
+      node34:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-1
+        flavor:
+          ibmc: bxf-4x16
+      node35:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-1
+        flavor:
+          ibmc: bxf-4x16
+      node36:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-1
+        flavor:
+          ibmc: bxf-4x16
+      node37:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-1
+        flavor:
+          ibmc: bxf-4x16
+      node38:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-1
+        flavor:
+          ibmc: bxf-4x16
+      node39:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-1
+        flavor:
+          ibmc: bxf-4x16
+      node40:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-1
+        flavor:
+          ibmc: bxf-4x16
+      node41:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-1
+        flavor:
+          ibmc: bxf-4x16
+      node42:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-1
+        flavor:
+          ibmc: bxf-4x16
+      node43:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-1
+        flavor:
+          ibmc: bxf-4x16
+      node44:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-1
+        flavor:
+          ibmc: bxf-4x16
+      node45:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-1
+        flavor:
+          ibmc: bxf-4x16
+      node46:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-1
+        flavor:
+          ibmc: bxf-4x16
+      node47:
+        role:
+          - rgw
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-1
+        flavor:
+          ibmc: bxf-2x8
+      node48:
+        role:
+          - rgw
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-1
+        flavor:
+          ibmc: bxf-2x8
+      node49:
+        role:
+          - rgw
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-1
+        flavor:
+          ibmc: bxf-2x8
+      node50:
+        role:
+          - rgw
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-1
+        flavor:
+          ibmc: bxf-2x8
+      node51:
+        role:
+          - rgw
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-1
+        flavor:
+          ibmc: bxf-2x8
+      node52:
+        role:
+          - rgw
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-1
+        flavor:
+          ibmc: bxf-2x8
+      node53:
+        role:
+          - rgw
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-1
+        flavor:
+          ibmc: bxf-2x8
+      node54:
+        role:
+          - rgw
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-1
+        flavor:
+          ibmc: bxf-2x8
+      node55:
+        role:
+          - rgw
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-1
+        flavor:
+          ibmc: bxf-2x8
+      node56:
+        role:
+          - rgw
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-1
+        flavor:
+          ibmc: bxf-2x8
+      node57:
+        role:
+          - rgw
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-1
+        flavor:
+          ibmc: bxf-2x8
+      node58:
+        role:
+          - rgw
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-1
+        flavor:
+          ibmc: bxf-2x8
+      node59:
+        role:
+          - rgw
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-1
+        flavor:
+          ibmc: bxf-2x8
+      node60:
+        role:
+          - rgw
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-1
+        flavor:
+          ibmc: bxf-2x8
+      node61:
+        role:
+          - rgw
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-1
+        flavor:
+          ibmc: bxf-2x8
+      node62:
+        role:
+          - rgw
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-1
+        flavor:
+          ibmc: bxf-2x8
+      node63:
+        role:
+          - rgw
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-1
+        flavor:
+          ibmc: bxf-2x8
+      node64:
+        role:
+          - rgw
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-1
+        flavor:
+          ibmc: bxf-2x8
+      node65:
+        role:
+          - rgw
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-1
+        flavor:
+          ibmc: bxf-2x8
+      node66:
+        role:
+          - rgw
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-1
+        flavor:
+          ibmc: bxf-2x8
+      node67:
+        role:
+          - haproxy
+        location:
+          ibmc: zone-1
+        flavor:
+          ibmc: cxf-4x8
+      node68:
+        role:
+          - client
+        location:
+          ibmc: zone-1
+        flavor:
+          ibmc: cxf-2x4
+      node69:
+        role:
+          - client
+        location:
+          ibmc: zone-1
+        flavor:
+          ibmc: cxf-2x4
+      node70:
+        role:
+          - client
+        location:
+          ibmc: zone-1
+        flavor:
+          ibmc: cxf-2x4
+      node71:
+        role:
+          - client
+        location:
+          ibmc: zone-1
+        flavor:
+          ibmc: cxf-2x4
+      node72:
+        role:
+          - client
+        location:
+          ibmc: zone-1
+        flavor:
+          ibmc: cxf-2x4
+      node73:
+        role:
+          - client
+        location:
+          ibmc: zone-1
+        flavor:
+          ibmc: cxf-2x4
+      node74:
+        role:
+          - client
+        location:
+          ibmc: zone-1
+        flavor:
+          ibmc: cxf-2x4
+      node75:
+        role:
+          - client
+        location:
+          ibmc: zone-1
+        flavor:
+          ibmc: cxf-2x4
+      node76:
+        role:
+          - client
+        location:
+          ibmc: zone-1
+        flavor:
+          ibmc: cxf-2x4
+      node77:
+        role:
+          - client
+        location:
+          ibmc: zone-1
+        flavor:
+          ibmc: cxf-2x4
+      node78:
+        role:
+          - client
+        location:
+          ibmc: zone-1
+        flavor:
+          ibmc: cxf-2x4
+      node79:
+        role:
+          - client
+        location:
+          ibmc: zone-1
+        flavor:
+          ibmc: cxf-2x4
+      node80:
+        role:
+          - client
+        location:
+          ibmc: zone-1
+        flavor:
+          ibmc: cxf-2x4
+      node81:
+        role:
+          - client
+        location:
+          ibmc: zone-1
+        flavor:
+          ibmc: cxf-2x4
+      node82:
+        role:
+          - client
+        location:
+          ibmc: zone-1
+        flavor:
+          ibmc: cxf-2x4
+      # ---- zone-2: mon-mgr + 45 osd + 20 rgw + 1 haproxy + 15 clients ----
+      node83:
+        role:
+          - mon
+          - mgr
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-2
+        flavor:
+          ibmc: cxf-4x16
+      node84:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-2
+        flavor:
+          ibmc: bxf-4x16
+      node85:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-2
+        flavor:
+          ibmc: bxf-4x16
+      node86:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-2
+        flavor:
+          ibmc: bxf-4x16
+      node87:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-2
+        flavor:
+          ibmc: bxf-4x16
+      node88:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-2
+        flavor:
+          ibmc: bxf-4x16
+      node89:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-2
+        flavor:
+          ibmc: bxf-4x16
+      node90:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-2
+        flavor:
+          ibmc: bxf-4x16
+      node91:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-2
+        flavor:
+          ibmc: bxf-4x16
+      node92:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-2
+        flavor:
+          ibmc: bxf-4x16
+      node93:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-2
+        flavor:
+          ibmc: bxf-4x16
+      node94:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-2
+        flavor:
+          ibmc: bxf-4x16
+      node95:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-2
+        flavor:
+          ibmc: bxf-4x16
+      node96:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-2
+        flavor:
+          ibmc: bxf-4x16
+      node97:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-2
+        flavor:
+          ibmc: bxf-4x16
+      node98:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-2
+        flavor:
+          ibmc: bxf-4x16
+      node99:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-2
+        flavor:
+          ibmc: bxf-4x16
+      node100:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-2
+        flavor:
+          ibmc: bxf-4x16
+      node101:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-2
+        flavor:
+          ibmc: bxf-4x16
+      node102:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-2
+        flavor:
+          ibmc: bxf-4x16
+      node103:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-2
+        flavor:
+          ibmc: bxf-4x16
+      node104:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-2
+        flavor:
+          ibmc: bxf-4x16
+      node105:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-2
+        flavor:
+          ibmc: bxf-4x16
+      node106:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-2
+        flavor:
+          ibmc: bxf-4x16
+      node107:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-2
+        flavor:
+          ibmc: bxf-4x16
+      node108:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-2
+        flavor:
+          ibmc: bxf-4x16
+      node109:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-2
+        flavor:
+          ibmc: bxf-4x16
+      node110:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-2
+        flavor:
+          ibmc: bxf-4x16
+      node111:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-2
+        flavor:
+          ibmc: bxf-4x16
+      node112:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-2
+        flavor:
+          ibmc: bxf-4x16
+      node113:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-2
+        flavor:
+          ibmc: bxf-4x16
+      node114:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-2
+        flavor:
+          ibmc: bxf-4x16
+      node115:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-2
+        flavor:
+          ibmc: bxf-4x16
+      node116:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-2
+        flavor:
+          ibmc: bxf-4x16
+      node117:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-2
+        flavor:
+          ibmc: bxf-4x16
+      node118:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-2
+        flavor:
+          ibmc: bxf-4x16
+      node119:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-2
+        flavor:
+          ibmc: bxf-4x16
+      node120:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-2
+        flavor:
+          ibmc: bxf-4x16
+      node121:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-2
+        flavor:
+          ibmc: bxf-4x16
+      node122:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-2
+        flavor:
+          ibmc: bxf-4x16
+      node123:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-2
+        flavor:
+          ibmc: bxf-4x16
+      node124:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-2
+        flavor:
+          ibmc: bxf-4x16
+      node125:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-2
+        flavor:
+          ibmc: bxf-4x16
+      node126:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-2
+        flavor:
+          ibmc: bxf-4x16
+      node127:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-2
+        flavor:
+          ibmc: bxf-4x16
+      node128:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-2
+        flavor:
+          ibmc: bxf-4x16
+      node129:
+        role:
+          - rgw
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-2
+        flavor:
+          ibmc: bxf-2x8
+      node130:
+        role:
+          - rgw
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-2
+        flavor:
+          ibmc: bxf-2x8
+      node131:
+        role:
+          - rgw
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-2
+        flavor:
+          ibmc: bxf-2x8
+      node132:
+        role:
+          - rgw
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-2
+        flavor:
+          ibmc: bxf-2x8
+      node133:
+        role:
+          - rgw
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-2
+        flavor:
+          ibmc: bxf-2x8
+      node134:
+        role:
+          - rgw
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-2
+        flavor:
+          ibmc: bxf-2x8
+      node135:
+        role:
+          - rgw
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-2
+        flavor:
+          ibmc: bxf-2x8
+      node136:
+        role:
+          - rgw
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-2
+        flavor:
+          ibmc: bxf-2x8
+      node137:
+        role:
+          - rgw
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-2
+        flavor:
+          ibmc: bxf-2x8
+      node138:
+        role:
+          - rgw
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-2
+        flavor:
+          ibmc: bxf-2x8
+      node139:
+        role:
+          - rgw
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-2
+        flavor:
+          ibmc: bxf-2x8
+      node140:
+        role:
+          - rgw
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-2
+        flavor:
+          ibmc: bxf-2x8
+      node141:
+        role:
+          - rgw
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-2
+        flavor:
+          ibmc: bxf-2x8
+      node142:
+        role:
+          - rgw
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-2
+        flavor:
+          ibmc: bxf-2x8
+      node143:
+        role:
+          - rgw
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-2
+        flavor:
+          ibmc: bxf-2x8
+      node144:
+        role:
+          - rgw
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-2
+        flavor:
+          ibmc: bxf-2x8
+      node145:
+        role:
+          - rgw
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-2
+        flavor:
+          ibmc: bxf-2x8
+      node146:
+        role:
+          - rgw
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-2
+        flavor:
+          ibmc: bxf-2x8
+      node147:
+        role:
+          - rgw
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-2
+        flavor:
+          ibmc: bxf-2x8
+      node148:
+        role:
+          - rgw
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-2
+        flavor:
+          ibmc: bxf-2x8
+      node149:
+        role:
+          - haproxy
+        location:
+          ibmc: zone-2
+        flavor:
+          ibmc: cxf-4x8
+      node150:
+        role:
+          - client
+        location:
+          ibmc: zone-2
+        flavor:
+          ibmc: cxf-2x4
+      node151:
+        role:
+          - client
+        location:
+          ibmc: zone-2
+        flavor:
+          ibmc: cxf-2x4
+      node152:
+        role:
+          - client
+        location:
+          ibmc: zone-2
+        flavor:
+          ibmc: cxf-2x4
+      node153:
+        role:
+          - client
+        location:
+          ibmc: zone-2
+        flavor:
+          ibmc: cxf-2x4
+      node154:
+        role:
+          - client
+        location:
+          ibmc: zone-2
+        flavor:
+          ibmc: cxf-2x4
+      node155:
+        role:
+          - client
+        location:
+          ibmc: zone-2
+        flavor:
+          ibmc: cxf-2x4
+      node156:
+        role:
+          - client
+        location:
+          ibmc: zone-2
+        flavor:
+          ibmc: cxf-2x4
+      node157:
+        role:
+          - client
+        location:
+          ibmc: zone-2
+        flavor:
+          ibmc: cxf-2x4
+      node158:
+        role:
+          - client
+        location:
+          ibmc: zone-2
+        flavor:
+          ibmc: cxf-2x4
+      node159:
+        role:
+          - client
+        location:
+          ibmc: zone-2
+        flavor:
+          ibmc: cxf-2x4
+      node160:
+        role:
+          - client
+        location:
+          ibmc: zone-2
+        flavor:
+          ibmc: cxf-2x4
+      node161:
+        role:
+          - client
+        location:
+          ibmc: zone-2
+        flavor:
+          ibmc: cxf-2x4
+      node162:
+        role:
+          - client
+        location:
+          ibmc: zone-2
+        flavor:
+          ibmc: cxf-2x4
+      node163:
+        role:
+          - client
+        location:
+          ibmc: zone-2
+        flavor:
+          ibmc: cxf-2x4
+      node164:
+        role:
+          - client
+        location:
+          ibmc: zone-2
+        flavor:
+          ibmc: cxf-2x4
+      # ---- zone-3: mon-mgr + 45 osd + 20 rgw + 1 haproxy + 15 clients ----
+      node165:
+        role:
+          - mon
+          - mgr
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-3
+        flavor:
+          ibmc: cxf-4x16
+      node166:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-3
+        flavor:
+          ibmc: bxf-4x16
+      node167:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-3
+        flavor:
+          ibmc: bxf-4x16
+      node168:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-3
+        flavor:
+          ibmc: bxf-4x16
+      node169:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-3
+        flavor:
+          ibmc: bxf-4x16
+      node170:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-3
+        flavor:
+          ibmc: bxf-4x16
+      node171:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-3
+        flavor:
+          ibmc: bxf-4x16
+      node172:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-3
+        flavor:
+          ibmc: bxf-4x16
+      node173:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-3
+        flavor:
+          ibmc: bxf-4x16
+      node174:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-3
+        flavor:
+          ibmc: bxf-4x16
+      node175:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-3
+        flavor:
+          ibmc: bxf-4x16
+      node176:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-3
+        flavor:
+          ibmc: bxf-4x16
+      node177:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-3
+        flavor:
+          ibmc: bxf-4x16
+      node178:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-3
+        flavor:
+          ibmc: bxf-4x16
+      node179:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-3
+        flavor:
+          ibmc: bxf-4x16
+      node180:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-3
+        flavor:
+          ibmc: bxf-4x16
+      node181:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-3
+        flavor:
+          ibmc: bxf-4x16
+      node182:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-3
+        flavor:
+          ibmc: bxf-4x16
+      node183:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-3
+        flavor:
+          ibmc: bxf-4x16
+      node184:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-3
+        flavor:
+          ibmc: bxf-4x16
+      node185:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-3
+        flavor:
+          ibmc: bxf-4x16
+      node186:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-3
+        flavor:
+          ibmc: bxf-4x16
+      node187:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-3
+        flavor:
+          ibmc: bxf-4x16
+      node188:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-3
+        flavor:
+          ibmc: bxf-4x16
+      node189:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-3
+        flavor:
+          ibmc: bxf-4x16
+      node190:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-3
+        flavor:
+          ibmc: bxf-4x16
+      node191:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-3
+        flavor:
+          ibmc: bxf-4x16
+      node192:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-3
+        flavor:
+          ibmc: bxf-4x16
+      node193:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-3
+        flavor:
+          ibmc: bxf-4x16
+      node194:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-3
+        flavor:
+          ibmc: bxf-4x16
+      node195:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-3
+        flavor:
+          ibmc: bxf-4x16
+      node196:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-3
+        flavor:
+          ibmc: bxf-4x16
+      node197:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-3
+        flavor:
+          ibmc: bxf-4x16
+      node198:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-3
+        flavor:
+          ibmc: bxf-4x16
+      node199:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-3
+        flavor:
+          ibmc: bxf-4x16
+      node200:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-3
+        flavor:
+          ibmc: bxf-4x16
+      node201:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-3
+        flavor:
+          ibmc: bxf-4x16
+      node202:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-3
+        flavor:
+          ibmc: bxf-4x16
+      node203:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-3
+        flavor:
+          ibmc: bxf-4x16
+      node204:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-3
+        flavor:
+          ibmc: bxf-4x16
+      node205:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-3
+        flavor:
+          ibmc: bxf-4x16
+      node206:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-3
+        flavor:
+          ibmc: bxf-4x16
+      node207:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-3
+        flavor:
+          ibmc: bxf-4x16
+      node208:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-3
+        flavor:
+          ibmc: bxf-4x16
+      node209:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-3
+        flavor:
+          ibmc: bxf-4x16
+      node210:
+        no-of-volumes: 8
+        disk-size: 15
+        role:
+          - osd
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-3
+        flavor:
+          ibmc: bxf-4x16
+      node211:
+        role:
+          - rgw
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-3
+        flavor:
+          ibmc: bxf-2x8
+      node212:
+        role:
+          - rgw
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-3
+        flavor:
+          ibmc: bxf-2x8
+      node213:
+        role:
+          - rgw
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-3
+        flavor:
+          ibmc: bxf-2x8
+      node214:
+        role:
+          - rgw
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-3
+        flavor:
+          ibmc: bxf-2x8
+      node215:
+        role:
+          - rgw
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-3
+        flavor:
+          ibmc: bxf-2x8
+      node216:
+        role:
+          - rgw
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-3
+        flavor:
+          ibmc: bxf-2x8
+      node217:
+        role:
+          - rgw
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-3
+        flavor:
+          ibmc: bxf-2x8
+      node218:
+        role:
+          - rgw
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-3
+        flavor:
+          ibmc: bxf-2x8
+      node219:
+        role:
+          - rgw
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-3
+        flavor:
+          ibmc: bxf-2x8
+      node220:
+        role:
+          - rgw
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-3
+        flavor:
+          ibmc: bxf-2x8
+      node221:
+        role:
+          - rgw
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-3
+        flavor:
+          ibmc: bxf-2x8
+      node222:
+        role:
+          - rgw
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-3
+        flavor:
+          ibmc: bxf-2x8
+      node223:
+        role:
+          - rgw
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-3
+        flavor:
+          ibmc: bxf-2x8
+      node224:
+        role:
+          - rgw
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-3
+        flavor:
+          ibmc: bxf-2x8
+      node225:
+        role:
+          - rgw
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-3
+        flavor:
+          ibmc: bxf-2x8
+      node226:
+        role:
+          - rgw
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-3
+        flavor:
+          ibmc: bxf-2x8
+      node227:
+        role:
+          - rgw
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-3
+        flavor:
+          ibmc: bxf-2x8
+      node228:
+        role:
+          - rgw
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-3
+        flavor:
+          ibmc: bxf-2x8
+      node229:
+        role:
+          - rgw
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-3
+        flavor:
+          ibmc: bxf-2x8
+      node230:
+        role:
+          - rgw
+          - node-exporter
+          - crash
+        location:
+          ibmc: zone-3
+        flavor:
+          ibmc: bxf-2x8
+      node231:
+        role:
+          - haproxy
+        location:
+          ibmc: zone-3
+        flavor:
+          ibmc: cxf-4x8
+      node232:
+        role:
+          - client
+        location:
+          ibmc: zone-3
+        flavor:
+          ibmc: cxf-2x4
+      node233:
+        role:
+          - client
+        location:
+          ibmc: zone-3
+        flavor:
+          ibmc: cxf-2x4
+      node234:
+        role:
+          - client
+        location:
+          ibmc: zone-3
+        flavor:
+          ibmc: cxf-2x4
+      node235:
+        role:
+          - client
+        location:
+          ibmc: zone-3
+        flavor:
+          ibmc: cxf-2x4
+      node236:
+        role:
+          - client
+        location:
+          ibmc: zone-3
+        flavor:
+          ibmc: cxf-2x4
+      node237:
+        role:
+          - client
+        location:
+          ibmc: zone-3
+        flavor:
+          ibmc: cxf-2x4
+      node238:
+        role:
+          - client
+        location:
+          ibmc: zone-3
+        flavor:
+          ibmc: cxf-2x4
+      node239:
+        role:
+          - client
+        location:
+          ibmc: zone-3
+        flavor:
+          ibmc: cxf-2x4
+      node240:
+        role:
+          - client
+        location:
+          ibmc: zone-3
+        flavor:
+          ibmc: cxf-2x4
+      node241:
+        role:
+          - client
+        location:
+          ibmc: zone-3
+        flavor:
+          ibmc: cxf-2x4
+      node242:
+        role:
+          - client
+        location:
+          ibmc: zone-3
+        flavor:
+          ibmc: cxf-2x4
+      node243:
+        role:
+          - client
+        location:
+          ibmc: zone-3
+        flavor:
+          ibmc: cxf-2x4
+      node244:
+        role:
+          - client
+        location:
+          ibmc: zone-3
+        flavor:
+          ibmc: cxf-2x4
+      node245:
+        role:
+          - client
+        location:
+          ibmc: zone-3
+        flavor:
+          ibmc: cxf-2x4
+      node246:
+        role:
+          - client
+        location:
+          ibmc: zone-3
+        flavor:
+          ibmc: cxf-2x4

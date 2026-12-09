@@ -1,0 +1,255 @@
+# ==================================================================================
+# Tier-level: 3
+# Test-Suite: tier-3_rgw_scale_custom_pressure.yaml
+#
+# RGW scale review — P1 behaviour-under-pressure scenarios under the custom chunk-size
+# configuration (S+ environment: the 6-node small-custom-chunk-size topology driven
+# through every RGW frontend; counts tuned down from the doc's S+/mantle
+# numbers via the per-scenario knobs below).
+#
+#   R19 quota burst (many frontends, > rgw_bucket_quota_ttl)
+#   R20 upload memory profile (>=64MiB parts, RSS per daemon)
+#   R21 LC lock storm (LC-enabled buckets skewed into one shard)
+#   R24 ops log under sustained RPS
+#   R25 beast trickle connections + SIGTERM with in-flight uploads
+#   R26 paused daemon blocking robust_notify
+#   R27 ordered vs hashed throughput
+#   R28 reshard hashed->ordered under live traffic
+#   R29 range GETs with a slow tail OSD
+#   R30 UploadPartCopy amplification
+#   R31 10000-part Complete omap transaction
+#   R32 counters-cache A/B
+#   (R33 runs with the cache group in tier-2_rgw_scale_custom_p0.yaml)
+#
+# conf: conf/umbrella/rgw/small-custom-chunk-size.yaml
+# ==================================================================================
+tests:
+  - test:
+      name: Install ceph pre-requisites
+      desc: Installation of ceph pre-requisites
+      module: install_prereq.py
+      abort-on-fail: true
+      destroy-cluster: false
+
+  - test:
+      name: Deploy RHCS cluster using cephadm
+      desc: Bootstrap and deploy mon/mgr/osd plus rgw.1 on nodes 3-5
+      module: test_cephadm.py
+      abort-on-fail: true
+      destroy-cluster: false
+      config:
+        verify_cluster_health: true
+        steps:
+          - config:
+              command: bootstrap
+              service: cephadm
+              args:
+                registry-url: registry.redhat.io
+                mon-ip: node1
+                initial-dashboard-password: admin@123
+                dashboard-password-noupdate: true
+                orphan-initial-daemons: true
+                skip-monitoring-stack: true
+          - config:
+              command: add_hosts
+              service: host
+              args:
+                attach_ip_address: true
+                labels: apply-all-labels
+          - config:
+              command: apply
+              service: osd
+              args:
+                all-available-devices: true
+          - config:
+              command: apply
+              service: rgw
+              pos_args:
+                - rgw.1
+              args:
+                placement:
+                  nodes:
+                    - node3
+                    - node4
+                    - node5
+
+  - test:
+      name: Configure the RGW client system
+      desc: Install ceph-common and admin keyring on the client node
+      module: test_client.py
+      abort-on-fail: true
+      destroy-cluster: false
+      config:
+        command: add
+        id: client.1
+        node: node6
+        install_packages:
+          - ceph-common
+        copy_admin_keyring: true
+
+  - test:
+      name: Apply custom RGW configuration
+      desc: Introduce the production-mirrored option landscape before the pressure set
+      module: test_rgw_scale_apply_custom_config.py
+      abort-on-fail: true
+      destroy-cluster: false
+      config:
+        rgw_service_id: rgw.1
+        apply_memory_targets: false
+        apply_debug_quiet: false
+        expect_dev_options: true
+
+  - test:
+      name: R19 quota burst across frontends
+      desc: >
+        Parallel PUTs beyond rgw_bucket_quota_ttl (10 min) against a tight
+        bucket quota: overrun must stay within (TTL window writes) +
+        (concurrency x object size) (suspect: per-daemon RGWQuotaCache
+        check-then-write race; sync-stats stampede on expiry).
+      module: test_rgw_scale_pressure.py
+      config:
+        scenarios: [R19]
+        quota_objects: 100
+        object_kb: 1024
+        duration: 660
+        concurrency: 16
+
+  - test:
+      name: R20 upload memory profile
+      desc: >
+        Concurrent >=64MiB PUTs: per-daemon RSS grows to tens of GB per the
+        16M chunk / 64M window maths; no OOM kill, recovery after drain
+        (suspect: no window shrink under load — max_window dead).
+      module: test_rgw_scale_pressure.py
+      config:
+        scenarios: [R20]
+        parts: 40
+        part_size_mb: 64
+        uploaders: 8
+
+  - test:
+      name: R21 LC lock storm
+      desc: >
+        LC-enabled buckets skewed into one LC shard with every daemon
+        worker active: LC makes progress, no worker starvation (suspect:
+        bucket_lc_post retries -EBUSY forever with blocking sleep(5)).
+      module: test_rgw_scale_pressure.py
+      config:
+        scenarios: [R21]
+        lc_buckets: 100
+        lc_debug_interval: 10
+
+  - test:
+      name: R24 ops log under sustained RPS
+      desc: >
+        Mixed RPS with the ops log on (file + rados sinks): latency coupling
+        and the single hourly ops-log object recorded (suspect: JSON
+        formatting under one mutex; fire-and-forget appends from all
+        daemons into one object).
+      module: test_rgw_scale_pressure.py
+      config:
+        scenarios: [R24]
+        duration: 300
+        concurrency: 8
+
+  - test:
+      name: R25 beast trickle connections and graceful stop
+      desc: >
+        1200 slow/trickle connections beyond the 1024 thread pool, then
+        SIGTERM with in-flight large uploads: shutdown completes or dies at
+        the 120s alarm with exit status 0 while dropping unflushed state
+        (documented, not gated on the exit code itself).
+      module: test_rgw_scale_pressure.py
+      config:
+        scenarios: [R25]
+        connections: 1200
+        trickle_duration: 120
+
+  - test:
+      name: R26 paused daemon blocks robust_notify
+      desc: >
+        SIGSTOP one RGW while another writes metadata: cluster-wide
+        metadata-write blocking bounded (~5.5 min worst case: 30s timeout x
+        10 retries) (suspect: robust_notify synchronous in the write path).
+      module: test_rgw_scale_pressure.py
+      config:
+        scenarios: [R26]
+        iterations: 5
+
+  - test:
+      name: R27 ordered vs hashed throughput
+      desc: >
+        Concurrent PUT/GET on an ordered bucket vs an identical hashed
+        bucket: quantify the per-op synchronous OMAP read of the single
+        bucket-instance object (suspect: hardcoded null_yield, one-OSD
+        hotspot).
+      module: test_rgw_scale_pressure.py
+      config:
+        scenarios: [R27]
+        bench_duration: 120
+        concurrency: 16
+
+  - test:
+      name: R28 reshard under live write traffic
+      desc: >
+        Hashed->ordered reshard on a write-active bucket: measure the
+        ERR_BUSY_RESHARDING window (suspect: block-write mode for the whole
+        copy — no logrecord support for OBI).
+      module: test_rgw_scale_pressure.py
+      config:
+        scenarios: [R28]
+        objects_count: 2000
+        shards: 32
+        load_duration: 900
+
+  - test:
+      name: R29 range GETs with slow tail OSD
+      desc: >
+        Range GETs on a hot multi-part object while one tail OSD is slowed:
+        latency distribution + RGW memory (suspect: get_obj_data::flush
+        delivers strictly by offset order — one slow tail stalls the
+        stream).
+      module: test_rgw_scale_pressure.py
+      config:
+        scenarios: [R29]
+        parts: 32
+        part_size_mb: 16
+        iterations: 100
+
+  - test:
+      name: R30 UploadPartCopy amplification
+      desc: >
+        UploadPartCopy of a large part vs plain PUT of the same size:
+        amplification bounded, copied object byte-identical (suspect: new
+        read_op + prepare() head-stat per 16MiB chunk, serialized
+        read->write).
+      module: test_rgw_scale_pressure.py
+      config:
+        scenarios: [R30]
+        part_size_mb: 512
+
+  - test:
+      name: R31 10000-part Complete omap transaction
+      desc: >
+        Complete a 10000-part MPU under bucket load: no OSD op-size
+        warnings, index op latency bounded (suspect: manifest assembly +
+        rules + remove_objs in one cls_obj_complete transaction on a single
+        index shard).
+      module: test_rgw_scale_pressure.py
+      config:
+        scenarios: [R31]
+        parts: 10000
+        part_size_kb: 32
+        load_duration: 1800
+
+  - test:
+      name: R32 counters-cache A/B
+      desc: >
+        Mixed workload with rgw_bucket_counters_cache / rgw_user_counters_
+        cache on vs off: hot-path overhead bounded (suspect: per-request
+        global PerfCountersCache::m_lock + LRU churn under eviction).
+      module: test_rgw_scale_pressure.py
+      config:
+        scenarios: [R32]
+        bench_duration: 120
+        concurrency: 16

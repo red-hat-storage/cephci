@@ -1,0 +1,246 @@
+# ==================================================================================
+# Tier-level: 2
+# Test-Suite: tier-2_rgw_scale_custom_multisite.yaml
+#
+# RGW scale review — P0 multisite scenarios under the custom chunk-size configuration.
+#
+# Deploys a two-cluster realm (scale) and runs the scenarios that need a
+# peer zone:
+#   R4  ordered bucket converted ordered->hashed on the primary; secondary
+#       must sync (suspect: commit_reshard datalog only when the previous
+#       index was hashed).
+#   R16 LC processing with a slowed OSD; listings must converge across
+#       zones (suspect: listing errors treated as end-of-listing + LC
+#       deletes not datalog-logged).
+#   R17 manual reshard while the secondary lags; no unreplicated writes
+#       (suspect: old-gen datalog obligations acked without syncing).
+#   R22 periodic peer flaps vs data-sync recovery (P1).
+#   R23 stalled sync head-of-line vs sync RGW memory (P1).
+#
+# conf: conf/umbrella/rgw/small-multisite-custom-chunk-size.yaml
+# ==================================================================================
+tests:
+  - test:
+      name: Install ceph pre-requisites
+      desc: Installation of ceph pre-requisites
+      module: install_prereq.py
+      abort-on-fail: true
+      destroy-cluster: false
+
+  - test:
+      name: Deploy primary and secondary clusters
+      desc: Bootstrap both clusters, deploy osd plus scale.pri / scale.sec rgw
+      module: test_cephadm.py
+      abort-on-fail: true
+      destroy-cluster: false
+      clusters:
+        ceph-pri:
+          config:
+            verify_cluster_health: true
+            steps:
+              - config:
+                  command: bootstrap
+                  service: cephadm
+                  args:
+                    registry-url: registry.redhat.io
+                    mon-ip: node1
+                    initial-dashboard-password: admin@123
+                    dashboard-password-noupdate: true
+                    orphan-initial-daemons: true
+                    skip-monitoring-stack: true
+              - config:
+                  command: add_hosts
+                  service: host
+                  args:
+                    attach_ip_address: true
+                    labels: apply-all-labels
+              - config:
+                  command: apply
+                  service: osd
+                  args:
+                    all-available-devices: true
+              - config:
+                  command: apply
+                  service: rgw
+                  pos_args:
+                    - scale.pri
+                  args:
+                    placement:
+                      nodes:
+                        - node3
+        ceph-sec:
+          config:
+            verify_cluster_health: true
+            steps:
+              - config:
+                  command: bootstrap
+                  service: cephadm
+                  args:
+                    registry-url: registry.redhat.io
+                    mon-ip: node1
+                    initial-dashboard-password: admin@123
+                    dashboard-password-noupdate: true
+                    orphan-initial-daemons: true
+                    skip-monitoring-stack: true
+              - config:
+                  command: add_hosts
+                  service: host
+                  args:
+                    attach_ip_address: true
+                    labels: apply-all-labels
+              - config:
+                  command: apply
+                  service: osd
+                  args:
+                    all-available-devices: true
+              - config:
+                  command: apply
+                  service: rgw
+                  pos_args:
+                    - scale.sec
+                  args:
+                    placement:
+                      nodes:
+                        - node3
+
+  - test:
+      name: Configure the RGW client systems
+      desc: Install ceph-common and admin keyring on both client nodes
+      module: test_client.py
+      abort-on-fail: true
+      destroy-cluster: false
+      clusters:
+        ceph-pri:
+          config:
+            command: add
+            id: client.1
+            node: node4
+            install_packages:
+              - ceph-common
+            copy_admin_keyring: true
+        ceph-sec:
+          config:
+            command: add
+            id: client.1
+            node: node4
+            install_packages:
+              - ceph-common
+            copy_admin_keyring: true
+
+  - test:
+      name: Setup RGW multisite replication environment
+      desc: Create realm/zonegroup/zones and wire both rgw services to them
+      module: exec.py
+      abort-on-fail: true
+      clusters:
+        ceph-pri:
+          config:
+            cephadm: true
+            commands:
+              - "radosgw-admin realm create --rgw-realm scale --default"
+              - "radosgw-admin zonegroup create --rgw-realm scale --rgw-zonegroup scale --endpoints http://{node_ip:node3}:80 --master --default"
+              - "radosgw-admin zone create --rgw-realm scale --rgw-zonegroup scale --rgw-zone pri --endpoints http://{node_ip:node3}:80 --master --default"
+              - "radosgw-admin period update --rgw-realm scale --commit"
+              - "radosgw-admin user create --uid=syncuser --display_name='Sync user' --access-key 36e0dce9c36b4521 --secret 6d1c6b7e0f2a4839b9c8d7e6f5a4b3c2 --rgw-realm scale --system"
+              - "radosgw-admin zone modify --rgw-realm scale --rgw-zonegroup scale --rgw-zone pri --access-key 36e0dce9c36b4521 --secret 6d1c6b7e0f2a4839b9c8d7e6f5a4b3c2"
+              - "radosgw-admin period update --rgw-realm scale --commit"
+              - "ceph config set client.rgw.{daemon_id:scale.pri} rgw_realm scale"
+              - "ceph config set client.rgw.{daemon_id:scale.pri} rgw_zonegroup scale"
+              - "ceph config set client.rgw.{daemon_id:scale.pri} rgw_zone pri"
+              - "ceph orch restart {service_name:scale.pri}"
+        ceph-sec:
+          config:
+            cephadm: true
+            commands:
+              - "sleep 120"
+              - "radosgw-admin realm pull --rgw-realm scale --url http://{node_ip:ceph-pri#node3}:80 --access-key 36e0dce9c36b4521 --secret 6d1c6b7e0f2a4839b9c8d7e6f5a4b3c2 --default"
+              - "radosgw-admin period pull --url http://{node_ip:ceph-pri#node3}:80 --access-key 36e0dce9c36b4521 --secret 6d1c6b7e0f2a4839b9c8d7e6f5a4b3c2"
+              - "radosgw-admin zone create --rgw-realm scale --rgw-zonegroup scale --rgw-zone sec --endpoints http://{node_ip:node3}:80 --access-key 36e0dce9c36b4521 --secret 6d1c6b7e0f2a4839b9c8d7e6f5a4b3c2"
+              - "radosgw-admin period update --rgw-realm scale --commit"
+              - "ceph config set client.rgw.{daemon_id:scale.sec} rgw_realm scale"
+              - "ceph config set client.rgw.{daemon_id:scale.sec} rgw_zonegroup scale"
+              - "ceph config set client.rgw.{daemon_id:scale.sec} rgw_zone sec"
+              - "ceph orch restart {service_name:scale.sec}"
+
+  - test:
+      name: Apply custom RGW configuration on both clusters
+      desc: >
+        Introduce the production-mirrored option landscape on the primary and
+        secondary clusters (the multisite peer runs the same risky settings:
+        10M-entry LRU with no expiry, ops log on, manual resharding only).
+      module: test_rgw_scale_apply_custom_config.py
+      abort-on-fail: true
+      clusters:
+        ceph-pri:
+          config:
+            rgw_service_id: scale.pri
+            expect_dev_options: true
+        ceph-sec:
+          config:
+            rgw_service_id: scale.sec
+            expect_dev_options: true
+
+  - test:
+      name: R4 ordered-to-hashed conversion vs peer sync
+      desc: >
+        Convert an ordered bucket to hashed on the primary and write more
+        objects: the secondary must detect the generation change and sync
+        (suspect: commit_reshard writes datalog only when the previous
+        index was hashed — sync stall for that bucket).
+      module: test_rgw_scale_multisite.py
+      config:
+        scenarios: [R4]
+        objects_count: 500
+        shards: 16
+
+  - test:
+      name: R16 LC with slow OSD vs cross-zone convergence
+      desc: >
+        LC-expire a bucket while an index OSD is slowed: both zones must
+        converge to the same surviving key set (suspect: listing errors
+        treated as end-of-listing and LC deletes not datalog-logged ->
+        permanent divergence).
+      module: test_rgw_scale_multisite.py
+      config:
+        scenarios: [R16]
+        objects_count: 1000
+        lc_debug_interval: 10
+
+  - test:
+      name: R17 manual reshard under lagging secondary
+      desc: >
+        Reshard a write-active bucket while the secondary is stopped
+        (lagging), then let it catch up: no unreplicated writes (suspect:
+        old-gen datalog obligations acked as done without syncing).
+      module: test_rgw_scale_multisite.py
+      config:
+        scenarios: [R17]
+        objects_count: 1000
+        shards: 32
+
+  # ---- P1 pressure scenarios that need the peer zone ---------------------
+  - test:
+      name: R22 periodic peer flaps vs data-sync recovery
+      desc: >
+        Few-second secondary partitions while writes flow: sync recovers
+        without error-repo omap hot spots or unbounded restart churn
+        (suspect: most HTTP errors not retried in-shard; whole-shard CR
+        restart drains in-flight work).
+      module: test_rgw_scale_multisite.py
+      config:
+        scenarios: [R22]
+        flaps: 5
+        down_secs: 10
+
+  - test:
+      name: R23 stalled sync head-of-line vs sync RGW memory
+      desc: >
+        Destination blackholed (secondary stopped) while many buckets write
+        into the shared datalog shards: sync RGW RSS must stay bounded
+        (suspect: finish_markers never erased below the stalled head-of-line
+        entry — the classic sync-RGW-slowly-OOMs path).
+      module: test_rgw_scale_multisite.py
+      config:
+        scenarios: [R23]
+        buckets: 50
+        stall_secs: 300

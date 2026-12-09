@@ -74,7 +74,7 @@ subnet_catalog:
     common:
       - sn-jp-tok-3-common
 private_key: ci-user-rsa-fips
-profile: bx2-2x8
+profile: bxf-2x8
 security_group: "sg-scale-tokyo"
 service_url: "https://jp-tok.iaas.cloud.ibm.com/v1"
 vpc_name: "vpc-scale-tokyo"
