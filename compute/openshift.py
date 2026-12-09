@@ -1518,9 +1518,18 @@ def cleanup_ocpvirt_ceph_nodes(osp_cred, pattern, custom_config=None):
 
     Args:
         osp_cred: Auth-only credential file with globals["ocpvirt-credentials"].
-        pattern: Substring to match against VM / Secret names.
+        pattern: Substring matched against VM, Secret, and DataVolume names.
+            Normalized with ``_sanitize_k8s_name`` (same as create) so cleanup
+            patterns that contain underscores or other non-DNS-1123 characters
+            still match the sanitized resource names.
         custom_config: CLI options; must include ocpvirt_namespace=<name>.
     """
+    # VM / Secret / DataVolume names are DNS-1123 (underscores -> hyphens).
+    # Sanitize the cleanup pattern so --instances-name / --cleanup with "_"
+    # finds the same resources that were created from that name.
+    if pattern:
+        pattern = _sanitize_k8s_name(pattern)
+
     LOG.info(f"Destroying existing OCP Virt VMs matching pattern {pattern}")
     ocp_cfg = resolve_ocpvirt_credentials(osp_cred, custom_config)
     namespace = ocp_cfg["namespace"]
