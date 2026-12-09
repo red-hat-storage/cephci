@@ -3,6 +3,7 @@ import logging.handlers
 import os
 import re
 import threading
+import traceback
 from contextlib import contextmanager
 from copy import deepcopy
 from typing import Dict
@@ -114,6 +115,12 @@ class Log(logging.Logger):
         """
         super().__init__(name)
         logging.basicConfig(format=LOG_FORMAT, level=logging.INFO)
+        # basicConfig installs an unfiltered handler on the root logger, and
+        # "cephci" records propagate to it: the console would print messages
+        # and tracebacks without redaction. Redact on the root handlers too.
+        for handler in logging.getLogger().handlers:
+            if not any(isinstance(f, SensitiveLogFilter) for f in handler.filters):
+                handler.addFilter(SensitiveLogFilter())
         # self._logger = logging.getLogger(name)
         self._logger = logging.getLogger("cephci")
 
@@ -337,12 +344,55 @@ class SensitiveLogFilter(logging.Filter):
 
         - logging of passwords when registering the server
         - logging of password using as authentication.
+
+        The record's %-formatting is rendered eagerly so the redaction sees
+        the final text: masking the format string alone would drop its
+        placeholders, break the interpolation, and leak the raw arguments
+        through logging's own error report. Structured messages (dict, list,
+        tuple) are deep-redacted by key instead -- stringifying them first
+        would lose the key-based masking of multi-word values. Tracebacks
+        and stack traces are rendered by the formatter at emit time --
+        after this filter -- so they are pre-rendered and redacted here;
+        assigning ``exc_text`` makes the formatter reuse the redacted text
+        instead of regenerating it.
         """
-        record.msg = self.redact(record.msg)
-        if isinstance(record.args, dict):
-            for k in record.args.keys():
-                record.args[k] = self.redact(record.args[k])
+        if isinstance(record.msg, (dict, list, tuple)) and not record.args:
+            record.msg = self.redact(record.msg)
         else:
-            record.args = tuple(self.redact(arg) for arg in record.args)
+            if isinstance(record.args, dict):
+                # A sensitive key must mask its value before interpolation:
+                # the keyword does not appear next to it in the rendered text.
+                for key in record.args:
+                    if key in self.excluded_words:
+                        record.args[key] = "<masked>"
+
+            try:
+                message = record.getMessage()
+            except Exception:  # noqa - malformed interpolation; redact parts
+                message = None
+
+            if message is not None:
+                record.msg = self.redact_str(message)
+                record.args = ()
+            else:
+                record.msg = self.redact(record.msg)
+                if isinstance(record.args, dict):
+                    for key in record.args:
+                        record.args[key] = self.redact(record.args[key])
+                else:
+                    record.args = tuple(
+                        self.redact(arg) for arg in record.args or ()
+                    )
+
+        if record.exc_info and record.exc_info[0] is not None:
+            if not record.exc_text:
+                record.exc_text = self.redact_str(
+                    "".join(traceback.format_exception(*record.exc_info))
+                )
+        elif record.exc_text:
+            record.exc_text = self.redact_str(record.exc_text)
+
+        if record.stack_info:
+            record.stack_info = self.redact_str(record.stack_info)
 
         return True
