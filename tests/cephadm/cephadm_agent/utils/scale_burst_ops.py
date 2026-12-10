@@ -618,7 +618,8 @@ def mon_quorum_names(installer, orch: OrchestrationTimer) -> List[str]:
     out, _ = orch.timed_orch(
         "ceph quorum_status -f json", name="quorum_status", timeout=600
     )
-    return [q.get("name", "") for q in json.loads(out).get("quorum", [])]
+    # "quorum" is a list of rank integers; monitor names live in "quorum_names".
+    return list(json.loads(out).get("quorum_names", []))
 
 
 def mds_states(installer, fs_name: str, orch: OrchestrationTimer) -> List[str]:
