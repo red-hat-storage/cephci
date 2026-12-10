@@ -289,7 +289,10 @@ def _deploy_rgw_fastec(ceph_cluster, installer, scale, timings, orch) -> None:
         "ceph osd pool get {0} fast_read".format(data_pool),
         name="tcB2_pool_get_fast_read",
     )
-    if "true" not in fast_out:
+    # Plain-format output varies by release: newer Ceph reports the boolean
+    # as "fast_read: 1" while older releases print "fast_read: true".
+    fast_val = fast_out.strip().rsplit(":", 1)[-1].strip().lower()
+    if fast_val not in ("true", "1"):
         raise AssertionError(
             "fast_read not enabled on {0}: {1}".format(data_pool, fast_out)
         )
