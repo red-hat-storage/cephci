@@ -1,10 +1,18 @@
 import json
+import re
 import time
 
 from ceph.rbd.workflows.rbd_mirror import wait_for_status
 from utility.log import Log
 
 log = Log(__name__)
+
+# Standalone image mirror snap names end in a UUID; prior-group mirror snaps
+# embed a non-UUID group snap token (e.g. 54_6d68ed4475b6_8d865af37508).
+_UUID_SUFFIX_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
+    r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
 
 
 def verify_group_mirroring_state(rbd, mirror_state, **group_kw):
@@ -297,29 +305,38 @@ def mirror_group_snapshot_add_and_wait_sync(
 
     time.sleep(10)
     start = time.time()
+    snap_kw = dict(group_kw)
+    snap_kw.setdefault("format", "json")
     while True:
-        snap_kw = dict(group_kw)
-        snap_kw.setdefault("format", "json")
+        # Verify via `rbd group snap list` on secondary (complete / namespace.complete)
         copied = get_mirror_group_snap_copied_status(
             rbd_secondary, snapshot_id, **snap_kw
         )
         log.info(
-            "Mirror group snapshot %s copied status on secondary: %s",
+            "Mirror group snapshot %s copied status on secondary "
+            "(from rbd group snap list): %s",
             snapshot_id,
             copied,
         )
         if copied:
+            secondary_list, _ = rbd_secondary.group.snap.list(**snap_kw)
+            log.info(
+                "Secondary group snap list after copy of %s: %s",
+                snapshot_id,
+                secondary_list,
+            )
             break
         if time.time() - start > max_wait_sec:
             raise Exception(
                 "Mirror group snapshot "
                 + snapshot_id
-                + " not copied to secondary within "
+                + " not found/complete in secondary group snap list within "
                 + str(max_wait_sec)
                 + "s"
             )
         time.sleep(poll_interval)
 
+    # Ensure replay_state idle for all images on primary peer view and secondary
     wait_for_idle(rbd_primary, rbd_secondary=rbd_secondary, **group_kw)
     time.sleep(30)
 
@@ -662,7 +679,12 @@ def get_mirror_group_snap_copied_status(rbd, snapshot_id, **status_spec):
         log.info(f"Mirror snap {snapshot_id}: state={state} treated as not copied")
         return False
 
-    raise Exception(f"Snapshot id {snapshot_id} not found in group snapshot list")
+    # Not present yet on this site — keep polling (do not hard-fail mid-wait)
+    log.info(
+        "Snapshot id %s not yet in group snap list; treating as not copied",
+        snapshot_id,
+    )
+    return False
 
 
 def get_mirror_group_snap_id(rbd, **status_spec):
@@ -764,10 +786,15 @@ def get_group_image_spec_set(rbd, **group_kw):
     Args:
         rbd: RBD object
         **group_kw: group-spec or pool/group/namespace
+            (image-spec is ignored if present; list CLI does not accept it)
     Returns:
         set[str]: normalized image specs
     """
-    list_kw = dict(group_kw)
+    list_kw = {
+        k: v
+        for k, v in group_kw.items()
+        if k in ("group-spec", "pool", "namespace", "group", "format")
+    }
     list_kw.setdefault("format", "json")
     group_image_list, err = rbd.group.image.list(**list_kw)
     if err:
@@ -780,13 +807,119 @@ def get_group_image_spec_set(rbd, **group_kw):
 
 def is_cli_ebusy(err_or_exc):
     """
-    Return True when CLI output/exception indicates EBUSY.
+    Return True when CLI output/exception indicates EBUSY / busy dependency.
     Args:
         err_or_exc: stderr string or Exception
     """
     text = str(err_or_exc).lower()
-    busy_tokens = ("ebusy", "device or resource busy", "resource busy")
+    busy_tokens = (
+        "ebusy",
+        "device or resource busy",
+        "resource busy",
+        # IBM CEPH 10.0+ / umbrella: disable blocked by pending group-snap peers
+        "cannot disable mirroring: group snapshots referencing this image",
+        "pending mirror peers or need cleanup",
+        # TC-05: detach blocked while a user group snapshot still references the image
+        "cannot detach image",
+        "user group snapshot",
+        "still references it",
+        "remove the snapshot first",
+        # TC-06: attach blocked by leftover mirror snaps from another group
+        "cannot attach image with existing mirror group snapshots from another group",
+        "existing mirror group snapshots from another group",
+    )
     return any(token in text for token in busy_tokens)
+
+
+def _mirror_snap_peer_uuids(snap):
+    """Return peer UUID list from an ``rbd snap ls --all --format json`` entry."""
+    ns = snap.get("namespace") or {}
+    if not isinstance(ns, dict):
+        return []
+    peers = ns.get("mirror_peer_uuids")
+    if peers is None:
+        peers = ns.get("peer_uuids")
+    if peers is None:
+        return []
+    if isinstance(peers, str):
+        return [p.strip() for p in peers.strip("[]").split(",") if p.strip()]
+    return list(peers)
+
+
+def _is_prior_group_mirror_snap(snap):
+    """
+    Detect image mirror snaps left from a previous mirrored group.
+
+    Clearable when peer_uuids is empty (orphaned) or the snap name suffix is a
+    non-UUID group token. Keep active standalone image mirror snaps (UUID
+    suffix with non-empty peer_uuids).
+    """
+    name = snap.get("name") or ""
+    ns = snap.get("namespace") or {}
+    is_mirror = name.startswith(".mirror.") or (
+        isinstance(ns, dict) and ns.get("type") == "mirror"
+    )
+    if not is_mirror:
+        return False
+    if not _mirror_snap_peer_uuids(snap):
+        return True
+    suffix = name.rsplit(".", 1)[-1] if name else ""
+    return bool(suffix) and not _UUID_SUFFIX_RE.match(suffix)
+
+
+def prune_prior_group_mirror_snaps(rbd, image_spec):
+    """
+    Remove prior-group mirror snapshots so a detached image can join another
+    mirrored group (TC-06).
+
+    Equivalent to manual::
+      rbd snap ls --all <image>
+      rbd snap rm --snap-id <id> <image>
+    for leftover group mirror snaps from the previous group.
+    """
+    out, err = rbd.snap.ls(
+        **{"image-spec": image_spec, "all": True, "format": "json"}
+    )
+    if err and "error" in str(err).lower():
+        raise Exception(f"Failed snap ls --all on {image_spec}: {err}")
+    try:
+        snaps = json.loads(out or "[]")
+    except json.JSONDecodeError as exc:
+        raise Exception(
+            f"Invalid snap ls JSON for {image_spec}: {exc}; out={out}"
+        ) from exc
+
+    removed = []
+    for snap in snaps:
+        if not _is_prior_group_mirror_snap(snap):
+            continue
+        snap_id = snap.get("id")
+        if snap_id is None:
+            continue
+        log.info(
+            "Pruning prior-group mirror snap id=%s name=%s from %s",
+            snap_id,
+            snap.get("name"),
+            image_spec,
+        )
+        _, rm_err = rbd.snap.rm(
+            **{"snap-spec": image_spec, "snap-id": snap_id}
+        )
+        if rm_err and (
+            "error" in str(rm_err).lower() or "failed" in str(rm_err).lower()
+        ):
+            raise Exception(
+                f"Failed snap rm --snap-id {snap_id} on {image_spec}: {rm_err}"
+            )
+        removed.append(snap_id)
+
+    log.info(
+        "Pruned %s prior-group mirror snap(s) from %s: %s",
+        len(removed),
+        image_spec,
+        removed,
+    )
+    return removed
 
 
 def assert_cli_ebusy(err_or_exc, context_msg=""):
@@ -801,7 +934,8 @@ def assert_cli_ebusy(err_or_exc, context_msg=""):
         return
     prefix = f"{context_msg}: " if context_msg else ""
     raise Exception(
-        f"{prefix}expected EBUSY/Device or resource busy ; got: {err_or_exc}"
+        f"{prefix}expected EBUSY / pending group-snap mirror-peer dependency ; "
+        f"got: {err_or_exc}"
     )
 
 
@@ -829,6 +963,235 @@ def expect_busy_or_fail(operation, context_msg):
     raise Exception(
         f"{context_msg}: expected EBUSY failure ; operation succeeded: {result}"
     )
+
+
+def wait_for_peer_image_mirror_state(
+    rbd_peer,
+    image_spec,
+    states=("up+replaying", "up+stopped"),
+    timeout=180,
+    poll_interval=5,
+):
+    """
+    Wait until peer cluster reports a usable mirror image state for image_spec.
+    Used after mirror image snapshot / attach-detach transitions.
+    """
+    elapsed = 0
+    last_state = None
+    last_err = None
+    while elapsed <= timeout:
+        status_out, status_err = rbd_peer.mirror.image.status(
+            **{"image-spec": image_spec, "format": "json"}
+        )
+        if status_err:
+            last_err = status_err
+        else:
+            last_state = json.loads(status_out or "{}").get("state", "")
+            if any(s in str(last_state) for s in states):
+                log.info(
+                    "Peer image %s reached mirror state %s", image_spec, last_state
+                )
+                return last_state
+        time.sleep(poll_interval)
+        elapsed += poll_interval
+    raise Exception(
+        f"Peer image {image_spec}: expected one of {states} ; "
+        f"got state={last_state} err={last_err}"
+    )
+
+
+def wait_for_image_replay_idle(
+    rbd_secondary, image_spec, timeout=300, poll_interval=5
+):
+    """
+    Wait until secondary `rbd mirror image status` reports replay_state idle
+    in the description (snapshot-mode image mirroring after a mirror snap).
+    """
+    elapsed = 0
+    last_desc = None
+    while elapsed <= timeout:
+        status_out, status_err = rbd_secondary.mirror.image.status(
+            **{"image-spec": image_spec, "format": "json"}
+        )
+        if status_err:
+            log.info(
+                "Waiting for image replay idle on %s: status err=%s",
+                image_spec,
+                status_err,
+            )
+        else:
+            status = json.loads(status_out or "{}")
+            last_desc = status.get("description", "")
+            desc_tail = last_desc.split(", ")[-1] if last_desc else ""
+            try:
+                replay_state = json.loads(desc_tail).get("replay_state")
+            except (json.JSONDecodeError, TypeError, AttributeError):
+                replay_state = None
+            log.info(
+                "Image %s secondary status=%s replay_state=%s",
+                image_spec,
+                status.get("state"),
+                replay_state,
+            )
+            if replay_state == "idle":
+                return True
+        time.sleep(poll_interval)
+        elapsed += poll_interval
+    raise Exception(
+        f"Image {image_spec}: replay_state not idle within {timeout}s; "
+        f"last description={last_desc}"
+    )
+
+
+def _latest_primary_mirror_snap_id(rbd, image_spec):
+    """
+    Return the newest primary mirror snap id from `rbd snap ls --all`.
+    """
+    out, err = rbd.snap.ls(
+        **{"image-spec": image_spec, "all": True, "format": "json"}
+    )
+    if err and "error" in str(err).lower():
+        raise Exception(f"Failed snap ls --all on {image_spec}: {err}")
+    try:
+        snaps = json.loads(out or "[]")
+    except json.JSONDecodeError as exc:
+        raise Exception(
+            f"Invalid snap ls JSON for {image_spec}: {exc}; out={out}"
+        ) from exc
+
+    primary_ids = []
+    for snap in snaps:
+        ns = snap.get("namespace") or {}
+        name = snap.get("name") or ""
+        is_mirror = name.startswith(".mirror.") or (
+            isinstance(ns, dict) and ns.get("type") == "mirror"
+        )
+        if not is_mirror:
+            continue
+        state = ns.get("state") if isinstance(ns, dict) else None
+        if state == "primary" or name.startswith(".mirror.primary."):
+            snap_id = snap.get("id")
+            if snap_id is not None:
+                primary_ids.append(str(snap_id))
+    if not primary_ids:
+        raise Exception(
+            f"No primary mirror snap found on {image_spec} after snapshot"
+        )
+    # snap ls order is creation order; the last primary mirror snap is newest.
+    return primary_ids[-1]
+
+
+def _image_mirror_snap_copied_on_secondary(rbd_secondary, image_spec, primary_snap_id):
+    """
+    True when secondary `rbd snap ls --all` shows the mirror snap with
+    matching primary_snap_id and namespace.complete=True.
+    """
+    out, err = rbd_secondary.snap.ls(
+        **{"image-spec": image_spec, "all": True, "format": "json"}
+    )
+    if err and "error" in str(err).lower():
+        log.info(
+            "Waiting for image mirror snap copy on %s: snap ls err=%s",
+            image_spec,
+            err,
+        )
+        return False
+    try:
+        snaps = json.loads(out or "[]")
+    except json.JSONDecodeError:
+        return False
+
+    target = str(primary_snap_id)
+    for snap in snaps:
+        ns = snap.get("namespace") or {}
+        if not isinstance(ns, dict) or ns.get("type") != "mirror":
+            continue
+        peer_primary = str(ns.get("primary_snap_id") or "")
+        name = snap.get("name") or ""
+        # Match by primary_snap_id, or by snap id / name suffix.
+        if peer_primary != target and str(snap.get("id")) != target:
+            if not name.endswith("." + target):
+                continue
+        complete = ns.get("complete")
+        log.info(
+            "Secondary image snap id=%s name=%s primary_snap_id=%s complete=%s",
+            snap.get("id"),
+            name,
+            peer_primary or snap.get("id"),
+            complete,
+        )
+        if complete is True or str(complete).lower() == "true":
+            return True
+        return False
+    log.info(
+        "Primary snap id %s not yet present on secondary %s",
+        primary_snap_id,
+        image_spec,
+    )
+    return False
+
+
+def mirror_image_snapshot_add_and_wait_sync(
+    rbd_primary,
+    rbd_secondary,
+    image_spec,
+    max_wait_sec=600,
+    poll_interval=5,
+):
+    """
+    Create a mirror image snapshot on the primary and wait until it is fully
+    copied on the secondary (`rbd snap ls --all` complete=True), then wait for
+    secondary replay_state idle.
+    """
+    out, err = rbd_primary.mirror.image.snapshot(**{"image-spec": image_spec})
+    if err and _cli_err_is_fatal_local(err):
+        raise Exception(
+            f"Failed mirror image snapshot on {image_spec}: {err}"
+        )
+    log.info("Created mirror image snapshot on %s: out=%s err=%s", image_spec, out, err)
+
+    # Allow the snap to appear in snap ls before we pick the id.
+    time.sleep(2)
+    primary_snap_id = _latest_primary_mirror_snap_id(rbd_primary, image_spec)
+    log.info(
+        "Waiting for image mirror snap id=%s to copy on secondary %s",
+        primary_snap_id,
+        image_spec,
+    )
+
+    start = time.time()
+    while True:
+        if _image_mirror_snap_copied_on_secondary(
+            rbd_secondary, image_spec, primary_snap_id
+        ):
+            break
+        if time.time() - start > max_wait_sec:
+            raise Exception(
+                f"Mirror image snapshot {primary_snap_id} for {image_spec} "
+                f"not complete on secondary within {max_wait_sec}s"
+            )
+        time.sleep(poll_interval)
+
+    wait_for_image_replay_idle(rbd_secondary, image_spec)
+    log.info(
+        "Image mirror snap %s copied and replay idle on secondary for %s",
+        primary_snap_id,
+        image_spec,
+    )
+    return primary_snap_id
+
+
+def _cli_err_is_fatal_local(err):
+    """Treat progress-style stderr from rbd snapshot as non-fatal."""
+    if not err:
+        return False
+    text = str(err).strip().lower()
+    if "100% complete" in text or text.endswith("done.") or " done" in text:
+        return False
+    soft = ("warning", "progress")
+    if any(tok in text for tok in soft) and "error" not in text:
+        return False
+    return True
 
 
 def enable_image_mirroring_and_wait(
@@ -908,10 +1271,12 @@ def assert_image_mirroring_disabled(rbd, image_spec):
     disabled_tokens = (
         "mirroring not enabled",
         "mirroring is not enabled",
+        "mirroring disabled",
         "is not mirrored",
         "not a mirrored image",
     )
-    if status_err and any(tok in status_err.lower() for tok in disabled_tokens):
+    err_l = (status_err or "").lower()
+    if status_err and any(tok in err_l for tok in disabled_tokens):
         log.info("Verified image mirroring disabled for %s", image_spec)
         return
     if status_err:

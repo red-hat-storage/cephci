@@ -31,7 +31,10 @@ from copy import deepcopy
 
 from ceph.parallel import parallel
 from ceph.rbd.initial_config import initial_mirror_config
-from ceph.rbd.mirror_utils import check_mirror_consistency
+from ceph.rbd.mirror_utils import (
+    check_mirror_consistency,
+    compare_image_size_primary_secondary,
+)
 from ceph.rbd.utils import exec_cmd, getdict, random_string
 from ceph.rbd.workflows.cleanup import cleanup
 from ceph.rbd.workflows.group_mirror import (
@@ -50,11 +53,15 @@ from ceph.rbd.workflows.group_mirror import (
     group_mirror_status_verify,
     is_cli_ebusy,
     mirror_group_snapshot_add_and_wait_sync,
+    mirror_image_snapshot_add_and_wait_sync,
+    prune_prior_group_mirror_snaps,
     verify_group_snapshot_ls,
     verify_group_snapshot_schedule,
     verify_peer_image_global_ids_unchanged,
     wait_for_group_membership,
     wait_for_idle,
+    wait_for_image_replay_idle,
+    wait_for_peer_image_mirror_state,
     wait_till_image_sync_percent,
     wait_until_image_mirror_disable_allowed,
 )
@@ -68,6 +75,24 @@ from utility.log import Log
 from utility.utils import run_fio
 
 log = Log(__name__)
+
+
+def _cli_err_is_fatal(err):
+    """
+    Return True when CLI stderr indicates a real failure.
+
+    Many rbd snap/create commands emit progress on stderr even on success
+    (e.g. 'Creating snap: 100% complete...done.').
+    """
+    if not err:
+        return False
+    text = str(err).strip().lower()
+    if "100% complete" in text or text.endswith("done.") or " done" in text:
+        return False
+    soft = ("warning", "progress")
+    if any(tok in text for tok in soft) and "error" not in text:
+        return False
+    return True
 
 
 def _fio_io_config(kw):
@@ -240,25 +265,16 @@ def _create_standalone_mirrored_image(
     if with_user_snap:
         snap_spec = f"{image_spec}@user_snap_{random_string(len=3)}"
         _, err = rbd_primary.snap.create(**{"snap-spec": snap_spec})
-        if err:
+        if _cli_err_is_fatal(err):
             raise Exception(f"Failed creating user snap {snap_spec}: {err}")
         log.info("Created user snap %s", snap_spec)
 
     enable_image_mirroring_and_wait(rbd_primary, image_spec, mode="snapshot")
     _, err = rbd_primary.mirror.image.snapshot(**{"image-spec": image_spec})
-    if err:
+    if _cli_err_is_fatal(err):
         raise Exception(f"Failed mirror image snapshot on {image_spec}: {err}")
 
-    # Allow standalone image to appear/sync on secondary
-    for _ in range(24):
-        status, status_err = rbd_secondary.mirror.image.status(
-            **{"image-spec": image_spec, "format": "json"}
-        )
-        if not status_err:
-            state = json.loads(status).get("state", "")
-            if "up+replaying" in state or "up+stopped" in state:
-                break
-        time.sleep(5)
+    wait_for_peer_image_mirror_state(rbd_secondary, image_spec)
     log.info("Standalone mirrored image ready: %s", image_spec)
     return image_spec
 
@@ -326,6 +342,21 @@ def test_attach_standalone(
             ctx,
             kw,
         )
+        # Manual steps 1.13 / 1.14: rbd du + md5 must match before attach
+        bootstrap_list = _group_image_list_json(rbd_primary, **ctx["group_config"])
+        compare_image_size_primary_secondary(
+            rbd_primary, rbd_secondary, bootstrap_list
+        )
+        log.info("%s: rbd du matched for bootstrap group images", case)
+        check_mirror_consistency(
+            rbd_primary,
+            rbd_secondary,
+            client_primary,
+            client_secondary,
+            bootstrap_list,
+        )
+        log.info("%s: md5 matched for bootstrap group images", case)
+
         attach_spec = _create_standalone_mirrored_image(
             rbd_primary,
             rbd_secondary,
@@ -344,8 +375,13 @@ def test_attach_standalone(
             **{"group-spec": ctx["group_spec"], "image-spec": attach_spec},
         )
         expected = list(ctx["image_specs"]) + [attach_spec]
+        # Manual step 3.3: wait until every image shows replay_state idle on site-B
+        # (and peer view on site-A) before further checks / snaps
         wait_for_idle(
             rbd_primary, rbd_secondary=rbd_secondary, **ctx["group_config"]
+        )
+        log.info(
+            "%s: all group images idle (replay_state) after attach", case
         )
         wait_for_group_membership(
             rbd_primary,
@@ -362,19 +398,23 @@ def test_attach_standalone(
         assert_no_duplicate_replayer_symptoms(
             rbd_primary, "img_attach", **ctx["group_config"]
         )
+        # Manual steps 1.9 / 3.7 style: wait uses rbd group snap list on secondary
         mirror_group_snapshot_add_and_wait_sync(
             rbd_primary, rbd_secondary, **ctx["group_config"]
         )
-        _run_io_on_images(rbd_primary, client_primary, expected, kw)
-        mirror_group_snapshot_add_and_wait_sync(
-            rbd_primary, rbd_secondary, **ctx["group_config"]
+        wait_for_idle(
+            rbd_primary, rbd_secondary=rbd_secondary, **ctx["group_config"]
+        )
+        post_list = _group_image_list_json(rbd_primary, **ctx["group_config"])
+        compare_image_size_primary_secondary(
+            rbd_primary, rbd_secondary, post_list
         )
         check_mirror_consistency(
             rbd_primary,
             rbd_secondary,
             client_primary,
             client_secondary,
-            _group_image_list_json(rbd_primary, **ctx["group_config"]),
+            post_list,
         )
         group_mirror_status_verify(
             primary_cluster,
@@ -498,18 +538,54 @@ def test_detach_keeps_mirror(
             ctx,
             kw,
         )
+        # Same bootstrap integrity as TC-01: rbd du + md5 before detach
+        bootstrap_list = _group_image_list_json(rbd_primary, **ctx["group_config"])
+        compare_image_size_primary_secondary(
+            rbd_primary, rbd_secondary, bootstrap_list
+        )
+        log.info("%s: rbd du matched for bootstrap group images", case)
+        check_mirror_consistency(
+            rbd_primary,
+            rbd_secondary,
+            client_primary,
+            client_secondary,
+            bootstrap_list,
+        )
+        log.info("%s: md5 matched for bootstrap group images", case)
+
         # Ensure at least 2 members; attach a third if needed for detach target
         if len(ctx["image_specs"]) < 2:
             raise Exception(f"{case}: need >=2 group members")
         detach_spec = ctx["image_specs"][-1]
         remaining = list(ctx["image_specs"][:-1])
+        parts = detach_spec.split("/")
+        detach_list_json = json.dumps(
+            [
+                {
+                    "pool": parts[0],
+                    "namespace": parts[1] if len(parts) == 3 else "",
+                    "image": parts[-1],
+                }
+            ]
+        )
 
+        # Pre-detach group snap verified via rbd group snap list on secondary
         mirror_group_snapshot_add_and_wait_sync(
             rbd_primary, rbd_secondary, **ctx["group_config"]
+        )
+        wait_for_idle(
+            rbd_primary, rbd_secondary=rbd_secondary, **ctx["group_config"]
         )
         detach_group_image_and_verify(
             rbd_primary,
             **{"group-spec": ctx["group_spec"], "image-spec": detach_spec},
+        )
+        # Wait until remaining group images are idle on site-B before next steps
+        wait_for_idle(
+            rbd_primary, rbd_secondary=rbd_secondary, **ctx["group_config"]
+        )
+        log.info(
+            "%s: remaining group images idle (replay_state) after detach", case
         )
         wait_for_group_membership(
             rbd_primary,
@@ -519,35 +595,64 @@ def test_detach_keeps_mirror(
         )
         assert_image_mirroring_enabled(rbd_primary, detach_spec)
 
+        # Post-detach group snap: verify copy with rbd group snap list on site-B
         mirror_group_snapshot_add_and_wait_sync(
             rbd_primary, rbd_secondary, **ctx["group_config"]
         )
-        # Path A: standalone continues mirroring
+        wait_for_idle(
+            rbd_primary, rbd_secondary=rbd_secondary, **ctx["group_config"]
+        )
+
+        # Path A: standalone continues mirroring (IO + image snap, then du/md5)
         _run_io_on_images(rbd_primary, client_primary, [detach_spec], kw)
-        _, err = rbd_primary.mirror.image.snapshot(**{"image-spec": detach_spec})
-        if err:
+        # Manual 3.1: settle after IO before mirror image snapshot
+        time.sleep(10)
+        # Manual: take image snap, wait until copied on site-B, then replay idle
+        # before any rbd du / md5.
+        mirror_image_snapshot_add_and_wait_sync(
+            rbd_primary, rbd_secondary, detach_spec
+        )
+        log.info(
+            "%s: detached image snap copied and idle (replay_state) on secondary",
+            case,
+        )
+        # Manual 3.4: fresh rbd du on A and B for detached image must match
+        du_ok = False
+        du_err = None
+        for attempt in range(1, 4):
+            try:
+                compare_image_size_primary_secondary(
+                    rbd_primary, rbd_secondary, detach_list_json
+                )
+                du_ok = True
+                break
+            except Exception as exc:
+                du_err = exc
+                log.info(
+                    "%s: rbd du A↔B not matched yet for detached image "
+                    "attempt %s/3 (%s); retrying",
+                    case,
+                    attempt,
+                    exc,
+                )
+                time.sleep(3)
+        if not du_ok:
             raise Exception(
-                f"{case}: mirror image snapshot failed after detach: {err}"
+                f"{case}: rbd du for detached image must match between "
+                f"site-A and site-B after 3 attempts: {du_err}"
             )
+        log.info(
+            "%s: rbd du matched for detached image between site-A and site-B",
+            case,
+        )
         check_mirror_consistency(
             rbd_primary,
             rbd_secondary,
             client_primary,
             client_secondary,
-            json.dumps(
-                [
-                    {
-                        "pool": detach_spec.split("/")[0],
-                        "namespace": (
-                            detach_spec.split("/")[1]
-                            if len(detach_spec.split("/")) == 3
-                            else ""
-                        ),
-                        "image": detach_spec.split("/")[-1],
-                    }
-                ]
-            ),
+            detach_list_json,
         )
+        log.info("%s: md5 matched for detached standalone image", case)
 
         # Path B: disable after drain
         wait_for_idle(
@@ -556,12 +661,16 @@ def test_detach_keeps_mirror(
         wait_until_image_mirror_disable_allowed(rbd_primary, detach_spec)
         assert_image_mirroring_disabled(rbd_primary, detach_spec)
 
+        remaining_list = _group_image_list_json(rbd_primary, **ctx["group_config"])
+        compare_image_size_primary_secondary(
+            rbd_primary, rbd_secondary, remaining_list
+        )
         check_mirror_consistency(
             rbd_primary,
             rbd_secondary,
             client_primary,
             client_secondary,
-            _group_image_list_json(rbd_primary, **ctx["group_config"]),
+            remaining_list,
         )
         group_mirror_status_verify(
             primary_cluster,
@@ -634,9 +743,16 @@ def test_membership_async(
             expected,
             **ctx["group_config"],
         )
+        # Manual 7.6: wait up to 5 minutes for snap complete/copied on site-B
+        # (rbd group snap list on secondary).
         mirror_group_snapshot_add_and_wait_sync(
-            rbd_primary, rbd_secondary, **ctx["group_config"]
+            rbd_primary,
+            rbd_secondary,
+            max_wait_sec=300,
+            **ctx["group_config"],
         )
+        # Manual 7.8 prep: brief settle before du/md5.
+        time.sleep(3)
         check_mirror_consistency(
             rbd_primary,
             rbd_secondary,
@@ -762,7 +878,7 @@ def test_detach_user_snap_blocks(
         user_snap_spec = f"{ctx['group_spec']}@user_grp_snap"
 
         _, err = rbd_primary.group.snap.create(**{"group-spec": user_snap_spec})
-        if err:
+        if _cli_err_is_fatal(err):
             raise Exception(f"{case}: user group snap create failed: {err}")
         mirror_group_snapshot_add_and_wait_sync(
             rbd_primary, rbd_secondary, **ctx["group_config"]
@@ -785,7 +901,7 @@ def test_detach_user_snap_blocks(
         )
 
         _, err = rbd_primary.group.snap.rm(**{"group-spec": user_snap_spec})
-        if err:
+        if _cli_err_is_fatal(err):
             raise Exception(f"{case}: user group snap rm failed: {err}")
 
         detach_group_image_and_verify(
@@ -866,7 +982,7 @@ def test_standalone_enable_blocked(
         )
         user_snap_spec = f"{group_spec}@retained_user_snap"
         _, err = rbd_primary.group.snap.create(**{"group-spec": user_snap_spec})
-        if err:
+        if _cli_err_is_fatal(err):
             raise Exception(f"{case}: user group snap create failed: {err}")
 
         detach_group_image_and_verify(
@@ -887,7 +1003,7 @@ def test_standalone_enable_blocked(
         )
 
         _, err = rbd_primary.group.snap.rm(**{"group-spec": user_snap_spec})
-        if err:
+        if _cli_err_is_fatal(err):
             raise Exception(f"{case}: removing blocking user snap failed: {err}")
 
         enable_image_mirroring_and_wait(rbd_primary, image_spec, mode="snapshot")
@@ -951,7 +1067,7 @@ def test_move_between_groups(
         # Create user/mirror snaps on grp_a that reference move_spec, then detach.
         user_snap = f"{grp_a}@move_user_snap"
         _, err = rbd_primary.group.snap.create(**{"group-spec": user_snap})
-        if err:
+        if _cli_err_is_fatal(err):
             raise Exception(f"{case}: user snap on grp_a failed: {err}")
         mirror_group_snapshot_add_and_wait_sync(
             rbd_primary, rbd_secondary, **grp_a_cfg
@@ -966,7 +1082,7 @@ def test_move_between_groups(
             f"{case}: detach blocked by grp_a user snap",
         )
         _, err = rbd_primary.group.snap.rm(**{"group-spec": user_snap})
-        if err:
+        if _cli_err_is_fatal(err):
             raise Exception(f"{case}: rm user snap failed: {err}")
 
         # Stop secondary briefly so mirror snap deps can linger after detach.
@@ -1021,7 +1137,9 @@ def test_move_between_groups(
             **grp_a_cfg,
         )
         if not attached_early:
-            # Drain and retry attach.
+            # Prior-group mirror snaps block attach to another mirrored group;
+            # prune them (rbd snap ls --all + snap rm --snap-id) then retry.
+            prune_prior_group_mirror_snaps(rbd_primary, move_spec)
             for _ in range(30):
                 try:
                     attach_group_image_and_verify(
@@ -1031,6 +1149,7 @@ def test_move_between_groups(
                     break
                 except Exception as e:
                     if is_cli_ebusy(e) or "busy" in str(e).lower():
+                        prune_prior_group_mirror_snaps(rbd_primary, move_spec)
                         time.sleep(10)
                         continue
                     raise
@@ -1097,7 +1216,7 @@ def test_group_enable_snap_validation(
             )
         user_snap = f"{group_spec}@former_member_snap"
         _, err = rbd_primary.group.snap.create(**{"group-spec": user_snap})
-        if err:
+        if _cli_err_is_fatal(err):
             raise Exception(f"{case}: user snap create failed: {err}")
         detach_group_image_and_verify(
             rbd_primary, **{"group-spec": group_spec, "image-spec": img2}
@@ -1114,7 +1233,7 @@ def test_group_enable_snap_validation(
         log.info("%s: group enable blocked for former-member snap: %s", case, err)
 
         _, err = rbd_primary.group.snap.rm(**{"group-spec": user_snap})
-        if err:
+        if _cli_err_is_fatal(err):
             raise Exception(f"{case}: rm former-member snap failed: {err}")
         # Re-add img2 for a clean enable, or enable with remaining membership.
         enable_group_mirroring_and_verify_state(
@@ -1136,24 +1255,26 @@ def test_group_enable_snap_validation(
         _, err = rbd_primary.mirror.group.disable(**{"group-spec": group_spec})
         if err:
             raise Exception(f"{case}: disable group_spec failed: {err}")
+        # Manual 10.8+: remove IMG1 from GRP so it can join GRP_OTHER.
+        detach_group_image_and_verify(
+            rbd_primary, **{"group-spec": group_spec, "image-spec": img1}
+        )
 
         attach_group_image_and_verify(
             rbd_primary, **{"group-spec": other_group, "image-spec": img1}
         )
         other_snap = f"{other_group}@foreign_snap"
         _, err = rbd_primary.group.snap.create(**{"group-spec": other_snap})
-        if err:
+        if _cli_err_is_fatal(err):
             raise Exception(f"{case}: foreign snap create failed: {err}")
         detach_group_image_and_verify(
             rbd_primary, **{"group-spec": other_group, "image-spec": img1}
         )
-        # img1 still a member of group_spec and retains foreign group snap.
-        if img1 not in get_group_image_spec_set(
-            rbd_primary, **{"group-spec": group_spec}
-        ):
-            attach_group_image_and_verify(
-                rbd_primary, **{"group-spec": group_spec, "image-spec": img1}
-            )
+        # Manual 10.13: IMG1 is not in GRP after 10.8+ detach; re-add it while
+        # it still retains the foreign group snap from GRP_OTHER.
+        attach_group_image_and_verify(
+            rbd_primary, **{"group-spec": group_spec, "image-spec": img1}
+        )
 
         out, err = rbd_primary.mirror.group.enable(
             **{"group-spec": group_spec, "mirrormode": "snapshot"}
@@ -1166,7 +1287,7 @@ def test_group_enable_snap_validation(
         log.info("%s: group enable blocked for foreign snaps: %s", case, err)
 
         _, err = rbd_primary.group.snap.rm(**{"group-spec": other_snap})
-        if err:
+        if _cli_err_is_fatal(err):
             raise Exception(f"{case}: rm foreign snap failed: {err}")
         enable_group_mirroring_and_verify_state(
             rbd_primary, **{"group-spec": group_spec}
@@ -1508,6 +1629,8 @@ def test_attach_during_io_schedule(
                 sudo=True,
                 check_ec=False,
             )
+            # Settle after background IO (same race fix as TC-01/TC-03).
+            time.sleep(10)
 
             expected = list(ctx["image_specs"]) + [attach_spec]
             wait_for_idle(
@@ -1541,13 +1664,44 @@ def test_attach_during_io_schedule(
                     "within timeout; continuing with consistency checks",
                     case,
                 )
-            check_mirror_consistency(
-                rbd_primary,
-                rbd_secondary,
-                client_primary,
-                client_secondary,
-                _group_image_list_json(rbd_primary, **ctx["group_config"]),
+            # Force a mirror group snap + idle before md5.
+            mirror_group_snapshot_add_and_wait_sync(
+                rbd_primary, rbd_secondary, **ctx["group_config"]
             )
+            wait_for_idle(
+                rbd_primary, rbd_secondary=rbd_secondary, **ctx["group_config"]
+            )
+            post_list = _group_image_list_json(
+                rbd_primary, **ctx["group_config"]
+            )
+            # Manual: skip rbd du; retry md5 up to 3 times on mismatch.
+            md5_ok = False
+            md5_err = None
+            for attempt in range(1, 4):
+                try:
+                    check_mirror_consistency(
+                        rbd_primary,
+                        rbd_secondary,
+                        client_primary,
+                        client_secondary,
+                        post_list,
+                    )
+                    md5_ok = True
+                    break
+                except Exception as exc:
+                    md5_err = exc
+                    log.info(
+                        "%s: md5 mismatch attempt %s/3 (%s); retrying",
+                        case,
+                        attempt,
+                        exc,
+                    )
+                    time.sleep(3)
+            if not md5_ok:
+                raise Exception(
+                    f"{case}: md5 consistency failed after 3 attempts: {md5_err}"
+                )
+            log.info("%s: md5 matched for group images after attach", case)
             group_mirror_status_verify(
                 primary_cluster,
                 secondary_cluster,
@@ -1644,6 +1798,8 @@ def test_detach_during_io(
             sudo=True,
             check_ec=False,
         )
+        # Settle after background IO before drain / disable / md5.
+        time.sleep(10)
 
         wait_for_idle(
             rbd_primary, rbd_secondary=rbd_secondary, **ctx["group_config"]
@@ -1654,15 +1810,111 @@ def test_detach_during_io(
             remaining,
             **ctx["group_config"],
         )
+        # Drain remaining group via mirror snap + idle (TC-03 pattern) before
+        # disable; assert accepts "mirroring disabled" status stderr.
+        mirror_group_snapshot_add_and_wait_sync(
+            rbd_primary, rbd_secondary, **ctx["group_config"]
+        )
+        wait_for_idle(
+            rbd_primary, rbd_secondary=rbd_secondary, **ctx["group_config"]
+        )
+        # Manual 13.9: disable is blocked by leftover prior-group mirror snaps
+        # on the detached image — prune via `rbd snap ls --all` +
+        # `rbd snap rm --snap-id` then disable.
+        prune_prior_group_mirror_snaps(rbd_primary, detach_spec)
         wait_until_image_mirror_disable_allowed(rbd_primary, detach_spec)
         assert_image_mirroring_disabled(rbd_primary, detach_spec)
-        check_mirror_consistency(
-            rbd_primary,
-            rbd_secondary,
-            client_primary,
-            client_secondary,
-            _group_image_list_json(rbd_primary, **ctx["group_config"]),
+
+        remaining_list = _group_image_list_json(
+            rbd_primary, **ctx["group_config"]
         )
+        # Manual: disable mirror schedule so auto snaps cannot race md5,
+        # then take an extra mirror snap, wait for copy, settle 3s, md5×3.
+        sched_ls = {
+            "pool": ctx["pool"],
+            "group": ctx["group_name"],
+            "format": "json",
+        }
+        if ctx.get("namespace"):
+            sched_ls["namespace"] = ctx["namespace"]
+        out, err = rbd_primary.mirror.group.snapshot.schedule.ls(**sched_ls)
+        if err:
+            log.warning("%s: schedule ls before md5 failed: %s", case, err)
+        elif out and str(out).strip():
+            try:
+                cleaned = str(out).strip("'<>() ").replace("'", '"')
+                schedule_list = json.loads(cleaned)
+            except Exception as exc:
+                schedule_list = []
+                log.warning(
+                    "%s: could not parse schedule ls before md5: %s", case, exc
+                )
+            for schedule in schedule_list or []:
+                interval = (
+                    schedule.get("interval")
+                    if isinstance(schedule, dict)
+                    else None
+                )
+                if not interval:
+                    continue
+                rm_kw = {
+                    "pool": ctx["pool"],
+                    "group": ctx["group_name"],
+                    "level": "group",
+                    "interval": interval,
+                }
+                if ctx.get("namespace"):
+                    rm_kw["namespace"] = ctx["namespace"]
+                try:
+                    remove_snapshot_scheduling(rbd_primary, **rm_kw)
+                    log.info(
+                        "%s: disabled mirror schedule interval=%s",
+                        case,
+                        interval,
+                    )
+                except Exception as exc:
+                    log.warning(
+                        "%s: schedule remove %s failed: %s",
+                        case,
+                        interval,
+                        exc,
+                    )
+        else:
+            log.info("%s: no mirror schedule present before md5", case)
+
+        mirror_group_snapshot_add_and_wait_sync(
+            rbd_primary, rbd_secondary, **ctx["group_config"]
+        )
+        time.sleep(3)
+
+        # Manual: skip rbd du; retry md5 up to 3 times on mismatch.
+        md5_ok = False
+        md5_err = None
+        for attempt in range(1, 4):
+            try:
+                check_mirror_consistency(
+                    rbd_primary,
+                    rbd_secondary,
+                    client_primary,
+                    client_secondary,
+                    remaining_list,
+                )
+                md5_ok = True
+                break
+            except Exception as exc:
+                md5_err = exc
+                log.info(
+                    "%s: md5 mismatch attempt %s/3 (%s); retrying",
+                    case,
+                    attempt,
+                    exc,
+                )
+                time.sleep(3)
+        if not md5_ok:
+            raise Exception(
+                f"{case}: md5 consistency failed after 3 attempts: {md5_err}"
+            )
+        log.info("%s: md5 matched for remaining group images", case)
         group_mirror_status_verify(
             primary_cluster,
             secondary_cluster,

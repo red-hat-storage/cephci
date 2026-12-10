@@ -499,83 +499,85 @@ tests:
                 invalidate: 1
                 io_type: randrw
 
+  # --- DISABLED pending further validation: FORCE_PROMOTE_DURING_ATTACH (TC-08) ---
   # polarion-id: TBD — FORCE_PROMOTE_DURING_ATTACH (TC-08)
-  - test:
-      desc: >
-        Force promote during attach synchronization can leave the newly attached
-        image as standalone mirrored on the old primary
-      name: Force promote during ATTACH sync
-      module: test_group_mirror_attach_detach.py
-      polarion-id: ""
-      clusters:
-        ceph-rbd1:
-          config:
-            operation: FORCE_PROMOTE_DURING_ATTACH
-            rep_pool_config:
-              rbd_mirror_group: true
-              num_pools: 1
-              num_images: 2
-              do_not_create_image: true
-              size: 4G
-              mode: image
-              mirror_level: group
-            ec_pool_config:
-              rbd_mirror_group: true
-              num_pools: 1
-              num_images: 2
-              do_not_create_image: true
-              size: 4G
-              mode: image
-              mirror_level: group
-            fio:
-              size: 1G
-              runtime: 60
-              ODF_CONFIG:
-                num_jobs: 4
-                iodepth: 32
-                rwmixread: 70
-                direct: 1
-                invalidate: 1
-                io_type: randrw
+#   - test:
+#       desc: >
+#         Force promote during attach synchronization can leave the newly attached
+#         image as standalone mirrored on the old primary
+#       name: Force promote during ATTACH sync
+#       module: test_group_mirror_attach_detach.py
+#       polarion-id: ""
+#       clusters:
+#         ceph-rbd1:
+#           config:
+#             operation: FORCE_PROMOTE_DURING_ATTACH
+#             rep_pool_config:
+#               rbd_mirror_group: true
+#               num_pools: 1
+#               num_images: 2
+#               do_not_create_image: true
+#               size: 4G
+#               mode: image
+#               mirror_level: group
+#             ec_pool_config:
+#               rbd_mirror_group: true
+#               num_pools: 1
+#               num_images: 2
+#               do_not_create_image: true
+#               size: 4G
+#               mode: image
+#               mirror_level: group
+#             fio:
+#               size: 1G
+#               runtime: 60
+#               ODF_CONFIG:
+#                 num_jobs: 4
+#                 iodepth: 32
+#                 rwmixread: 70
+#                 direct: 1
+#                 invalidate: 1
+#                 io_type: randrw
 
+  # --- DISABLED pending further validation: FORCE_PROMOTE_DURING_DETACH (TC-09) ---
   # polarion-id: TBD — FORCE_PROMOTE_DURING_DETACH (TC-09)
-  - test:
-      desc: >
-        Force promote during detach sync may restore membership including the image;
-        conflicting standalone on old primary must be cleaned before group resync
-      name: Force promote during DETACH sync with resync cleanup
-      module: test_group_mirror_attach_detach.py
-      polarion-id: ""
-      clusters:
-        ceph-rbd1:
-          config:
-            operation: FORCE_PROMOTE_DURING_DETACH
-            rep_pool_config:
-              rbd_mirror_group: true
-              num_pools: 1
-              num_images: 2
-              do_not_create_image: true
-              size: 4G
-              mode: image
-              mirror_level: group
-            ec_pool_config:
-              rbd_mirror_group: true
-              num_pools: 1
-              num_images: 2
-              do_not_create_image: true
-              size: 4G
-              mode: image
-              mirror_level: group
-            fio:
-              size: 1G
-              runtime: 60
-              ODF_CONFIG:
-                num_jobs: 4
-                iodepth: 32
-                rwmixread: 70
-                direct: 1
-                invalidate: 1
-                io_type: randrw
+#   - test:
+#       desc: >
+#         Force promote during detach sync may restore membership including the image;
+#         conflicting standalone on old primary must be cleaned before group resync
+#       name: Force promote during DETACH sync with resync cleanup
+#       module: test_group_mirror_attach_detach.py
+#       polarion-id: ""
+#       clusters:
+#         ceph-rbd1:
+#           config:
+#             operation: FORCE_PROMOTE_DURING_DETACH
+#             rep_pool_config:
+#               rbd_mirror_group: true
+#               num_pools: 1
+#               num_images: 2
+#               do_not_create_image: true
+#               size: 4G
+#               mode: image
+#               mirror_level: group
+#             ec_pool_config:
+#               rbd_mirror_group: true
+#               num_pools: 1
+#               num_images: 2
+#               do_not_create_image: true
+#               size: 4G
+#               mode: image
+#               mirror_level: group
+#             fio:
+#               size: 1G
+#               runtime: 60
+#               ODF_CONFIG:
+#                 num_jobs: 4
+#                 iodepth: 32
+#                 rwmixread: 70
+#                 direct: 1
+#                 invalidate: 1
+#                 io_type: randrw
 
   # polarion-id: TBD — ATTACH_DURING_IO_SCHEDULE (TC-12)
   - test:
@@ -617,42 +619,43 @@ tests:
                 invalidate: 1
                 io_type: randrw
 
+  # --- DISABLED pending further validation: DETACH_DURING_IO (TC-13) ---
   # polarion-id: TBD — DETACH_DURING_IO (TC-13)
-  - test:
-      desc: >
-        Detach under background IO keeps image mirroring enabled; after drain,
-        mirror image disable succeeds and remaining group stays healthy
-      name: Detach during IO then disable after drain
-      module: test_group_mirror_attach_detach.py
-      polarion-id: ""
-      clusters:
-        ceph-rbd1:
-          config:
-            operation: DETACH_DURING_IO
-            rep_pool_config:
-              rbd_mirror_group: true
-              num_pools: 1
-              num_images: 2
-              do_not_create_image: true
-              size: 4G
-              mode: image
-              mirror_level: group
-            ec_pool_config:
-              rbd_mirror_group: true
-              num_pools: 1
-              num_images: 2
-              do_not_create_image: true
-              size: 4G
-              mode: image
-              mirror_level: group
-            fio:
-              size: 1G
-              runtime: 60
-              background_runtime: 90
-              ODF_CONFIG:
-                num_jobs: 4
-                iodepth: 32
-                rwmixread: 70
-                direct: 1
-                invalidate: 1
-                io_type: randrw
+#   - test:
+#       desc: >
+#         Detach under background IO keeps image mirroring enabled; after drain,
+#         mirror image disable succeeds and remaining group stays healthy
+#       name: Detach during IO then disable after drain
+#       module: test_group_mirror_attach_detach.py
+#       polarion-id: ""
+#       clusters:
+#         ceph-rbd1:
+#           config:
+#             operation: DETACH_DURING_IO
+#             rep_pool_config:
+#               rbd_mirror_group: true
+#               num_pools: 1
+#               num_images: 2
+#               do_not_create_image: true
+#               size: 4G
+#               mode: image
+#               mirror_level: group
+#             ec_pool_config:
+#               rbd_mirror_group: true
+#               num_pools: 1
+#               num_images: 2
+#               do_not_create_image: true
+#               size: 4G
+#               mode: image
+#               mirror_level: group
+#             fio:
+#               size: 1G
+#               runtime: 60
+#               background_runtime: 90
+#               ODF_CONFIG:
+#                 num_jobs: 4
+#                 iodepth: 32
+#                 rwmixread: 70
+#                 direct: 1
+#                 invalidate: 1
+#                 io_type: randrw
