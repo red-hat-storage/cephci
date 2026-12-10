@@ -34,7 +34,6 @@ def run(ceph_cluster, **kw):
         raise ValueError("config.case is required")
 
     admin = CephAdmin(cluster=ceph_cluster, **cfg)
-    installer = ceph_cluster.get_nodes(role="installer")[0]
     clients = ceph_cluster.get_nodes(role="client")
     if not clients:
         clients = [get_node_by_id(ceph_cluster, cfg["client"])]
@@ -157,10 +156,14 @@ def run(ceph_cluster, **kw):
         if isinstance(clusters, list) and clusters and isinstance(clusters[0], str):
             names = clusters
         else:
-            names = [c if isinstance(c, str) else c.get("cluster_id", c) for c in clusters]
+            names = [
+                c if isinstance(c, str) else c.get("cluster_id", c) for c in clusters
+            ]
         for i in range(1, 7):
             cid = f"nfsc{i}"
-            assert cid in names or any(cid in str(n) for n in names), f"missing NFS cluster {cid}"
+            assert cid in names or any(
+                cid in str(n) for n in names
+            ), f"missing NFS cluster {cid}"
             info = ceph_json("nfs", "cluster", "info", cid)
             backends = (info.get(cid) or info).get("backend") or []
             assert len(backends) >= 1, f"{cid} has no backends"
@@ -234,7 +237,7 @@ def run(ceph_cluster, **kw):
             client_run(
                 f"printf %s {shlex.quote(marker)} > {shlex.quote(mnt_a + '/peer.txt')}"
             )
-            client_run(f"sync; sleep 1")
+            client_run("sync; sleep 1")
             ha = sha256_file(f"{mnt_a}/peer.txt")
             hb = sha256_file(f"{mnt_b}/peer.txt")
             assert ha == hb, f"peer checksum mismatch {ha} vs {hb}"
@@ -284,7 +287,9 @@ def run(ceph_cluster, **kw):
             # clone still usable
             client_run(f"test -f {shlex.quote(c_mnt + '/data.bin')}")
             cdig = sha256_file(f"{c_mnt}/data.bin")
-            assert cdig == digest, f"clone data corrupted after parent snap rm: {cdig}!={digest}"
+            assert (
+                cdig == digest
+            ), f"clone data corrupted after parent snap rm: {cdig}!={digest}"
             health = ceph("health", "detail")
             LOG.info("Case 13: parent snap deleted under clone I/O; health snippet ok")
             LOG.debug("%s", health[:500])
@@ -368,7 +373,9 @@ def run(ceph_cluster, **kw):
         if not cfg.get("byok_enabled"):
             LOG.info("Case 15: SKIPPED (byok_enabled not set / no GKLM)")
             return 0
-        raise NotImplementedError("Case 15 BYOK path not implemented in this module yet")
+        raise NotImplementedError(
+            "Case 15 BYOK path not implemented in this module yet"
+        )
 
     # ----- Bug pack (assert correct product behavior; abort-on-fail:false in suite) -----
     def bug_clone_acl():
@@ -473,11 +480,15 @@ def run(ceph_cluster, **kw):
         try:
             export_create(pseudo, path)
             mount_export(pseudo, mnt)
-            client_run(f"mkdir -p {shlex.quote(mnt + '/d')} && echo HI > {shlex.quote(mnt + '/d/f')}")
+            client_run(
+                f"mkdir -p {shlex.quote(mnt + '/d')} && echo HI > {shlex.quote(mnt + '/d/f')}"
+            )
             ceph("fs", "subvolume", "snapshot", "create", fs, sv, snap)
             time.sleep(2)
             before = client_run(f"ls {shlex.quote(mnt + '/.snap')}")
-            assert any("stale1" in x for x in before.split()), f"snap not listed: {before}"
+            assert any(
+                "stale1" in x for x in before.split()
+            ), f"snap not listed: {before}"
             ceph("fs", "subvolume", "snapshot", "rm", fs, sv, snap)
             time.sleep(int(cfg.get("stale_window", 15)))
             after = client_run(f"ls {shlex.quote(mnt + '/.snap')}", check=False)
@@ -581,7 +592,9 @@ def run(ceph_cluster, **kw):
                 f"cat {shlex.quote(kern + '/.snap/' + sname + '/x.txt')}",
                 check=False,
             )
-            assert "STILL" in baseline, f"kernel baseline snap read failed: {baseline!r}"
+            assert (
+                "STILL" in baseline
+            ), f"kernel baseline snap read failed: {baseline!r}"
             LOG.info("kernel: primed snap read via %s -> STILL", sname)
 
             fuse_ok = try_mount_fuse(fuse)
@@ -651,7 +664,9 @@ def run(ceph_cluster, **kw):
             time.sleep(2)
 
             # Same NFS mount — no remount. Probe old name and current listing.
-            snaps2 = client_run(f"ls {shlex.quote(mnt + '/.snap')}", check=False).split()
+            snaps2 = client_run(
+                f"ls {shlex.quote(mnt + '/.snap')}", check=False
+            ).split()
             bodies = {}
             # Old cached/path name first (lab: wrong gen often on existing FH/name).
             bodies[sname_old] = client_run(
@@ -680,7 +695,9 @@ def run(ceph_cluster, **kw):
                 raise AssertionError(
                     f"could not read GEN-B from recreated snap; bodies={bodies!r}"
                 )
-            LOG.info("bug_nfs_snap_wrong_gen: saw GEN-B on existing mount; bodies=%s", bodies)
+            LOG.info(
+                "bug_nfs_snap_wrong_gen: saw GEN-B on existing mount; bodies=%s", bodies
+            )
         finally:
             umount(mnt)
             export_rm(pseudo)
