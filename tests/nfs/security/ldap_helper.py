@@ -129,8 +129,60 @@ class LDAPSetup:
         )
         self.node.exec_command(sudo=True, cmd="firewall-cmd --reload", check_ec=False)
 
-        log.info("Waiting for LDAP server to initialize...")
-        time.sleep(15)
+        # LDAP server (container) needs a moment before it accepts binds; a
+        # fixed sleep races on slower nodes (CI repros: ldap_sasl_bind
+        # "Can't contact LDAP server (-1)" in umbrella-reg #5/#7/#8; the
+        # 120s poll still exhausted on #11 and main died at sleep(15) on
+        # #14). Poll the SAME bind path ldapadd uses — an in-container
+        # ldapwhoami with the real admin DN/password — bounded at 300s,
+        # with podman logs on failure at ERROR level so --log-level ERROR
+        # runs surface it.
+        probe = (
+            "podman exec {container} ldapwhoami -x "
+            "-D 'cn=admin,{base_dn}' -w '{password}'"
+        ).format(
+            container=self.ldap_container_name,
+            base_dn=self.ldap_base_dn,
+            password=self.ldap_admin_pass,
+        )
+        deadline = time.time() + 300
+        ready = False
+        while time.time() < deadline:
+            _, _, rc, _ = self.node.exec_command(
+                sudo=True, cmd=probe, check_ec=False, verbose=True
+            )
+            if rc == 0:
+                ready = True
+                break
+            # fail fast if the container itself died (image pull failure etc.)
+            _, _, state_rc, _ = self.node.exec_command(
+                sudo=True,
+                cmd=(
+                    "podman inspect -f '{{{{.State.Running}}}}' "
+                    "{}".format(self.ldap_container_name)
+                ),
+                check_ec=False,
+                verbose=True,
+            )
+            if state_rc != 0:
+                break
+            time.sleep(5)
+        if not ready:
+            log.error(
+                "LDAP server did not answer binds on %s within 300s; "
+                "container state + logs follow",
+                self.node.hostname,
+            )
+            self.node.exec_command(
+                sudo=True,
+                cmd="podman ps -a --filter name={}".format(self.ldap_container_name),
+                check_ec=False,
+            )
+            self.node.exec_command(
+                sudo=True,
+                cmd="podman logs --tail 50 {}".format(self.ldap_container_name),
+                check_ec=False,
+            )
         self.restore_test_users()
 
     def _users_ldif_content(self):

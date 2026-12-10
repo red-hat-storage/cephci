@@ -730,8 +730,6 @@ def setup_nfs_cluster(
         sudo=True, cmd="cephadm shell -- rpm -qa | grep nfs"
     )
     log.info("nfs info: %s", version_info)
-    Ceph(clients[0]).mgr.module.enable(module="nfs", force=True)
-    sleep(3)
 
     nfs_nodes = ceph_cluster.get_nodes("nfs")
 
@@ -760,7 +758,34 @@ def setup_nfs_cluster(
 
     create_kwargs = {"nfs_version": nfs_version}
 
-    Ceph(clients[0]).nfs.cluster.create(
+    # umbrella-reg #14: clients provisioned by the 10.0-features suite carry
+    # no host `ceph` binary, so a raw `ceph nfs cluster create` on the client
+    # dies with exit 127. Prefer a client that has the binary; otherwise pass
+    # `cephadm shell --` as the Ceph() base_cmd so every CLI this helper
+    # issues runs through the container (same pattern as
+    # test_nfs_log_to_file._ceph_prefix).
+    _cli_client = None
+    _base_cmd = ""
+    for _c in clients:
+        _c.exec_command(sudo=True, cmd="command -v ceph", check_ec=False)
+        if getattr(_c, "exit_status", 1) == 0:
+            _cli_client = _c
+            break
+    if _cli_client is None:
+        _cli_client = clients[0]
+        _base_cmd = "cephadm shell --"
+        log.info(
+            "No host ceph CLI on any client; issuing ceph commands via "
+            "cephadm shell on %s",
+            _cli_client.hostname,
+        )
+
+    _ceph_api = Ceph(_cli_client, base_cmd=_base_cmd)
+
+    _ceph_api.mgr.module.enable(module="nfs", force=True)
+    sleep(3)
+
+    _ceph_api.nfs.cluster.create(
         name=nfs_name,
         nfs_server=nfs_server,
         ha=ha,
