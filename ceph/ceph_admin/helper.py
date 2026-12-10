@@ -968,7 +968,12 @@ class GenerateServiceSpec:
             method = self._get_render_method(spec["service_type"])
             if not method:
                 raise UnknownSpecFound(f"unknown spec found - {spec}")
-            spec_content += method(spec=spec)
+            rendered = method(spec=spec)
+            # Jinja drops the template's final newline. Without one here the
+            # next document's "---" is glued on (osd "all: True---" crash).
+            if rendered and not rendered.endswith("\n"):
+                rendered += "\n"
+            spec_content += rendered
 
         LOG.info(f"Spec yaml file content:\n{spec_content}")
         # Create spec yaml file
