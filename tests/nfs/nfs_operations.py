@@ -1309,9 +1309,40 @@ def _get_client_specific_mount_versions(versions, clients):
     return version_dict
 
 
-def perform_failover(nfs_nodes, failover_node, vip):
-    # Trigger reboot on the failover node
-    th = Thread(target=reboot_node, args=(failover_node,))
+def perform_failover(
+    nfs_nodes, failover_node, vip, method="reboot", power_on_after=False
+):
+    """Fail over NFS VIP away from ``failover_node``.
+
+    Args:
+        nfs_nodes: NFS placement nodes used to locate the VIP after failover.
+        failover_node: Node that currently holds the VIP.
+        vip: Virtual IP (with optional ``/prefix``).
+        method: ``reboot`` (default, historic behaviour) or ``poweroff``
+            (``vm_node.shutdown`` — OpenStack / IBM / OCP-Virt ``virtctl stop``).
+        power_on_after: When ``method=poweroff``, power the node back on after
+            the VIP has moved (needed for failback / colocation checks).
+    """
+    method = (method or "reboot").lower()
+    if method not in ("reboot", "poweroff"):
+        raise OperationFailedError(
+            f"Unsupported failover method {method!r}; use 'reboot' or 'poweroff'"
+        )
+
+    if method == "poweroff":
+        vm_node = getattr(failover_node, "vm_node", None)
+        if vm_node is None or not hasattr(vm_node, "shutdown"):
+            raise OperationFailedError(
+                f"poweroff failover requires vm_node.shutdown on "
+                f"{getattr(failover_node, 'hostname', failover_node)}"
+            )
+        log.info(
+            "Powering off %s for VIP failover (vm_node.shutdown)",
+            failover_node.hostname,
+        )
+        th = Thread(target=vm_node.shutdown, kwargs={"wait": True})
+    else:
+        th = Thread(target=reboot_node, args=(failover_node,))
     th.start()
 
     # Validate any of the other nodes has got the VIP
@@ -1337,8 +1368,21 @@ def perform_failover(nfs_nodes, failover_node, vip):
         raise OperationFailedError(
             "The failover process failed and vip is not assigned to the available nodes"
         )
-    # Wait for the node to complete reboot
+    # Wait for the node to complete reboot / power-off
     th.join()
+
+    if method == "poweroff" and power_on_after:
+        vm_node = failover_node.vm_node
+        log.info("Powering on %s after VIP failover", failover_node.hostname)
+        vm_node.power_on()
+        try:
+            failover_node.reconnect()
+        except Exception as exc:
+            log.warning(
+                "reconnect after power_on on %s: %s",
+                failover_node.hostname,
+                exc,
+            )
 
 
 def Enable_nfs_coredump(nfs_nodes, conf_file="/etc/systemd/coredump.conf"):
@@ -2847,6 +2891,14 @@ def nfs_log_parser(client, nfs_node, nfs_name, expect_list=None, expect_quiet=Fa
                 ]
 
                 log.info("\n\nNFS containers logs on {0}\n".format(node.hostname))
+                for idx, blob in enumerate(container_logs):
+                    cid = nfs_containers[idx] if idx < len(nfs_containers) else "?"
+                    log.info(
+                        "--- podman logs %s on %s ---\n%s",
+                        cid,
+                        node.hostname,
+                        blob or "(empty)",
+                    )
 
                 log.info(Ceph(client).version())
                 log.info("\n Ceph Health :\n {0}".format(Ceph(client).status()))

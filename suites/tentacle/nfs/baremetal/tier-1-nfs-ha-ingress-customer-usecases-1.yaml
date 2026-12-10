@@ -1,0 +1,319 @@
+#===============================================================================================
+# NFS HA ingress customer usecases (IBMCEPH HA bugs)
+#-----------------------------------------------------------------------------------------------
+# Note: Baremetal / HA VIP required — update vip/vips for the lab under test.
+#
+# Failover: default failover_method=poweroff uses node.vm_node.shutdown/power_on
+# (OpenStack/IBM stop, or OCP-Virt equivalent of `virtctl stop/start <vm>`).
+# Set failover_method: reboot to restore historic soft-reboot behaviour.
+# Exception: IBMCEPH-21920 ALWAYS uses `ceph orch host maintenance enter/exit`
+# (do not set/override failover_method for that case).
+#
+# Topology (minimal for these workflows):
+#   node1: installer / mon / mgr / osd
+#   node2-node3: nfs (+ mon/osd/mds)
+#   node4: client
+#
+# Related suites (partial overlap only):
+#   - suites/tentacle/nfs/baremetal/tier1-nfs-ganesha-ha.yaml
+#   - suites/tentacle/nfs/baremetal/tier1-nfs-multi-active-ha.yaml
+#   - suites/tentacle/nfs/baremetal/tier1-nfs-ganesha-phase2.yaml
+#
+# Asserts the *expected fixed* behaviour for each JIRA below.
+#===============================================================================================
+tests:
+  - test:
+      abort-on-fail: true
+      desc: Install software pre-requisites for cluster deployment.
+      module: install_prereq.py
+      name: setup pre-requisites
+
+  - test:
+      abort-on-fail: true
+      config:
+        steps:
+          - config:
+              command: bootstrap
+              service: cephadm
+              args:
+                mon-ip: node1
+          - config:
+              command: add_hosts
+              service: host
+              args:
+                attach_ip_address: true
+                labels: apply-all-labels
+          - config:
+              command: apply
+              service: osd
+              args:
+                all-available-devices: true
+          - config:
+              command: apply
+              service: rgw
+              pos_args:
+                - rgw.1
+              args:
+                placement:
+                  label: rgw
+          - config:
+              args:
+                - "ceph fs volume create cephfs"
+              command: shell
+          - config:
+              args:
+                placement:
+                  label: mds
+              base_cmd_args:
+                verbose: true
+              command: apply
+              pos_args:
+                - cephfs
+              service: mds
+          - config:
+              args:
+                - "ceph osd pool create rbd"
+              command: shell
+          - config:
+              args:
+                - "rbd pool init rbd"
+              command: shell
+      desc: bootstrap and deploy services.
+      destroy-cluster: false
+      polarion-id: CEPH-83573713
+      module: test_cephadm.py
+      name: Deploy cluster using cephadm
+
+  - test:
+      abort-on-fail: true
+      config:
+        command: add
+        id: client.1
+        node: node4
+        install_packages:
+          - ceph-common
+          - ceph-fuse
+        copy_admin_keyring: true
+      desc: Configure the RGW,RBD client system
+      destroy-cluster: false
+      module: test_client.py
+      name: configure client
+
+  - test:
+      abort-on-fail: true
+      config:
+        command: add
+        id: client.2
+        node: node5
+        install_packages:
+          - ceph-common
+          - ceph-fuse
+        copy_admin_keyring: true
+      desc: Configure the RGW,RBD client system
+      destroy-cluster: false
+      module: test_client.py
+      name: configure client
+
+  - test:
+      abort-on-fail: true
+      config:
+        command: add
+        id: client.3
+        node: node6
+        install_packages:
+          - ceph-common
+          - ceph-fuse
+        copy_admin_keyring: true
+      desc: Configure the RGW,RBD client system
+      destroy-cluster: false
+      module: test_client.py
+      name: configure client
+
+  - test:
+      abort-on-fail: true
+      config:
+        command: add
+        id: client.4
+        node: node7
+        install_packages:
+          - ceph-common
+          - ceph-fuse
+        copy_admin_keyring: true
+      desc: Configure the RGW,RBD client system
+      destroy-cluster: false
+      module: test_client.py
+      name: configure client
+
+  - test:
+      name: IBMCEPH-21894 NFS virtual_ip CIDR validation
+      desc: NFS spec virtual_ip with CIDR must not crash deploy with host-bits ValueError
+      module: ha.test_nfs_ha_ingress_regressions.py
+      comments: IBMCEPH-21894
+      abort-on-fail: false
+      config:
+        workflow: vip_cidr_on_nfs_spec
+        servers: 2
+        clients: 1
+        vip: 192.168.14.1/20
+
+  - test:
+      name: IBMCEPH-21899 haproxy-standard fresh deploy
+      desc: Fresh haproxy-standard deploy must allow VIP mount and write
+      module: ha.test_nfs_ha_ingress_regressions.py
+      comments: IBMCEPH-21899
+      abort-on-fail: false
+      config:
+        workflow: haproxy_standard_fresh_deploy
+        servers: 2
+        clients: 1
+        vip: 192.168.14.1/20
+
+  - test:
+      name: IBMCEPH-21902 second cluster monitoring port
+      desc: Two NFS HA clusters on same hosts must not crash on monitoring port 9587
+      module: ha.test_nfs_ha_ingress_regressions.py
+      comments: IBMCEPH-21902
+      abort-on-fail: false
+      config:
+        workflow: monitoring_port_second_cluster
+        servers: 2
+        clients: 1
+        vips:
+          - 192.168.14.1
+          - 192.168.14.2
+
+  - test:
+      name: IBMCEPH-21905 ingress without NFS placement count
+      desc: Ingress apply must not crash orch with max() empty sequence
+      module: ha.test_nfs_ha_ingress_regressions.py
+      comments: IBMCEPH-21905
+      abort-on-fail: false
+      config:
+        workflow: ingress_without_nfs_count
+        servers: 2
+        clients: 1
+        vip: 192.168.14.1
+
+  - test:
+      name: IBMCEPH-21908 NFS port change RADOS config
+      desc: After NFS port change, replacement Ganesha must stay running
+      module: ha.test_nfs_ha_ingress_regressions.py
+      comments: IBMCEPH-21908
+      abort-on-fail: false
+      config:
+        workflow: nfs_port_change_rados_config
+        servers: 2
+        clients: 1
+        vip: 192.168.14.1
+
+  - test:
+      name: IBMCEPH-21909 ingress VIP change
+      desc: Re-applying ingress virtual_ip must move the live VIP
+      module: ha.test_nfs_ha_ingress_regressions.py
+      comments: IBMCEPH-21909
+      abort-on-fail: false
+      config:
+        workflow: ingress_vip_change
+        servers: 2
+        clients: 1
+        vips:
+          - 192.168.14.1
+          - 192.168.14.2
+
+  - test:
+      name: IBMCEPH-21912 haproxy protocol mismatch
+      desc: Mismatched enable_haproxy_protocol between NFS and ingress
+      module: ha.test_nfs_ha_ingress_regressions.py
+      comments: IBMCEPH-21912
+      abort-on-fail: false
+      config:
+        workflow: haproxy_protocol_mismatch
+        servers: 2
+        clients: 1
+        vip: 192.168.14.1/20
+        frontend_port: 2056
+        backend_port: 2055
+        monitor_port: 9056
+
+  - test:
+      name: IBMCEPH-21920 keepalive-only host maintenance
+      desc: Use host maintenance enter (not poweroff/reboot) to fail over keepalive-only NFS
+      module: ha.test_nfs_ha_ingress_regressions.py
+      comments: IBMCEPH-21920 — failover via ceph orch host maintenance enter only
+      abort-on-fail: false
+      config:
+        workflow: keepalive_host_maintenance
+        # Do NOT set failover_method here; this case requires host maintenance enter.
+        servers: 2
+        clients: 1
+        vip: 192.168.14.1/20
+        port: 2052
+
+  - test:
+      name: IBMCEPH-21929 NFSv4.0 Minor_Versions
+      desc: NFSv4.0 mount must succeed against HA keepalive-only export
+      module: ha.test_nfs_ha_ingress_regressions.py
+      comments: IBMCEPH-21929
+      abort-on-fail: false
+      config:
+        workflow: nfsv40_minor_versions
+        servers: 2
+        clients: 1
+        vip: 192.168.14.1/20
+        port: 2052
+
+  - test:
+      name: IBMCEPH-21933 client-addr validation
+      desc: export create --client-addr must reject non-address strings
+      module: ha.test_nfs_ha_ingress_regressions.py
+      comments: IBMCEPH-21933
+      abort-on-fail: false
+      config:
+        workflow: client_addr_validation
+        servers: 2
+        clients: 1
+        vip: 192.168.14.1/20
+
+  - test:
+      name: IBMCEPH-21818 haproxy-protocol failover IO
+      desc: haproxy-protocol HA export with --client-addr; after VIP failover, VIP/ingress/NFS on survivor and IO on existing mount
+      module: ha.test_nfs_ha_ingress_regressions.py
+      comments: IBMCEPH-21818
+      abort-on-fail: false
+      config:
+        workflow: haproxy_protocol_failover_io
+        failover_method: poweroff
+        servers: 2
+        clients: 1
+        vip: 192.168.14.1/20
+        frontend_port: 2050
+        backend_port: 12049
+        monitor_port: 9050
+
+  - test:
+      name: IBMCEPH-21882 keepalive-only NFS redeploy
+      desc: keepalive-only active host power-off must redeploy NFS on a surviving host
+      module: ha.test_nfs_ha_ingress_regressions.py
+      comments: IBMCEPH-21882
+      abort-on-fail: false
+      config:
+        workflow: keepalive_only_redeploy
+        failover_method: poweroff
+        servers: 2
+        clients: 1
+        vip: 192.168.14.1/20
+        port: 2049
+
+  - test:
+      name: IBMCEPH-21952 keepalive failback colocation
+      desc: After keepalive-only failover/failback, nfs and keepalived stay colocated
+      module: ha.test_nfs_ha_ingress_regressions.py
+      comments: IBMCEPH-21952
+      abort-on-fail: false
+      config:
+        workflow: keepalive_failback_colocation
+        failover_method: poweroff
+        servers: 2
+        clients: 1
+        vip: 192.168.14.1/20
+        port: 2049
