@@ -4,6 +4,10 @@ Validate offline tools fault injection.
 Covers plan TC-3.1..3.4: SIGINT one-of-N, MGR restart, cli_api disable,
 mid-scan pool unavailability (no false mgr 100%).
 
+Known issue IBMCEPH-23037: a mid-scan data-pool loss can still publish a
+successful Completed / 100% mgr progress event (TC-3.4,
+_tc_pool_unavailable_no_false_100). Keep enabled to verify the product fix.
+
 Polarion: CEPH-83633206
 """
 
@@ -96,6 +100,8 @@ def _tc_cli_api_disable(client, recovery, common, fs_name):
     return None
 
 
+# Known issue IBMCEPH-23037: a mid-scan data-pool loss can still publish a
+# successful Completed / 100% mgr progress event. This check verifies the fix.
 def _tc_pool_unavailable_no_false_100(client, recovery, common, fs_name, data_pool):
     """Fault path: pool gone mid-scan must not publish false mgr 100%."""
     progress_utils.clear_progress_events(client)
