@@ -526,6 +526,137 @@ tests:
         churn_buckets: 500
         churn_secs: 600
 
+  # ---- tracker-triage derived scenarios (T1-T11; second backlog from ----
+  # ---- the 2026-12-09 triage package — see ------------------------------
+  # ---- tests/rgw/test_rgw_scale_triage_scenarios.py and the rgw-harden --
+  # ---- scale_gap_analysis.md). Multi-frontend races, natural copy -------
+  # ---- windows and 2xx-durability censuses; T10 runs as the destructive -
+  # ---- last row after the background-IO stop; T11 is opt-in (below). ----
+  - test:
+      name: T1 raced PutBucketPolicy retry vs BlockPublicPolicy
+      desc: >
+        Withheld-body PutBucketPolicy racing a concurrent
+        PutBucketPublicAccessBlock across front doors: the retried lambda
+        must re-check is_public (suspect: guard-once before
+        retry_raced_bucket_write, rgw_op.cc:9459 — 83806 pattern).
+      module: test_rgw_scale_triage_scenarios.py
+      config:
+        <<: *rgw_scale_run
+        scenarios: [T1]
+        t1_hold_secs: 8
+
+  - test:
+      name: T2 noncurrent rewrite census + encrypted multipart rewrite
+      desc: >
+        object rewrite of every noncurrent sample must not promote it
+        (IsLatest/current census; suspect 83556 olh_epoch=0) and an SSE-C
+        multipart object must stay byte-identical across object rewrite
+        (suspect 83173: rewrite_obj misses fixup_manifest_to_parts_len).
+      module: test_rgw_scale_triage_scenarios.py
+      config:
+        <<: *rgw_scale_run
+        scenarios: [T2]
+        t2_keys: 10
+
+  - test:
+      name: T3 post-commit set_olh failure census
+      desc: >
+        rgw_debug_inject_set_olh_err on one pinned daemon plus 48 MiB PUTs:
+        no listed-but-unreadable versions, no acked-but-missing writes
+        (suspect 83295 family: committed tails deleted behind a live index
+        entry).
+      module: test_rgw_scale_triage_scenarios.py
+      config:
+        <<: *rgw_scale_run
+        scenarios: [T3]
+        t3_objects: 8
+        t3_obj_mb: 48
+
+  - test:
+      name: T4 UploadPartCopy no-blend under source churn
+      desc: >
+        Parts copied from a source overwritten A/B across front doors must
+        hash to exactly A or B (suspect 83781: per-chunk re-resolution with
+        no read condition); deterministic x-amz-copy-source-if-match
+        sub-case included.
+      module: test_rgw_scale_triage_scenarios.py
+      config:
+        <<: *rgw_scale_run
+        scenarios: [T4]
+        t4_src_mb: 512
+        t4_parts: 3
+        t4_churn_sleep: 3
+
+  - test:
+      name: T5 append durability across an internal rewrite
+      desc: >
+        A ~40s streamed append while radosgw-admin object rewrite commits
+        mid-stream: any 2xx must mean original+appended bytes (suspect
+        83523: AppendObjectProcessor caches the head tag for the whole
+        body stream).
+      module: test_rgw_scale_triage_scenarios.py
+      config:
+        <<: *rgw_scale_run
+        scenarios: [T5]
+        t5_rounds: 2
+        t5_base_mb: 16
+        t5_append_mb: 256
+        t5_rewrite_at_secs: 12
+
+  - test:
+      name: T6 conditional DELETE vs unconditional PUT cross-front-door soak
+      desc: >
+        Soak rounds of (PUT v1 | conditional DELETE If-Match + PUT v2 on
+        another front door) with a 2xx-durability census: zero
+        acked-but-missing states (suspect 83210 at ~0.1%/round
+        single-frontend; multi-frontend widens the window).
+      module: test_rgw_scale_triage_scenarios.py
+      config:
+        <<: *rgw_scale_run
+        scenarios: [T6]
+        t6_rounds: 1500
+        t6_workers: 8
+
+  - test:
+      name: T7 bucket rename under config-write churn
+      desc: >
+        Continuous PutBucketTagging through the old name while
+        `bucket link --bucket-new-name` renames each bucket: every
+        acknowledged write must survive the rename (suspect 83780: the old
+        instance is removed with a zero read-version tracker).
+      module: test_rgw_scale_triage_scenarios.py
+      config:
+        <<: *rgw_scale_run
+        scenarios: [T7]
+        t7_buckets: 8
+        t7_rate_hz: 4
+
+  - test:
+      name: T8 XML amplification bounded-DOM inventory
+      desc: >
+        Deep/wide/attrs hostile XML under the 1 MiB param cap against one
+        direct rgw daemon: bounded RSS and latency, no 5xx, daemon alive
+        (suspect 84128; deliberately not pushed to allocator abort on the
+        live estate).
+      module: test_rgw_scale_triage_scenarios.py
+      config:
+        <<: *rgw_scale_run
+        scenarios: [T8]
+
+  - test:
+      name: T9 lifecycle transition window at natural width
+      desc: >
+        NoncurrentVersionTransition of 256 MiB versions to a local GLACIER
+        class while suspended-write / versionId=null-delete / plain-PUT
+        churn runs across front doors, no injected delay: lost-update,
+        resurrection and acked-loss censuses (suspects 83366/83294/83523).
+      module: test_rgw_scale_triage_scenarios.py
+      config:
+        <<: *rgw_scale_run
+        scenarios: [T9]
+        t9_obj_mb: 256
+        lc_debug_interval: 10
+
   # ---- zone-level campaign cases -----------------------------------------
   - test:
       name: TC-ZD zone RGW outage vs cross-zone writes
@@ -570,3 +701,32 @@ tests:
         action: stop
         zones: [zone-1, zone-2, zone-3]
         stop_timeout: 300
+
+  # T10 MUST stay after the background-IO stop: a build carrying the 83756
+  # defect segfaults every `radosgw-admin gc process` pass over the poisoned
+  # shard (admin process only — the 60 daemons are not crash-looped), and a
+  # wedged GC during live IO would conflate the campaign's own space
+  # accounting with the scenario's wedge evidence.
+  - test:
+      name: T10 GC poisoned-shard wedge blast radius (destructive, last)
+      desc: >
+        Fabricate the empty-pool GC queue entry into a gc.<N> shard,
+        prove visibility, and observe the wedge: baseline drain ok, then
+        crash-per-pass under the poison, then full recovery after the
+        poison is removed (suspect 83756: last_pool empty-string sentinel,
+        rgw_gc.cc:654/678).
+      module: test_rgw_scale_triage_scenarios.py
+      destroy-cluster: false
+      config:
+        <<: *rgw_scale_run
+        scenarios: [T10]
+        t10_benign: 100
+
+  # T11 (cloud-restore of an epoch-0 version: 83556-on-restore promotion +
+  # 84052 ETag retention) is OPT-IN and not listed as a row: it provisions
+  # a self-referential cloud-s3 tier (CLOUDTIER storage class backed by the
+  # estate's own front door) and commits a period change. Enable with:
+  #     scenarios: [T11]
+  #     cloud_restore_enabled: true
+  #     cloud_endpoint: http://<zone-3 haproxy>:5000   # optional override
+  # once the campaign consents to the tier/period churn.
