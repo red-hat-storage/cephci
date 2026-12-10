@@ -16,12 +16,14 @@ import requests
 import yaml
 from looseversion import LooseVersion
 
-from ceph.parallel import parallel
+from ceph.parallel import parallel, parallel_for_nodes
 from cli.ceph.ceph import Ceph as CephCli
 from cli.utilities.ssh_keys import (
     CEPH_USER,
+    build_append_cmds,
     build_authorize_key_cmds,
     build_user_setup_cmds,
+    pack_exec_cmds,
 )
 from utility import lvm_utils
 from utility.log import Log
@@ -202,50 +204,72 @@ class Ceph(object):
                 node.configure_firewall()
                 node.open_firewall_port(port=ports, protocol="tcp")
 
-    def setup_ssh_keys(self):
+    def setup_ssh_keys(self, config=None):
         """
         Generate and distribute ssh keys within cluster
+
+        Both phases fan out over the worker pool: the per-node key
+        generation and the distribution used to run as serial loops, which
+        on large fleets dominated the setup wall-clock (minutes per phase).
+
+        Args:
+            config (Dict): optional test config carrying the fan-out pacing
+                knobs accepted by parallel_for_nodes (parallel_spawn_interval,
+                parallel_max_worker). When None, the pool runs unpaced with
+                the default worker count.
         """
-        keys = ""
-        hosts = ""
+        nodes = self.get_nodes()
         hostkeycheck = (
             "Host *\n\tStrictHostKeyChecking no\n\tServerAliveInterval 2400\n"
         )
-        for ceph in self.get_nodes():
-            ceph.generate_id_rsa()
-            keys = keys + ceph.id_rsa_pub
+
+        # Phase 1: generate the per-node key pairs and normalize hostnames.
+        # The nodes are independent and nothing is distributed until all
+        # keys exist, so this is a pure barrier between the two phases.
+        parallel_for_nodes(nodes, lambda node: node.generate_id_rsa(), config)
+
+        keys = ""
+        hosts = ""
+        for node in nodes:
+            keys = keys + node.id_rsa_pub
             # Add IPv4 and IPv6 to /etc/hosts when available (one line per address)
             hosts = hosts + (
-                ceph.ipv4_address + "\t" + ceph.hostname + "\t" + ceph.shortname + "\n"
+                node.ipv4_address + "\t" + node.hostname + "\t" + node.shortname + "\n"
             )
-            if getattr(ceph, "ipv6_address", None):
+            if getattr(node, "ipv6_address", None):
                 hosts = hosts + (
-                    ceph.ipv6_address
+                    node.ipv6_address
                     + "\t"
-                    + ceph.hostname
+                    + node.hostname
                     + "\t"
-                    + ceph.shortname
+                    + node.shortname
                     + "\n"
                 )
-        for ceph in self.get_nodes():
-            keys_file = ceph.remote_file(
-                file_name=".ssh/authorized_keys", file_mode="a"
-            )
-            hosts_file = ceph.remote_file(
-                sudo=True, file_name="/etc/hosts", file_mode="a"
-            )
-            ceph.exec_command(
-                cmd="[ -f ~/.ssh/config ] && chmod 700 ~/.ssh/config", check_ec=False
-            )
-            ssh_config = ceph.remote_file(file_name=".ssh/config", file_mode="a")
-            keys_file.write(keys)
-            hosts_file.write(hosts)
-            ssh_config.write(hostkeycheck)
-            keys_file.flush()
-            hosts_file.flush()
-            ssh_config.flush()
-            ceph.exec_command(cmd="chmod 600 ~/.ssh/authorized_keys")
-            ceph.exec_command(cmd="chmod 400 ~/.ssh/config")
+
+        # Phase 2: distribute keys/hosts/ssh-config. This used to open an
+        # SFTP session per file per node (open + write + flush round-trips)
+        # even for a few hundred bytes, which dominated the distribution on
+        # large fleets. Pushing the same bytes as bounded base64 appends
+        # turns three SFTP sessions into as few execs as the payload allows
+        # (one user- and one root-side exec for ordinary clusters).
+        user_cmds = pack_exec_cmds(
+            [
+                # Make an existing config appendable again; absent is fine.
+                "[ -f ~/.ssh/config ] && chmod 700 ~/.ssh/config || true",
+                *build_append_cmds("~/.ssh/authorized_keys", keys),
+                *build_append_cmds("~/.ssh/config", hostkeycheck),
+                "chmod 600 ~/.ssh/authorized_keys && chmod 400 ~/.ssh/config",
+            ]
+        )
+        root_cmds = pack_exec_cmds(build_append_cmds("/etc/hosts", hosts))
+
+        def _distribute(node):
+            for cmd in user_cmds:
+                node.exec_command(cmd=cmd)
+            for cmd in root_cmds:
+                node.exec_command(sudo=True, cmd=cmd)
+
+        parallel_for_nodes(nodes, _distribute, config)
 
     def generate_ansible_inventory(
         self, device_to_add=None, mixed_lvm_confs=None, filestore=False

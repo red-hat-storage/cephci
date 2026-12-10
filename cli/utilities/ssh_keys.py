@@ -16,6 +16,15 @@ import base64
 
 CEPH_USER = "cephuser"
 
+# Decoded payload carried by a single append command. Base64 inflates it by
+# 4/3, so a 16 KiB chunk lands well under the per-packet limit of an SSH
+# exec request.
+APPEND_CHUNK_BYTES = 16 * 1024
+
+# Upper bound for the total length of one remote command string assembled by
+# pack_exec_cmds().
+MAX_EXEC_CMD_BYTES = 28 * 1024
+
 
 def key_blob(public_key):
     """Return the unique blob part of a public key line.
@@ -89,3 +98,55 @@ def build_authorize_key_cmds(public_key, home, owner=None):
     if owner:
         cmds.append(f"sudo chown -R {owner}:{owner} {home}/.ssh")
     return cmds
+
+
+def build_append_cmds(path, content, chunk_size=APPEND_CHUNK_BYTES):
+    """Return command(s) appending ``content`` to ``path`` without truncation.
+
+    The payload rides base64-encoded inside the command line so no shell
+    quoting is involved. ``exec_command`` dispatches the command string as a
+    single SSH exec request, so large payloads are split into bounded
+    chunks; concatenating every chunk's decoded output reproduces
+    ``content`` exactly. Payloads of one chunk yield a single command.
+
+    Args:
+        path (str): Remote file to append to (created when absent)
+        content (str): Text to append
+        chunk_size (int): Decoded bytes per command (default 16 KiB)
+
+    Returns: list of self-contained shell commands (list)
+    """
+    cmds = []
+    for offset in range(0, len(content), chunk_size):
+        chunk = content[offset : offset + chunk_size]
+        cmds.append(
+            f"echo '{base64.b64encode(chunk.encode()).decode()}'"
+            f" | base64 -d >> {path}"
+        )
+    return cmds
+
+
+def pack_exec_cmds(cmds, max_cmd_bytes=MAX_EXEC_CMD_BYTES):
+    """Pack command lines into the fewest sequential exec calls.
+
+    Order is preserved and only adjacent lines are merged. Each packed call
+    stays under ``max_cmd_bytes`` so the exec request remains below the SSH
+    per-packet limit even when a line on its own approaches the bound.
+
+    Args:
+        cmds (list): Shell command lines, in execution order
+        max_cmd_bytes (int): Length bound per packed call
+
+    Returns: list of packed command strings (list)
+    """
+    packed, buf = [], ""
+    for cmd in cmds:
+        candidate = cmd if not buf else f"{buf}\n{cmd}"
+        if buf and len(candidate.encode()) > max_cmd_bytes:
+            packed.append(buf)
+            buf = cmd
+        else:
+            buf = candidate
+    if buf:
+        packed.append(buf)
+    return packed

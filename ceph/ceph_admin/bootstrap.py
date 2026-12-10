@@ -242,7 +242,7 @@ class BootstrapMixin:
                     release: <ga | z1 | z1-async1>
                     mon-ip: <node-name>
         """
-        self.cluster.setup_ssh_keys()
+        self.cluster.setup_ssh_keys(config=self.config)
 
         # Initialize the build manifest object
         manifest_obj = self.config["manifest"]
