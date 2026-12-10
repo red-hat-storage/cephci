@@ -3,6 +3,7 @@
 
 import subprocess
 import sys
+from collections import Counter
 from pathlib import Path
 
 import yaml
@@ -57,21 +58,95 @@ def base_file_contents(base_revision, suite_path):
     return result.stdout
 
 
-def added_tests(base_revision):
-    """Return protected suites whose test count grew since base_revision."""
-    additions = []
-    for suite_path in PROTECTED_SUITES:
+def script_config_pairs(test):
+    """Return every script/config pair used by a test definition."""
+    pairs = []
+
+    def visit(value):
+        if isinstance(value, dict):
+            script = value.get("script-name")
+            config = value.get("config-file-name")
+            if isinstance(script, str) and isinstance(config, str):
+                pairs.append((script, config))
+            for child in value.values():
+                visit(child)
+        elif isinstance(value, list):
+            for child in value:
+                visit(child)
+
+    visit(test)
+    return tuple(sorted(set(pairs)))
+
+
+def test_fingerprints(contents, source):
+    """Return test identities based on their script and configuration files."""
+    fingerprints = Counter()
+    for test in tests_from_yaml(contents, source):
+        pairs = script_config_pairs(test)
+        if pairs:
+            fingerprints[("script-config", pairs)] += 1
+        else:
+            # Tests without both fields cannot use the move exception.
+            fingerprints[("unmatched", yaml.safe_dump(test, sort_keys=True))] += 1
+    return fingerprints
+
+
+def non_regression_suites(release):
+    """Return RGW suites that are outside the protected regression list."""
+    protected = set(PROTECTED_SUITES)
+    return tuple(
+        suite_path
+        for suite_path in sorted((Path("suites") / release / "rgw").glob("*.yaml"))
+        if suite_path not in protected
+    )
+
+
+def removed_non_regression_tests(base_revision, release):
+    """Return tests removed from RGW suites outside the protected regression list."""
+    removed = Counter()
+    for suite_path in non_regression_suites(release):
         base_contents = base_file_contents(base_revision, suite_path)
         if base_contents is None or not suite_path.is_file():
             continue
 
         current_contents = suite_path.read_text(encoding="utf-8")
-        previous_count = len(
-            tests_from_yaml(base_contents, f"{base_revision}:{suite_path}")
+        removed.update(
+            test_fingerprints(base_contents, f"{base_revision}:{suite_path}")
+            - test_fingerprints(current_contents, suite_path)
         )
-        current_count = len(tests_from_yaml(current_contents, suite_path))
-        if current_count > previous_count:
-            additions.append((suite_path, previous_count, current_count))
+    return removed
+
+
+def added_tests(base_revision):
+    """Return protected additions that are not moves from non-regression suites."""
+    additions = []
+    for release in ("tentacle", "umbrella"):
+        moved_tests = removed_non_regression_tests(base_revision, release)
+        protected_suites = (
+            suite_path
+            for suite_path in PROTECTED_SUITES
+            if suite_path.parts[1] == release
+        )
+        for suite_path in protected_suites:
+            base_contents = base_file_contents(base_revision, suite_path)
+            if base_contents is None or not suite_path.is_file():
+                continue
+
+            current_contents = suite_path.read_text(encoding="utf-8")
+            added = test_fingerprints(current_contents, suite_path) - test_fingerprints(
+                base_contents, f"{base_revision}:{suite_path}"
+            )
+            movable = Counter(
+                {
+                    fingerprint: count
+                    for fingerprint, count in moved_tests.items()
+                    if fingerprint[0] == "script-config"
+                }
+            )
+            new_tests = added - movable
+            moved_tests.subtract(added - new_tests)
+            if new_tests:
+                additions.append((suite_path, sum(new_tests.values())))
     return additions
 
 
@@ -84,8 +159,7 @@ def main():
         return
 
     print("New test cases cannot be added to protected RGW regression suites:")
-    for suite_path, previous_count, current_count in additions:
-        added_count = current_count - previous_count
+    for suite_path, added_count in additions:
         test_case_label = "test case" if added_count == 1 else "test cases"
         print(
             f"- You have added {added_count} new {test_case_label} to {suite_path}. "
