@@ -763,6 +763,7 @@ def wait_till_image_sync_percent(rbd, wait_sync_percent, **group_kw):
             + " even after 300 seconds"
         )
 
+
 # ---------------------------------------------------------------------------
 # IBM CEPH 10.0+ attach/detach helpers (additive; existing helpers unchanged)
 # ---------------------------------------------------------------------------

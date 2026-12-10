@@ -60,7 +60,6 @@ from ceph.rbd.workflows.group_mirror import (
     verify_peer_image_global_ids_unchanged,
     wait_for_group_membership,
     wait_for_idle,
-    wait_for_image_replay_idle,
     wait_for_peer_image_mirror_state,
     wait_till_image_sync_percent,
     wait_until_image_mirror_disable_allowed,
