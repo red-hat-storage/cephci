@@ -59,7 +59,13 @@ class LDAPSetup:
         test_user_2=DEFAULT_LDAP_TEST_USER_2,
         test_uid_2=10006,
         test_gid_2=10006,
-        ldap_image="docker.io/osixia/openldap:latest",
+        ldap_image=(
+            # Pinned by digest so every pull is byte-identical: osixia re-pushes
+            # tags (the 2026-11-23 re-push of :latest/2.6.15 changed the runtime
+            # contract - uid 911, internal ports 3890/6360, env vars ignored on
+            # bootstrap). Verified locally against this exact digest.
+            "docker.io/osixia/openldap@sha256:b804ae8b3f3e50be7315916e929ad7b21897a2f7eb3a482096967f509c61d264"
+        ),
     ):
         self.node = node
         self.ldap_container_name = ldap_container_name
@@ -68,6 +74,7 @@ class LDAPSetup:
         self.ldap_org = ldap_org
         self.ldap_domain = ldap_domain
         self.ldap_base_dn = ldap_base_dn
+        self.ldap_uri = "ldap://localhost:389"
         self.test_user = test_user
         self.test_uid = test_uid
         self.test_gid = test_gid
@@ -99,19 +106,171 @@ class LDAPSetup:
             self.restore_test_users()
             return
 
+        self._start_ldap_container()
+
+        # Readiness poll (umbrella-reg #5/#7/#8/#10/#11/#14 + #15): a fixed
+        # sleep(15) races slower nodes, and a poll that never verified the
+        # container masked a dead container for its whole window. Probe the
+        # SAME in-container bind path ldapadd uses, fail fast when the
+        # container is not Running, log the container evidence at ERROR
+        # level, and give one re-create attempt before giving up.
+        self._wait_ldap_ready()
+        self.restore_test_users()
+
+    def _ldap_container_state(self):
+        """Return the container's Running state (True/False) or None if the
+        container does not exist / inspect failed."""
+        out, _ = self.node.exec_command(
+            sudo=True,
+            cmd=(
+                "podman inspect -f '{{{{.State.Running}}}}' "
+                "{} 2>/dev/null".format(self.ldap_container_name)
+            ),
+            check_ec=False,
+        )
+        state = str(out or "").strip().lower()
+        if state == "true":
+            return True
+        if state == "false":
+            return False
+        return None
+
+    def _log_ldap_container_evidence(self):
+        """Dump container state + last log lines at ERROR level (works under
+        --log-level ERROR) so dead-container causes are visible in CI."""
+        out, _ = self.node.exec_command(
+            sudo=True,
+            cmd="podman ps -a --filter name={} --format "
+            "'{{{{.Names}}}} {{{{.Status}}}}'".format(self.ldap_container_name),
+            check_ec=False,
+        )
+        log.error("podman ps [%s]: %s", self.ldap_container_name, out)
+        out, _ = self.node.exec_command(
+            sudo=True,
+            cmd="podman logs --tail 50 {} 2>&1".format(self.ldap_container_name),
+            check_ec=False,
+        )
+        log.error("podman logs [%s]: %s", self.ldap_container_name, out)
+
+    def _wait_ldap_ready(self, timeout=300):
+        """Poll the in-container bind path (ldapwhoami with the real admin
+        DN/password) until slapd answers, bounded at `timeout` seconds.
+        Fails fast when the container is not Running, logging podman
+        evidence; gives the container one re-create attempt."""
+        # slapd 2.6.x images listen on a subset of {ldap://localhost:389,
+        # ldaps://localhost:636, ldapi://} depending on build/env; the
+        # default URI (ldap://localhost:389) is not guaranteed (umbrella-reg
+        # #16: container Up, slapd started, binds failed 300s on the
+        # default URI). Discover a working URI once and remember it.
+        probe_tpl = (
+            "podman exec {container} ldapwhoami -x -H {uri} "
+            "-D 'cn=admin,{base_dn}' -w '{password}'"
+        )
+        uris = [
+            "ldap://localhost:3890",
+            "ldapi:///",
+            "ldap://localhost:389",
+            "ldaps://localhost:6360",
+            "ldaps://localhost:636",
+        ]
+        deadline = time.time() + timeout
+        recreated = False
+        while time.time() < deadline:
+            for uri in uris:
+                probe = probe_tpl.format(
+                    container=self.ldap_container_name,
+                    uri=uri,
+                    base_dn=self.ldap_base_dn,
+                    password=self.ldap_admin_pass,
+                )
+                _, _, rc, _ = self.node.exec_command(
+                    sudo=True, cmd=probe, check_ec=False, verbose=True
+                )
+                if rc == 0:
+                    self.ldap_uri = uri
+                    log.error("LDAP answering on %s", uri)
+                    return
+            state = self._ldap_container_state()
+            if state is not True:
+                log.error(
+                    "LDAP container %s not Running (state=%s) on %s; "
+                    "container evidence follows",
+                    self.ldap_container_name,
+                    state,
+                    self.node.hostname,
+                )
+                self._log_ldap_container_evidence()
+                if not recreated:
+                    log.error("Re-creating the LDAP container once")
+                    recreated = True
+                    self._start_ldap_container()
+                    deadline = time.time() + timeout
+                    continue
+                raise RuntimeError(
+                    "LDAP container {} is not Running on {} after one "
+                    "re-create attempt; see podman evidence above".format(
+                        self.ldap_container_name, self.node.hostname
+                    )
+                )
+            time.sleep(5)
+        log.error(
+            "LDAP server did not answer binds on %s within %ss; container "
+            "evidence follows",
+            self.node.hostname,
+            timeout,
+        )
+        self._log_ldap_container_evidence()
+        raise RuntimeError(
+            "LDAP server on {} did not answer binds within {}s".format(
+                self.node.hostname, timeout
+            )
+        )
+
+    def _ensure_ldap_ready(self):
+        """Re-verify the bind path before an LDAP operation; if the bind
+        fails (slapd briefly restarting inside the container — umbrella-reg
+        #20: bind OK at bootstrap, refused 3 minutes later mid-workflow),
+        re-run the readiness poll once before giving the caller a working
+        server."""
+        probe = (
+            "podman exec {container} ldapwhoami -x -H {uri} "
+            "-D 'cn=admin,{base_dn}' -w '{password}'"
+        ).format(
+            container=self.ldap_container_name,
+            uri=self.ldap_uri,
+            base_dn=self.ldap_base_dn,
+            password=self.ldap_admin_pass,
+        )
+        _, _, rc, _ = self.node.exec_command(
+            sudo=True, cmd=probe, check_ec=False, verbose=True
+        )
+        if rc != 0:
+            log.error(
+                "LDAP bind lost on %s before an operation; re-polling",
+                self.node.hostname,
+            )
+            self._wait_ldap_ready()
+
+    def _start_ldap_container(self):
+        """(Re-)create the OpenLDAP container. Split from
+        setup_ldap_container so the readiness path can retry once."""
         self.node.exec_command(
             sudo=True,
             cmd="podman rm -f {}".format(self.ldap_container_name),
             check_ec=False,
         )
-
+        # osixia/openldap 2.6.15+ runs slapd as uid 911 and listens on
+        # ldap://:3890 / ldaps://:6360 internally (ports <1024 need root);
+        # older images listen on 389. Bridge the suite port to the new
+        # internal port; the readiness poll handles both.
         cmd = (
-            "podman run -d -p {port}:389 --name {name} "
+            "podman run -d -p {port}:3890 -p {port2}:389 --name {name} "
             "--env LDAP_ORGANISATION='{org}' "
             "--env LDAP_DOMAIN='{domain}' "
             "--env LDAP_ADMIN_PASSWORD='{password}' "
             "{image}"
         ).format(
+            port2=self.ldap_port + 1000,
             port=self.ldap_port,
             name=self.ldap_container_name,
             org=self.ldap_org,
@@ -120,25 +279,127 @@ class LDAPSetup:
             image=self.ldap_image,
         )
         self.node.exec_command(sudo=True, cmd=cmd)
-
-        log.info("Opening port {} on {}".format(self.ldap_port, self.node.hostname))
         self.node.exec_command(
             sudo=True,
             cmd="firewall-cmd --add-port={}/tcp --permanent".format(self.ldap_port),
             check_ec=False,
         )
         self.node.exec_command(sudo=True, cmd="firewall-cmd --reload", check_ec=False)
+        self._normalize_ldap_config()
 
-        log.info("Waiting for LDAP server to initialize...")
-        time.sleep(15)
-        self.restore_test_users()
+    def _normalize_ldap_config(self, timeout=120):
+        """osixia/openldap 2.6.15+ ignores LDAP_DOMAIN/LDAP_ADMIN_PASSWORD
+        env on bootstrap (generates dc=example,dc=org and random root
+        passwords — umbrella-reg #16/#17 evidence). After container start,
+        read the generated config-admin password from podman logs and force
+        OUR suffix / rootDN / rootPW via cn=config over the ldapi socket.
+        Idempotent: skipped when a bind with our credentials already works
+        (older images that honor the env)."""
+        probe = (
+            "podman exec {container} ldapwhoami -x -H ldap://localhost:3890 "
+            "-D 'cn=admin,{base_dn}' -w '{password}'"
+        ).format(
+            container=self.ldap_container_name,
+            base_dn=self.ldap_base_dn,
+            password=self.ldap_admin_pass,
+        )
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            _, _, rc, _ = self.node.exec_command(
+                sudo=True, cmd=probe, check_ec=False, verbose=True
+            )
+            if rc == 0:
+                log.error(
+                    "LDAP already honors configured credentials on %s",
+                    self.node.hostname,
+                )
+                return
+            # fetch the generated config root password from container logs
+            out, _ = self.node.exec_command(
+                sudo=True,
+                cmd="podman logs {} 2>&1 | grep 'Generated config root "
+                "password' | tail -1 | awk '{{print $NF}}'".format(
+                    self.ldap_container_name
+                ),
+                check_ec=False,
+            )
+            cfg_pw = str(out or "").strip()
+            if cfg_pw:
+                break
+            time.sleep(5)
+        if not cfg_pw:
+            log.error(
+                "Could not read generated config password from podman logs "
+                "on %s; skipping normalize",
+                self.node.hostname,
+            )
+            return
+        ldif = (
+            "dn: olcDatabase={{1}}mdb,cn=config\n"
+            "changetype: modify\n"
+            "replace: olcSuffix\n"
+            "olcSuffix: {base_dn}\n"
+            "-\n"
+            "replace: olcRootDN\n"
+            "olcRootDN: cn=admin,{base_dn}\n"
+            "-\n"
+            "replace: olcRootPW\n"
+            "olcRootPW: {password}\n"
+        ).format(base_dn=self.ldap_base_dn, password=self.ldap_admin_pass)
+        cmd = (
+            "printf '{ldif}' | podman exec -i {container} "
+            "ldapmodify -x -H ldapi:/// -D 'cn=admin,cn=config' -w {cfg_pw}"
+        ).format(
+            ldif=ldif,
+            container=self.ldap_container_name,
+            cfg_pw=cfg_pw,
+        )
+        out, _ = self.node.exec_command(sudo=True, cmd=cmd, check_ec=False)
+        log.error(
+            "LDAP config normalized on %s (suffix=%s): %s",
+            self.node.hostname,
+            self.ldap_base_dn,
+            (out or "").strip()[:200],
+        )
+        # ensure the base entry exists so user/group adds succeed
+        base_ldif = (
+            "dn: {base_dn}\n"
+            "objectClass: top\n"
+            "objectClass: dcObject\n"
+            "objectClass: organization\n"
+            "o: {org}\n"
+            "dc: {dc}\n"
+        ).format(
+            base_dn=self.ldap_base_dn,
+            org=self.ldap_org,
+            dc=self.ldap_base_dn.split(",")[0].split("=")[1],
+        )
+        cmd2 = (
+            "printf '{ldif}' | podman exec -i {container} "
+            "ldapadd -c -x -H ldap://localhost:3890 "
+            "-D 'cn=admin,{base_dn}' -w {password}"
+        ).format(
+            ldif=base_ldif,
+            container=self.ldap_container_name,
+            base_dn=self.ldap_base_dn,
+            password=self.ldap_admin_pass,
+        )
+        out2, _ = self.node.exec_command(sudo=True, cmd=cmd2, check_ec=False)
+        log.error(
+            "LDAP base entry ensure: %s",
+            (out2 or "").strip()[:200],
+        )
 
     def _users_ldif_content(self):
         return """
 dn: cn=ceph-users,{base_dn}
+objectClass: top
+objectClass: groupOfNames
 objectClass: posixGroup
 cn: ceph-users
 gidNumber: {gid}
+member: uid={user},{base_dn}
+member: uid={user2},{base_dn}
 
 dn: uid={user},{base_dn}
 objectClass: inetOrgPerson
@@ -186,11 +447,12 @@ userPassword: {user2_pw}
             user2=self.test_user_2,
         )
         cmd = (
-            "podman exec {container} ldapsearch -x -LLL "
+            "podman exec {container} ldapsearch -x -LLL -H {uri} "
             "-D 'cn=admin,{base_dn}' -w {password} "
             "-b '{base_dn}' '{filter}' dn"
         ).format(
             container=self.ldap_container_name,
+            uri=self.ldap_uri,
             base_dn=self.ldap_base_dn,
             password=self.ldap_admin_pass,
             filter=ldap_filter,
@@ -219,17 +481,19 @@ userPassword: {user2_pw}
             log.info("LDAP test users already present on %s", self.node.hostname)
             return
 
+        self._ensure_ldap_ready()
         ldif_path = "/tmp/cephci-users.ldif"
         self.node.remote_file(sudo=True, file_name=ldif_path, file_mode="w").write(
             self._users_ldif_content()
         )
         log.info("Adding LDAP test users on %s", self.node.hostname)
         cmd = (
-            "cat {path} | podman exec -i {container} ldapadd -c -x "
+            "cat {path} | podman exec -i {container} ldapadd -c -x -H {uri} "
             "-D 'cn=admin,{base_dn}' -w {password} -f /dev/stdin"
         ).format(
             path=ldif_path,
             container=self.ldap_container_name,
+            uri=self.ldap_uri,
             base_dn=self.ldap_base_dn,
             password=self.ldap_admin_pass,
         )
@@ -251,15 +515,17 @@ userPassword: {user2_pw}
             raise RuntimeError(
                 "LDAP entries missing after restore on {}".format(self.node.hostname)
             )
-        log.info("LDAP test users ensured on %s", self.node.hostname)
+        log.error("LDAP test users ensured on %s", self.node.hostname)
 
     def delete_test_user(self, username=None):
+        self._ensure_ldap_ready()
         user = username or self.test_user
         cmd = (
-            "podman exec {container} ldapdelete -x "
+            "podman exec {container} ldapdelete -x -H {uri} "
             "-D 'cn=admin,{base_dn}' -w {password} 'uid={user},{base_dn}'"
         ).format(
             container=self.ldap_container_name,
+            uri=self.ldap_uri,
             base_dn=self.ldap_base_dn,
             password=self.ldap_admin_pass,
             user=user,
