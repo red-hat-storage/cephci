@@ -191,9 +191,7 @@ def get_max_down_gws(orch: Orch) -> int:
 
 def set_max_down_gws(orch: Orch, value: int) -> None:
     LOG.info("Setting %s = %s", MAX_DOWN_GWS_OPT, value)
-    orch.shell(
-        args=["ceph", "config", "set", "mon", MAX_DOWN_GWS_OPT, str(int(value))]
-    )
+    orch.shell(args=["ceph", "config", "set", "mon", MAX_DOWN_GWS_OPT, str(int(value))])
 
 
 def assert_ok_to_stop(
@@ -563,7 +561,9 @@ def _dev_basename(path: str) -> str:
     return str(path).rstrip("/").split("/")[-1]
 
 
-def _read_nvme_write_sectors(node, devices: Optional[List[str]] = None) -> Dict[str, int]:
+def _read_nvme_write_sectors(
+    node, devices: Optional[List[str]] = None
+) -> Dict[str, int]:
     """Return {device: write_sectors} from /sys/block/<dev>/stat for nvme devices."""
     stats: Dict[str, int] = {}
     if devices:
@@ -641,7 +641,9 @@ def parse_fio_json_artifacts(node, output_dir: str) -> List[Dict[str, Any]]:
         try:
             artifacts.append({"path": path, "data": json.loads(content)})
         except (TypeError, json.JSONDecodeError) as exc:
-            LOG.warning("Could not parse fio JSON %s on %s: %s", path, node.hostname, exc)
+            LOG.warning(
+                "Could not parse fio JSON %s on %s: %s", path, node.hostname, exc
+            )
     return artifacts
 
 
@@ -845,7 +847,9 @@ class FioIoWatchdog:
                 except Exception:
                     devices = []
             sectors = _read_nvme_write_sectors(node, devices)
-            live_paths = _count_live_nvme_paths(node) if self.require_live_paths else None
+            live_paths = (
+                _count_live_nvme_paths(node) if self.require_live_paths else None
+            )
 
             prev = self._last_sectors.get(host) or {}
             host_progress = False
@@ -1271,7 +1275,11 @@ def orch_ps_nvmeof(orch: Orch) -> List[Dict]:
 
 
 def daemon_running(orch: Orch, daemon_name: str) -> bool:
-    name = daemon_name[len("client.") :] if daemon_name.startswith("client.") else daemon_name
+    name = (
+        daemon_name[len("client.") :]
+        if daemon_name.startswith("client.")
+        else daemon_name
+    )
     for d in orch_ps_nvmeof(orch):
         dname = d.get("daemon_name") or ""
         if dname == name or dname.endswith(name) or name.endswith(dname):

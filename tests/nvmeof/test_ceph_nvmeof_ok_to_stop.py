@@ -188,9 +188,7 @@ def tc_01_probe_ok_to_stop(ceph_cluster, config, rbd_obj):
         executor, futures, clients = start_background_io(clients)
         assert_no_io_disruption(orch, namespaces)
 
-        assert_ok_to_stop(
-            nvme_gw, pool, group, expect_success=True, fmt="json-pretty"
-        )
+        assert_ok_to_stop(nvme_gw, pool, group, expect_success=True, fmt="json-pretty")
 
         show_after = parse_nvme_gw_show(nvme_gw, pool, group)
         for gw_id, st in show_after["gateways"].items():
@@ -258,7 +256,9 @@ def tc_02_disable_if_ok_happy_path(ceph_cluster, config, rbd_obj):
             expect_success=False,
         )
         show = parse_nvme_gw_show(nvme_gw, pool, group)
-        if (show["gateways"].get(gw1, {}).get("admin_state") or "").upper() == "DISABLED":
+        if (
+            show["gateways"].get(gw1, {}).get("admin_state") or ""
+        ).upper() == "DISABLED":
             report.hard_fail(f"Rejected ok-to-stop still disabled {gw1}")
 
         assert_no_io_disruption(orch, namespaces)
@@ -309,7 +309,12 @@ def tc_03_max_down_quota(ceph_cluster, config, rbd_obj):
 
         set_max_down_gws(orch, 1)
         assert_ok_to_stop(
-            nvme_gw, pool, group, gw_id=gw_ids[0], disable_if_ok=True, expect_success=True
+            nvme_gw,
+            pool,
+            group,
+            gw_id=gw_ids[0],
+            disable_if_ok=True,
+            expect_success=True,
         )
         wait_gw_availability(
             nvme_gw, pool, group, gw_ids[0], availability="!AVAILABLE", timeout=120
@@ -332,7 +337,12 @@ def tc_03_max_down_quota(ceph_cluster, config, rbd_obj):
 
         set_max_down_gws(orch, 2)
         assert_ok_to_stop(
-            nvme_gw, pool, group, gw_id=gw_ids[1], disable_if_ok=True, expect_success=True
+            nvme_gw,
+            pool,
+            group,
+            gw_id=gw_ids[1],
+            disable_if_ok=True,
+            expect_success=True,
         )
         wait_gw_availability(
             nvme_gw, pool, group, gw_ids[1], availability="!AVAILABLE", timeout=120
@@ -459,7 +469,6 @@ def tc_06_ealready_no_reenable(ceph_cluster, config, rbd_obj):
         )
         report.note(f"EALREADY response rc={rc} out={out} err={err}")
 
-        pre_snap = snapshot_gw_init_times([gw], orch=orch).get(gw.hostname) or {}
         schedule_redeploy_daemon(orch, gw.daemon_name)
 
         # Wait until daemon is running again and init advanced, but admin stays DISABLED
@@ -474,7 +483,9 @@ def tc_06_ealready_no_reenable(ceph_cluster, config, rbd_obj):
                     break
             time.sleep(10)
         else:
-            report.hard_fail("Daemon did not come back up after redeploy (EALREADY path)")
+            report.hard_fail(
+                "Daemon did not come back up after redeploy (EALREADY path)"
+            )
 
         show = parse_nvme_gw_show(nvme_gw, pool, group)
         st = show["gateways"].get(gw_id) or {}
@@ -662,7 +673,12 @@ def tc_10_max_down_zero_contrast(ceph_cluster, config, rbd_obj):
 
         set_max_down_gws(orch, 1)
         assert_ok_to_stop(
-            nvme_gw, pool, group, gw_id=gw_ids[0], disable_if_ok=True, expect_success=True
+            nvme_gw,
+            pool,
+            group,
+            gw_id=gw_ids[0],
+            disable_if_ok=True,
+            expect_success=True,
         )
         wait_gw_availability(
             nvme_gw, pool, group, gw_ids[0], availability="!AVAILABLE", timeout=120
@@ -679,17 +695,33 @@ def tc_10_max_down_zero_contrast(ceph_cluster, config, rbd_obj):
 
         enable_all_gateways(nvme_gw, pool, group)
         wait_group_stable(
-            nvme_gw, pool, group, expect_avail=len(gw_ids), timeout=DEFAULT_GW_READY_TIMEOUT
+            nvme_gw,
+            pool,
+            group,
+            expect_avail=len(gw_ids),
+            timeout=DEFAULT_GW_READY_TIMEOUT,
         )
 
         set_max_down_gws(orch, 0)
         assert_ok_to_stop(
-            nvme_gw, pool, group, gw_id=gw_ids[0], disable_if_ok=True, expect_success=True
+            nvme_gw,
+            pool,
+            group,
+            gw_id=gw_ids[0],
+            disable_if_ok=True,
+            expect_success=True,
         )
         assert_ok_to_stop(
-            nvme_gw, pool, group, gw_id=gw_ids[1], disable_if_ok=True, expect_success=True
+            nvme_gw,
+            pool,
+            group,
+            gw_id=gw_ids[1],
+            disable_if_ok=True,
+            expect_success=True,
         )
-        report.note("max_down=0 allowed overlapping disables (API contrast; IO not asserted)")
+        report.note(
+            "max_down=0 allowed overlapping disables (API contrast; IO not asserted)"
+        )
         report.finalize()
     finally:
         _cleanup_max_down_and_enable(orch, nvme_gw, pool, group)
@@ -717,8 +749,10 @@ def tc_11_upgrade_with_io(ceph_cluster, config, rbd_obj):
 
         upgrade = config["upgrade"]
         ctm = config.get("manifest")
-        ibm_build = True if ctm and getattr(ctm, "product", "") == "ibm" else config.get(
-            "ibm_build", False
+        ibm_build = (
+            True
+            if ctm and getattr(ctm, "product", "") == "ibm"
+            else config.get("ibm_build", False)
         )
         upg_cfg = {
             "release": upgrade.get("release") or config.get("rhbuild"),
@@ -780,7 +814,11 @@ def tc_11_upgrade_with_io(ceph_cluster, config, rbd_obj):
                 continue
             pre_epoch = pre.get("initialization_over_epoch")
             cur_epoch = cur.get("initialization_over_epoch")
-            if pre_epoch is not None and cur_epoch is not None and cur_epoch <= pre_epoch:
+            if (
+                pre_epoch is not None
+                and cur_epoch is not None
+                and cur_epoch <= pre_epoch
+            ):
                 report.soft_fail(
                     f"Init time did not advance for {host} across upgrade "
                     f"({pre.get('initialization_over_time')} -> {cur.get('initialization_over_time')})"
