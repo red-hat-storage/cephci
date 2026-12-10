@@ -183,6 +183,7 @@ tests:
       module: cephfs_recovery.test_data_scan_progress_telemetry.py
       name: data-scan-progress-telemetry
       polarion-id: CEPH-83633205
+      comments: "product bug IBMCEPH-17981."
       config:
         num_files: 4000
         file_size_kb: 64
