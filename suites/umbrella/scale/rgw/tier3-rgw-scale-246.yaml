@@ -4,7 +4,7 @@
 #
 # RGW scale review — scaled campaign on the 246-node conf
 # (conf/umbrella/scale/rgw/246-node-scaled-rgw.yaml): 3 zones x [1 mon-mgr
-# (cxf-4x16) + 45 osd (bxf-4x16, 8 disks) + 20 rgw (bxf-2x8) + 1 haproxy
+# (bxf-4x16) + 45 osd (bxf-4x16, 8 disks) + 20 rgw (bxf-2x8) + 1 haproxy
 # (cxf-4x8) + 15 clients (cxf-2x4)] -> 198 ceph hosts, 1080 OSDs, 60 RGW
 # daemons, per-zone haproxy front doors, independent clients.
 #
