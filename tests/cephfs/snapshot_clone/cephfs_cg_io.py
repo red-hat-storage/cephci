@@ -778,7 +778,7 @@ class CG_snap_IO(object):
                                     f"{state} is achieved in {time_diff}secs after end_time,could be false positive"
                                 )
                             elif (
-                                self.io_active(client, fs_name, client_name, sv_path)
+                                self.is_io_active(client, fs_name, client_name, sv_path)
                                 == 1
                             ):
                                 log.info(
@@ -1027,6 +1027,7 @@ class CG_snap_IO(object):
         time.sleep(10)
         dir_path = f"{mnt_pt}/cg_io/smallfile_io_dir"
         end_time = datetime.datetime.now() + datetime.timedelta(seconds=60)
+        smallfile_dirs = []
 
         while datetime.datetime.now() < end_time:
             try:
