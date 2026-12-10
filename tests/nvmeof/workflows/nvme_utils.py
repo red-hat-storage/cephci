@@ -1072,6 +1072,59 @@ def secondary_iface_state_on_gateways(gateways, networks, state):
             bring_interface_ipv4s_up(gw.node, iface, cidrs)
 
 
+def ensure_iface_ipv4(node, iface, network):
+    """Give ``iface`` an IPv4 in ``network`` when it has none.
+
+    The host portion comes from the node's primary address, so each gateway
+    keeps a stable address in that subnet. ``10.64.0.201`` on
+    ``10.243.65.0/24`` becomes ``10.243.65.201/24``. An address already
+    configured on the interface is left in place.
+
+    Returns the CIDR now present on ``iface``.
+    """
+    net = ipaddress.ip_network(str(network), strict=False)
+    if not interface_exists(node, iface):
+        raise RuntimeError(f"[{node.hostname}] secondary iface {iface} does not exist")
+    node.exec_command(cmd=f"ip link set {iface} up", sudo=True, check_ec=False)
+
+    existing = list_iface_ipv4_cidrs(node, iface)
+    for cidr in existing:
+        addr = ipaddress.ip_address(cidr.split("/")[0])
+        if addr in net:
+            LOG.info("[%s] %s already has %s", node.hostname, iface, cidr)
+            return cidr
+    if existing:
+        LOG.info(
+            "[%s] %s already has IPv4 %s; not adding another address",
+            node.hostname,
+            iface,
+            existing,
+        )
+        return existing[0]
+
+    primary = ipaddress.ip_address(node.ip_address)
+    host_bits = (1 << (32 - net.prefixlen)) - 1
+    host = int(primary) & host_bits
+    if host in (0, host_bits):
+        host = 1
+    candidate = net.network_address + host
+    cidr = f"{candidate}/{net.prefixlen}"
+    LOG.info("[%s] adding %s on %s", node.hostname, cidr, iface)
+    out, err = node.exec_command(
+        cmd=f"ip addr add {cidr} dev {iface}",
+        sudo=True,
+        check_ec=False,
+    )
+    present = list_iface_ipv4_cidrs(node, iface)
+    present_ips = {item.split("/")[0] for item in present}
+    if str(candidate) not in present_ips:
+        raise RuntimeError(
+            f"[{node.hostname}] failed to add {cidr} on {iface}: "
+            f"out={out} err={err} have={present}"
+        )
+    return cidr
+
+
 def list_node_ipv4_addrs(node):
     """
     Discover non-loopback IPv4 addresses on a node via ``ip -o -4 addr``.
