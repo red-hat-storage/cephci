@@ -43,6 +43,19 @@ class FIPSConfigError(Exception):
     pass
 
 
+def _cfg_flag(config, key, default=False):
+    """Resolve a custom-config / suite-YAML flag that may be a string.
+
+    Custom-config values parsed from the CLI (--custom-config k=v) are plain
+    strings and bool("false") is truthy, so parse explicitly. Suite-YAML
+    ``config:`` entries arrive as real booleans. None -> default.
+    """
+    value = (config or {}).get(key, default)
+    if isinstance(value, str):
+        return value.strip().lower() in ("true", "1", "yes")
+    return bool(value)
+
+
 rpm_packages = {
     "7": [
         "wget",
@@ -93,6 +106,22 @@ def run(**kw):
     # Extract test_data from kw
     test_data = kw.get("test_data", None)
 
+    # Skip the full OS upgrade (pre-baked / scale fleets). Resolved from the
+    # suite-YAML test config (config: skip_os_upgrade) or from the run's
+    # custom-config (--custom-config skip_os_upgrade=true; the hyphenated
+    # spelling is accepted too). CLI custom-config values are plain strings
+    # and bool("false") is truthy, so they go through _cfg_flag.
+    custom_dict = {}
+    if test_data:
+        custom_dict = test_data.get("custom_config_dict") or {}
+        if not custom_dict and test_data.get("custom-config"):
+            custom_dict = parse_custom_config_list(test_data.get("custom-config"))
+    skip_os_upgrade = (
+        _cfg_flag(config, "skip_os_upgrade")
+        or _cfg_flag(custom_dict, "skip_os_upgrade")
+        or _cfg_flag(custom_dict, "skip-os-upgrade")
+    )
+
     # Validate podman auth file once before parallel execution
     podman_auth_file = config.get("podman_auth_file")
     if podman_auth_file:
@@ -133,6 +162,7 @@ def run(**kw):
                 fips_mode,
                 firewall,
                 config,
+                skip_os_upgrade,
             )
             if spawn_interval:
                 time.sleep(spawn_interval)
@@ -166,6 +196,7 @@ def install_prereq(
     fips_mode=False,
     firewall=False,
     config=None,
+    skip_os_upgrade=False,
 ):
     """Install the pre-requisites on one node, tagging its log records.
 
@@ -185,6 +216,7 @@ def install_prereq(
             fips_mode,
             firewall,
             config,
+            skip_os_upgrade,
         )
 
 
@@ -227,6 +259,7 @@ def _install_prereq(
     fips_mode=False,
     firewall=False,
     config=None,
+    skip_os_upgrade=False,
 ):
     log.info("Waiting for cloud config to complete on " + ceph.hostname)
     # At fleet scale cloud-init on the late-provisioned nodes can still be
@@ -262,25 +295,24 @@ def _install_prereq(
         "distro version_id: {version_id}".format(version_id=distro_info["VERSION_ID"])
     )
 
-    # Remove apache-arrow.repo for baremetal
-    cmd_remove_apache_arrow = "sudo rm -f /etc/yum.repos.d/apache-arrow.repo"
-    ceph.exec_command(cmd=cmd_remove_apache_arrow)
-
-    # Max SSH Sessions
+    # Remove apache-arrow.repo for baremetal and raise MaxSessions in ONE
+    # shell invocation: every exec_command is a full SSH round-trip, and at
+    # fleet scale thousands of one-liner execs add minutes of pure overhead.
     if cloud_type == "onecloud":
-        sshd_configs = [
-            "sed -i '/MaxSessions*/d' /etc/ssh/sshd_config",
-            "echo 'MaxSessions 150' | tee -a /etc/ssh/sshd_config",
-            "systemctl restart sshd",
-        ]
+        sshd_cfg = (
+            "sudo rm -f /etc/yum.repos.d/apache-arrow.repo && "
+            "sed -i '/MaxSessions*/d' /etc/ssh/sshd_config && "
+            "echo 'MaxSessions 150' | tee -a /etc/ssh/sshd_config && "
+            "systemctl restart sshd"
+        )
     else:
-        sshd_configs = [
-            "sudo sed -i '/MaxSessions*/d' /etc/ssh/sshd_config",
-            "echo 'MaxSessions 150' | sudo tee -a /etc/ssh/sshd_config",
-            "sudo systemctl restart sshd",
-        ]
-    for sshd_cfg in sshd_configs:
-        ceph.exec_command(cmd=sshd_cfg, sudo=True)
+        sshd_cfg = (
+            "sudo rm -f /etc/yum.repos.d/apache-arrow.repo && "
+            "sudo sed -i '/MaxSessions*/d' /etc/ssh/sshd_config && "
+            "echo 'MaxSessions 150' | sudo tee -a /etc/ssh/sshd_config && "
+            "sudo systemctl restart sshd"
+        )
+    ceph.exec_command(cmd=sshd_cfg, sudo=True)
 
     if ceph.pkg_type == "deb":
         ceph.exec_command(
@@ -310,10 +342,20 @@ def _install_prereq(
         if repo:
             setup_addition_repo(ceph, repo)
 
+        # The full OS upgrade is the longest CDN-bound operation per node
+        # (minutes, and 50-wide workers all pull from the CDN at once); the
+        # flag is resolved in run() from the suite config or the run's
+        # custom-config (see there).
+        #
         # long_running: a timeout raises even with check_ec=False, and the
         # 600s default is not enough for a full upgrade on every node of a
         # large fleet sharing CDN bandwidth.
-        ceph.exec_command(cmd="sudo yum -y upgrade", long_running=True, check_ec=False)
+        if skip_os_upgrade:
+            log.info("Skipping OS upgrade on %s (skip_os_upgrade)", ceph.hostname)
+        else:
+            ceph.exec_command(
+                cmd="sudo yum -y upgrade", long_running=True, check_ec=False
+            )
 
         rpm_all_packages = " ".join(rpm_packages.get("all"))
         if distro_ver.startswith("7"):
@@ -540,14 +582,15 @@ def enable_rhel_rpms(ceph, distro_ver):
 
     log.info("The provided OS release is %s", distro_ver)
     log.debug("The retrieve repo details are %s", rs)
-    ceph.exec_command(sudo=True, cmd=f"{sm_cmd} release --set {distro_ver}")
-
-    for repo in rs:
-        ceph.exec_command(
-            sudo=True,
-            cmd="{sm_cmd} repos --enable={r}".format(sm_cmd=sm_cmd, r=repo),
-            long_running=True,
-        )
+    # One exec instead of one round-trip per sub-command: subscription-manager
+    # takes multiple --enable flags, and each long_running exec on a large
+    # fleet is a CDN round-trip through the broker.
+    enable_flags = " ".join(f"--enable={repo}" for repo in rs)
+    ceph.exec_command(
+        sudo=True,
+        cmd=f"{sm_cmd} release --set {distro_ver} && {sm_cmd} repos {enable_flags}",
+        long_running=True,
+    )
 
 
 def enable_rhel_eus_rpms(ceph, distro_ver):
@@ -562,13 +605,6 @@ def enable_rhel_eus_rpms(ceph, distro_ver):
 
     eus_repos = {"7": ["rhel-7-server-eus-rpms", "rhel-7-server-extras-rpms"]}
 
-    for repo in eus_repos.get(distro_ver[0]):
-        ceph.exec_command(
-            sudo=True,
-            cmd="{sm_cmd} repos --enable={r}".format(sm_cmd=sm_cmd, r=repo),
-            long_running=True,
-        )
-
     rhel_major_version = distro_ver[0]
 
     if rhel_major_version == "7":
@@ -577,15 +613,20 @@ def enable_rhel_eus_rpms(ceph, distro_ver):
     else:
         raise NotImplementedError("cannot set EUS repos for %s", rhel_major_version)
 
-    cmd = f"{sm_cmd} release --set={release}"
-
+    # Validate the release BEFORE touching the node, then do the whole
+    # repo enable + release set + cache clean in one exec.
+    enable_flags = " ".join(
+        f"--enable={repo}" for repo in eus_repos.get(rhel_major_version) or []
+    )
     ceph.exec_command(
         sudo=True,
-        cmd=cmd,
+        cmd=(
+            f"{sm_cmd} repos {enable_flags} && "
+            f"{sm_cmd} release --set={release} && "
+            "yum clean all"
+        ),
         long_running=True,
     )
-
-    ceph.exec_command(sudo=True, cmd="yum clean all", long_running=True)
 
 
 def registry_login(
@@ -615,12 +656,19 @@ def registry_login(
     if distro_ver.startswith("7"):
         container = "docker"
 
-    ceph.exec_command(
-        cmd="sudo yum install -y {c}".format(c=container), long_running=True
-    )
-
     if container == "docker":
+        ceph.exec_command(
+            cmd="sudo yum install -y {c}".format(c=container), long_running=True
+        )
         ceph.exec_command(cmd="sudo systemctl restart docker", long_running=True)
+    else:
+        # podman ships in the prerequisite package set (rpm_packages["all"]),
+        # so a per-node dnf transaction is CDN-bound waste when the package
+        # is already present; rpm -q short-circuits the install (and still
+        # self-heals when the image lacks it).
+        ceph.exec_command(
+            cmd="rpm -q podman || sudo dnf install -y podman", long_running=True
+        )
 
     custom_dict = {}
     if test_data:
@@ -707,8 +755,8 @@ def registry_login(
         return
 
     auths_dict = {"auths": auths}
-    ceph.exec_command(sudo=True, cmd="mkdir -p ~/.docker")
-    ceph.exec_command(cmd="mkdir -p ~/.docker")
+    # One exec: root's and the login user's docker config dirs.
+    ceph.exec_command(cmd="sudo mkdir -p /root/.docker && mkdir -p ~/.docker")
 
     if is_unsecured_registry(test_data):
         ceph.exec_command(
@@ -759,10 +807,14 @@ def update_iptables(node):
     """
     drop_rules = ["INPUT -j REJECT --reject-with icmp-host-prohibited"]
     try:
-        out, _ = node.exec_command(cmd="$(which iptables) --list-rules", sudo=True)
+        # One exec per rule, no list-rules round-trip first: deleting an
+        # absent rule errors, so muzzle it -- a no-op either way.
         for rule in drop_rules:
-            if rule in out:
-                node.exec_command(cmd=f"$(which iptables) -D {rule}", sudo=True)
+            node.exec_command(
+                cmd=f"$(which iptables) -D {rule} 2>/dev/null",
+                sudo=True,
+                check_ec=False,
+            )
     except Exception as err:
         log.error(f"iptables rpm do not exist... error : {err}")
 

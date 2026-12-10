@@ -1873,9 +1873,10 @@ def config_ntp(ceph_node, cloud_type="openstack"):
     }
     if cloud_type not in ["ibmc", "baremetal"]:
         # IBM-Cloud hosted environments are configured via the DHCP client.
-        commands = ntp_config[key]
-        for cmd in commands:
-            ceph_node.exec_command(sudo=True, cmd=cmd, long_running=True)
+        # One exec instead of a round-trip per sub-command.
+        ceph_node.exec_command(
+            sudo=True, cmd=" && ".join(ntp_config[key]), long_running=True
+        )
 
     ntp_run = {
         "7": [
@@ -1892,10 +1893,8 @@ def config_ntp(ceph_node, cloud_type="openstack"):
             "chronyc sources",
         ],
     }
-    commands = ntp_run[key]
-
-    for cmd in commands:
-        ceph_node.exec_command(sudo=True, cmd=cmd, long_running=True)
+    # One exec instead of a round-trip per sub-command (see above).
+    ceph_node.exec_command(sudo=True, cmd=" && ".join(ntp_run[key]), long_running=True)
 
     return True
 
@@ -2414,24 +2413,21 @@ def enable_coredump(node):
         None
     """
     log.info("Enabling coredump collection on %s" % node.hostname)
-    log.debug("Ensure /etc/systemd/system.conf file exists or create it")
-    _, _, rc, _ = node.exec_command(
-        sudo=True, cmd="test -e /etc/systemd/system.conf", verbose=True
+    # One exec instead of a round-trip per sub-command: at fleet scale the
+    # per-exec SSH overhead of one-liners adds real wall-clock.
+    out, err = node.exec_command(
+        sudo=True,
+        cmd=(
+            "test -e /etc/systemd/system.conf || "
+            "touch /etc/systemd/system.conf; "
+            "echo 'fs.suid_dumpable = 2' >> /etc/sysctl.conf && "
+            "sysctl -p && "
+            "sed -i '/DefaultLimitCORE/d' /etc/systemd/system.conf && "
+            "echo 'DefaultLimitCORE=infinity' >> /etc/systemd/system.conf && "
+            "systemctl daemon-reexec"
+        ),
     )
-    if rc:
-        log.debug("File /etc/systemd/system.conf does not exist, creating..")
-        node.exec_command(sudo=True, cmd="touch /etc/systemd/system.conf")
-    sys_cmds = [
-        "echo 'fs.suid_dumpable = 2' >> /etc/sysctl.conf",
-        "sysctl -p",
-        "sed -i '/DefaultLimitCORE/d' /etc/systemd/system.conf",
-        "echo 'DefaultLimitCORE=infinity' >> /etc/systemd/system.conf",
-        "systemctl daemon-reexec",
-    ]
-
-    for _cmd in sys_cmds:
-        out, err = node.exec_command(cmd=_cmd, sudo=True)
-        log.info("Out: %s \n Err: %s" % (out, err))
+    log.info("Out: %s \n Err: %s" % (out, err))
 
 
 def get_daemon_versions(
