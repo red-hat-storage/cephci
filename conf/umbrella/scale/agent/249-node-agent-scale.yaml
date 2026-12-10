@@ -23,12 +23,12 @@
 #   zone-3: node167 mon-mgr | node168-node212 osd | node213-node224 mds-nfs | node225-node239 rgw | node240-node249 client
 #
 # Totals: 249 nodes, 1080 OSD data volumes (15 GiB) + 249 boot volumes.
-# Flavors: 39 mon-mgr/mds-nfs nodes carry flavor {ibmc: cx2-4x16} (4 vCPU
+# Flavors: 39 mon-mgr/mds-nfs nodes carry flavor {ibmc: bxf-4x16} (4 vCPU
 # each); the other 210 nodes use the run-wide bx2-2x8 (2 vCPU) -> 576 vCPU
 # (all-bx2-2x8 floor: 498 vCPU).
 #
 # Quota check for vpc-scale-tokyo (region jp-tok: 1600 vCPU, 6000 volumes):
-#   vCPU : 576 (39x cx2-4x16 + 210x bx2-2x8) of 1600; all-bx2-2x8 would be 498
+#   vCPU : 576 (39x bxf-4x16 + 210x bx2-2x8) of 1600; all-bx2-2x8 would be 498
 #   volumes: 1080 data + 249 boot = 1329 of 6000
 #
 # Guest image comes from --inventory (ibm-rhel-9.8.yaml / ibm-rhel-10.2.yaml);
@@ -43,7 +43,7 @@
 #     zone's racks. Nodes without a `location` (none here) would use the
 #     run's randomly picked datacenter, as before.
 #   - Per-node flavor: mon-mgr and mds-nfs nodes carry
-#     `flavor: {ibmc: cx2-4x16}` (mirroring the `location` key's per-cloud
+#     `flavor: {ibmc: bxf-4x16}` (mirroring the `location` key's per-cloud
 #     form); nodes without a flavor key use the run-wide profile (VPC conf
 #     `profile: bx2-2x8`), and --custom-config ibmc_profile=... overrides
 #     every per-node flavor for the run.
@@ -73,7 +73,7 @@ globals:
         location:
           ibmc: zone-1
         flavor:
-          ibmc: cx2-4x16
+          ibmc: bxf-4x16
       node2:
         role:
           - osd
@@ -488,7 +488,7 @@ globals:
         location:
           ibmc: zone-1
         flavor:
-          ibmc: cx2-4x16
+          ibmc: bxf-4x16
       node48:
         role:
           - mds
@@ -498,7 +498,7 @@ globals:
         location:
           ibmc: zone-1
         flavor:
-          ibmc: cx2-4x16
+          ibmc: bxf-4x16
       node49:
         role:
           - mds
@@ -508,7 +508,7 @@ globals:
         location:
           ibmc: zone-1
         flavor:
-          ibmc: cx2-4x16
+          ibmc: bxf-4x16
       node50:
         role:
           - mds
@@ -518,7 +518,7 @@ globals:
         location:
           ibmc: zone-1
         flavor:
-          ibmc: cx2-4x16
+          ibmc: bxf-4x16
       node51:
         role:
           - mds
@@ -528,7 +528,7 @@ globals:
         location:
           ibmc: zone-1
         flavor:
-          ibmc: cx2-4x16
+          ibmc: bxf-4x16
       node52:
         role:
           - mds
@@ -538,7 +538,7 @@ globals:
         location:
           ibmc: zone-1
         flavor:
-          ibmc: cx2-4x16
+          ibmc: bxf-4x16
       node53:
         role:
           - mds
@@ -548,7 +548,7 @@ globals:
         location:
           ibmc: zone-1
         flavor:
-          ibmc: cx2-4x16
+          ibmc: bxf-4x16
       node54:
         role:
           - mds
@@ -558,7 +558,7 @@ globals:
         location:
           ibmc: zone-1
         flavor:
-          ibmc: cx2-4x16
+          ibmc: bxf-4x16
       node55:
         role:
           - mds
@@ -568,7 +568,7 @@ globals:
         location:
           ibmc: zone-1
         flavor:
-          ibmc: cx2-4x16
+          ibmc: bxf-4x16
       node56:
         role:
           - mds
@@ -578,7 +578,7 @@ globals:
         location:
           ibmc: zone-1
         flavor:
-          ibmc: cx2-4x16
+          ibmc: bxf-4x16
       node57:
         role:
           - mds
@@ -588,7 +588,7 @@ globals:
         location:
           ibmc: zone-1
         flavor:
-          ibmc: cx2-4x16
+          ibmc: bxf-4x16
       node58:
         role:
           - mds
@@ -598,7 +598,7 @@ globals:
         location:
           ibmc: zone-1
         flavor:
-          ibmc: cx2-4x16
+          ibmc: bxf-4x16
       node59:
         role:
           - rgw
@@ -765,7 +765,7 @@ globals:
         location:
           ibmc: zone-2
         flavor:
-          ibmc: cx2-4x16
+          ibmc: bxf-4x16
       node85:
         role:
           - osd
@@ -1180,7 +1180,7 @@ globals:
         location:
           ibmc: zone-2
         flavor:
-          ibmc: cx2-4x16
+          ibmc: bxf-4x16
       node131:
         role:
           - mds
@@ -1190,7 +1190,7 @@ globals:
         location:
           ibmc: zone-2
         flavor:
-          ibmc: cx2-4x16
+          ibmc: bxf-4x16
       node132:
         role:
           - mds
@@ -1200,7 +1200,7 @@ globals:
         location:
           ibmc: zone-2
         flavor:
-          ibmc: cx2-4x16
+          ibmc: bxf-4x16
       node133:
         role:
           - mds
@@ -1210,7 +1210,7 @@ globals:
         location:
           ibmc: zone-2
         flavor:
-          ibmc: cx2-4x16
+          ibmc: bxf-4x16
       node134:
         role:
           - mds
@@ -1220,7 +1220,7 @@ globals:
         location:
           ibmc: zone-2
         flavor:
-          ibmc: cx2-4x16
+          ibmc: bxf-4x16
       node135:
         role:
           - mds
@@ -1230,7 +1230,7 @@ globals:
         location:
           ibmc: zone-2
         flavor:
-          ibmc: cx2-4x16
+          ibmc: bxf-4x16
       node136:
         role:
           - mds
@@ -1240,7 +1240,7 @@ globals:
         location:
           ibmc: zone-2
         flavor:
-          ibmc: cx2-4x16
+          ibmc: bxf-4x16
       node137:
         role:
           - mds
@@ -1250,7 +1250,7 @@ globals:
         location:
           ibmc: zone-2
         flavor:
-          ibmc: cx2-4x16
+          ibmc: bxf-4x16
       node138:
         role:
           - mds
@@ -1260,7 +1260,7 @@ globals:
         location:
           ibmc: zone-2
         flavor:
-          ibmc: cx2-4x16
+          ibmc: bxf-4x16
       node139:
         role:
           - mds
@@ -1270,7 +1270,7 @@ globals:
         location:
           ibmc: zone-2
         flavor:
-          ibmc: cx2-4x16
+          ibmc: bxf-4x16
       node140:
         role:
           - mds
@@ -1280,7 +1280,7 @@ globals:
         location:
           ibmc: zone-2
         flavor:
-          ibmc: cx2-4x16
+          ibmc: bxf-4x16
       node141:
         role:
           - mds
@@ -1290,7 +1290,7 @@ globals:
         location:
           ibmc: zone-2
         flavor:
-          ibmc: cx2-4x16
+          ibmc: bxf-4x16
       node142:
         role:
           - rgw
@@ -1457,7 +1457,7 @@ globals:
         location:
           ibmc: zone-3
         flavor:
-          ibmc: cx2-4x16
+          ibmc: bxf-4x16
       node168:
         role:
           - osd
@@ -1872,7 +1872,7 @@ globals:
         location:
           ibmc: zone-3
         flavor:
-          ibmc: cx2-4x16
+          ibmc: bxf-4x16
       node214:
         role:
           - mds
@@ -1882,7 +1882,7 @@ globals:
         location:
           ibmc: zone-3
         flavor:
-          ibmc: cx2-4x16
+          ibmc: bxf-4x16
       node215:
         role:
           - mds
@@ -1892,7 +1892,7 @@ globals:
         location:
           ibmc: zone-3
         flavor:
-          ibmc: cx2-4x16
+          ibmc: bxf-4x16
       node216:
         role:
           - mds
@@ -1902,7 +1902,7 @@ globals:
         location:
           ibmc: zone-3
         flavor:
-          ibmc: cx2-4x16
+          ibmc: bxf-4x16
       node217:
         role:
           - mds
@@ -1912,7 +1912,7 @@ globals:
         location:
           ibmc: zone-3
         flavor:
-          ibmc: cx2-4x16
+          ibmc: bxf-4x16
       node218:
         role:
           - mds
@@ -1922,7 +1922,7 @@ globals:
         location:
           ibmc: zone-3
         flavor:
-          ibmc: cx2-4x16
+          ibmc: bxf-4x16
       node219:
         role:
           - mds
@@ -1932,7 +1932,7 @@ globals:
         location:
           ibmc: zone-3
         flavor:
-          ibmc: cx2-4x16
+          ibmc: bxf-4x16
       node220:
         role:
           - mds
@@ -1942,7 +1942,7 @@ globals:
         location:
           ibmc: zone-3
         flavor:
-          ibmc: cx2-4x16
+          ibmc: bxf-4x16
       node221:
         role:
           - mds
@@ -1952,7 +1952,7 @@ globals:
         location:
           ibmc: zone-3
         flavor:
-          ibmc: cx2-4x16
+          ibmc: bxf-4x16
       node222:
         role:
           - mds
@@ -1962,7 +1962,7 @@ globals:
         location:
           ibmc: zone-3
         flavor:
-          ibmc: cx2-4x16
+          ibmc: bxf-4x16
       node223:
         role:
           - mds
@@ -1972,7 +1972,7 @@ globals:
         location:
           ibmc: zone-3
         flavor:
-          ibmc: cx2-4x16
+          ibmc: bxf-4x16
       node224:
         role:
           - mds
@@ -1982,7 +1982,7 @@ globals:
         location:
           ibmc: zone-3
         flavor:
-          ibmc: cx2-4x16
+          ibmc: bxf-4x16
       node225:
         role:
           - rgw
