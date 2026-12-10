@@ -68,10 +68,13 @@ class NvmeGw(Cli):
         cmd = f"{self.base_cmd} ok-to-stop {pool} {group}"
         if gw_id:
             cmd += f" {gw_id}"
+        # Ceph mon CLI help shows `[--disable-if-ok]`, but the live parser
+        # rejects that flag as "Unexpected argument". Pass the CephBool as a
+        # bare positional `true`/`false` after optional <id> instead.
         if disable_if_ok is True:
-            cmd += " --disable-if-ok"
+            cmd += " true"
         elif disable_if_ok is False:
-            cmd += " --disable-if-ok=false"
+            cmd += " false"
         if kwargs.get("format"):
             cmd += f" --format {kwargs.get('format')}"
 
