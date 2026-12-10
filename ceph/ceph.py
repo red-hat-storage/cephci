@@ -2044,8 +2044,11 @@ class CephNode(object):
             _out = ""
             _err = ""
             while not channel.exit_status_ready():
-                # Prevent high resource consumption
-                sleep(1)
+                # Block until the exit status arrives instead of blind-sleeping
+                # so short commands don't pay a fixed 1s polling delay. The
+                # 1s cap keeps the stream draining below responsive for long
+                # running commands.
+                channel.status_event.wait(timeout=1)
 
                 # Check the streams for data and log in debug mode only if it
                 # is a long running command else don't log.
