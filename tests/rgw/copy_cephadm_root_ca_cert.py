@@ -4,6 +4,7 @@ import importlib
 import os
 import re
 
+from ceph.parallel import parallel
 from ceph.utils import get_node_by_id
 from utility.log import Log
 
@@ -49,18 +50,31 @@ def install_cephadm_root_ca_cert(node, cert_content, cert_name=CEPHADM_ROOT_CA_F
     node.exec_command(sudo=True, cmd=update_cmd)
 
 
-def copy_cephadm_root_ca_cert_to_roles(cluster, roles=("rgw", "client")):
-    """Copy cephadm root CA cert to nodes matching the given roles."""
-    installer = cluster.get_nodes(role="installer")[0]
-    cert = get_cephadm_root_ca_cert(installer)
+def _dedup_role_nodes(cluster, roles):
+    """Unique nodes across the given roles (a node may carry several)."""
     seen = set()
+    nodes = []
     for role in roles:
         for node in cluster.get_nodes(role=role):
             if node.hostname in seen:
                 continue
             seen.add(node.hostname)
+            nodes.append(node)
+    return nodes
+
+
+def copy_cephadm_root_ca_cert_to_roles(cluster, roles=("rgw", "client")):
+    """Copy cephadm root CA cert to nodes matching the given roles."""
+    installer = cluster.get_nodes(role="installer")[0]
+    cert = get_cephadm_root_ca_cert(installer)
+    nodes = _dedup_role_nodes(cluster, roles)
+    # Per-node installs in parallel: every node owns its own SSH connection
+    # and writes its own trust store (update-ca-trust extract is the slow
+    # part per node), so a sequential loop needlessly serializes them.
+    with parallel() as p:
+        for node in nodes:
             LOG.info("Copying cephadm root CA cert to %s", node.hostname)
-            install_cephadm_root_ca_cert(node, cert)
+            p.spawn(install_cephadm_root_ca_cert, node, cert)
 
 
 def copy_peer_cas_to_roles(cluster, ceph_cluster_dict, roles=("rgw", "client")):
@@ -68,24 +82,22 @@ def copy_peer_cas_to_roles(cluster, ceph_cluster_dict, roles=("rgw", "client")):
     if len(ceph_cluster_dict) <= 1:
         return
 
-    for peer_name, peer_cluster in ceph_cluster_dict.items():
-        if peer_cluster.name == cluster.name:
-            continue
-        peer_installer = peer_cluster.get_nodes(role="installer")[0]
-        cert = get_cephadm_root_ca_cert(peer_installer)
-        cert_name = f"cephadm-root-ca-{peer_name}.crt"
-        seen = set()
-        for role in roles:
-            for node in cluster.get_nodes(role=role):
-                if node.hostname in seen:
-                    continue
-                seen.add(node.hostname)
+    # Same per-node parallel install as the local CA above: one pool spans
+    # all peers; every node writes its own trust store per cert file.
+    with parallel() as p:
+        for peer_name, peer_cluster in ceph_cluster_dict.items():
+            if peer_cluster.name == cluster.name:
+                continue
+            peer_installer = peer_cluster.get_nodes(role="installer")[0]
+            cert = get_cephadm_root_ca_cert(peer_installer)
+            cert_name = f"cephadm-root-ca-{peer_name}.crt"
+            for node in _dedup_role_nodes(cluster, roles):
                 LOG.info(
                     "Copying peer %s cephadm root CA cert to %s",
                     peer_name,
                     node.hostname,
                 )
-                install_cephadm_root_ca_cert(node, cert, cert_name=cert_name)
+                p.spawn(install_cephadm_root_ca_cert, node, cert, cert_name=cert_name)
 
 
 def copy_file_to_node(src_node, dest_node, src_file, dest_file):

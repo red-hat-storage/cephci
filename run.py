@@ -9,6 +9,7 @@ import re
 import sys
 import time
 import traceback
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from copy import deepcopy
 from getpass import getuser
 
@@ -443,14 +444,65 @@ def create_nodes(
         log.info("Sleeping 15 Seconds")
         time.sleep(15)
 
-    for cluster_name, cluster in ceph_cluster_dict.items():
-        for instance in cluster:
-            try:
-                instance.connect()
-            except BaseException:
-                raise
+    # Connect all VMs concurrently; see _run_on_nodes for why.
+    instances = [
+        instance for cluster in ceph_cluster_dict.values() for instance in cluster
+    ]
+    _run_on_nodes(instances, lambda instance: instance.connect(), "SSH connect")
 
     return ceph_cluster_dict, clients
+
+
+def _run_on_nodes(nodes, fn, label):
+    """Run fn(node) across the fleet concurrently.
+
+    Per-node SSH work (connects, reconnects, command distribution) is I/O
+    bound and independent per node: every node owns its own
+    SSHConnectionManager objects and paramiko clients, so a sequential loop
+    only serializes the round-trips — which dominates the wall-clock time on
+    large fleets (200+ VMs). All nodes are attempted; failures are aggregated
+    into one error listing the unreachable nodes. Tune the worker count via
+    CEPHCI_CONNECT_CONCURRENCY (default 32).
+    """
+    nodes = list(nodes)
+    if not nodes:
+        return
+    max_workers = min(
+        len(nodes), int(os.environ.get("CEPHCI_CONNECT_CONCURRENCY", "32"))
+    )
+    log.info("%s: %d nodes (concurrency: %d)", label, len(nodes), max_workers)
+    connected = 0
+    failures = []
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        futures = {pool.submit(fn, node): node for node in nodes}
+        for future in as_completed(futures):
+            node = futures[future]
+            try:
+                future.result()
+            except (KeyboardInterrupt, SystemExit):
+                raise
+            except BaseException as err:  # noqa: broad - report per node
+                failures.append((node, err))
+                log.error(
+                    "%s failed for %s (%s): %s",
+                    label,
+                    getattr(node, "vmname", "?"),
+                    getattr(node, "ip_address", "?"),
+                    err,
+                )
+            else:
+                connected += 1
+                if connected % 10 == 0:
+                    log.info("%s: %d/%d nodes done", label, connected, len(nodes))
+    if failures:
+        details = ", ".join(
+            f"{getattr(node, 'vmname', '?')} "
+            f"({getattr(node, 'ip_address', '?')}): {err}"
+            for node, err in failures
+        )
+        raise AssertionError(
+            f"{label} failed on {len(failures)} of {len(nodes)} nodes: {details}"
+        )
 
 
 def print_results(tc):
@@ -1068,9 +1120,8 @@ def run(args):
         ceph_store_nodes = open(reuse, "rb")
         ceph_cluster_dict = pickle.load(ceph_store_nodes)
         ceph_store_nodes.close()
-        for cluster_name, cluster in ceph_cluster_dict.items():
-            for node in cluster:
-                node.reconnect()
+        nodes = [node for cluster in ceph_cluster_dict.values() for node in cluster]
+        _run_on_nodes(nodes, lambda node: node.reconnect(), "SSH reconnect")
 
     if store:
         ceph_clusters_file = f"rerun/{instances_name}-{run_id}"
@@ -1506,8 +1557,11 @@ def run(args):
         for cluster in ceph_cluster_dict.keys():
             log.info(f"Installing Ceph-common on {cluster} nodes to gather Sos report")
 
-            for node in ceph_cluster_dict[cluster].get_nodes():
-                setup_cluster_access(ceph_cluster_dict[cluster], node)
+            _run_on_nodes(
+                ceph_cluster_dict[cluster].get_nodes(),
+                lambda node: setup_cluster_access(ceph_cluster_dict[cluster], node),
+                "Cluster access setup",
+            )
 
             installer = ceph_cluster_dict[cluster].get_nodes(role="installer")[0]
             sosreport.run(

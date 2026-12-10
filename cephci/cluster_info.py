@@ -6,6 +6,7 @@ import re
 import yaml
 from docopt import docopt
 
+from ceph.parallel import parallel
 from cli.cephadm.cephadm import CephAdm
 from cli.utilities.packages import Rpm, SubscriptionManager
 from cli.utilities.utils import (
@@ -162,6 +163,17 @@ def gather_info(cluster):
     return info
 
 
+def _collect_node_artifact(node, tar_cmd, tar_file, download_dir):
+    """Create and download one node's tar archive (runs in a worker thread)."""
+    node.exec_command(cmd=tar_cmd, sudo=True)
+    node.download_file(
+        src=tar_file,
+        dst=os.path.join(download_dir, tar_file),
+        sudo=True,
+    )
+    log.info(f"Downloaded {tar_file} from {node.hostname} to {download_dir}")
+
+
 def get_ceph_var_logs(cluster, log_dir):
     """
     This method is to download and store
@@ -169,19 +181,20 @@ def get_ceph_var_logs(cluster, log_dir):
     """
     download_dir = os.path.join(log_dir, "ceph_logs")
     os.makedirs(download_dir, exist_ok=True)
-    for node in cluster.get_nodes():
-        tar_file = f"{node.hostname}-cephlog.tar"
-        node.exec_command(
-            cmd=f"tar -C / --warning=no-file-changed -cvzf {tar_file} {_CEPH_VAR_LOG_DIR}",
-            sudo=True,
-        )
-
-        node.download_file(
-            src=tar_file,
-            dst=os.path.join(download_dir, tar_file),
-            sudo=True,
-        )
-        log.info(f"Downloading {tar_file} from {node.hostname} to {download_dir}")
+    # Per-node tar + download in parallel: each node owns its own SSH
+    # connection, and archives/downloads are per-node. A sequential loop
+    # serializes the transfers, which dominates the wall-clock on large
+    # fleets (200+ VMs).
+    with parallel() as p:
+        for node in cluster.get_nodes():
+            tar_file = f"{node.hostname}-cephlog.tar"
+            p.spawn(
+                _collect_node_artifact,
+                node,
+                f"tar -C / --warning=no-file-changed -cvzf {tar_file} {_CEPH_VAR_LOG_DIR}",
+                tar_file,
+                download_dir,
+            )
 
 
 def collect_ceph_coredumps(cluster, _dir):
@@ -191,16 +204,16 @@ def collect_ceph_coredumps(cluster, _dir):
     """
     download_dir = os.path.join(_dir, "ceph_coredumps")
     os.makedirs(download_dir, exist_ok=True)
-    for node in cluster.get_nodes():
-        tar_file = f"{node.hostname}-coredump.tar"
-        node.exec_command(cmd=f"tar -cvzf {tar_file} {CEPH_COREDUMP_DIR}", sudo=True)
-
-        node.download_file(
-            src=tar_file,
-            dst=os.path.join(download_dir, tar_file),
-            sudo=True,
-        )
-        log.info(f"Downloading {tar_file} from {node.hostname} to {download_dir}")
+    with parallel() as p:
+        for node in cluster.get_nodes():
+            tar_file = f"{node.hostname}-coredump.tar"
+            p.spawn(
+                _collect_node_artifact,
+                node,
+                f"tar -cvzf {tar_file} {CEPH_COREDUMP_DIR}",
+                tar_file,
+                download_dir,
+            )
 
 
 def write_output(data, output):

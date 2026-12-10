@@ -166,7 +166,11 @@ class parallel:
                 break
 
             sleep(2.0)
-            for _f in _not_done:
+            # Iterate over a copy: removing from the list while iterating it
+            # skips every other completed future, dragging the poll loop out
+            # to O(log n) sleep(2) passes and adding tens of seconds on large
+            # fleets.
+            for _f in _not_done[:]:
                 if _f.done():
                     _not_done.remove(_f)
 
