@@ -18,6 +18,7 @@ datasources:
   rhel9: datasource://openshift-virtualization-os-images/rhel9
   rhel10: datasource://openshift-virtualization-os-images/rhel10
   rocky10: datasource://ceph-teuthology--runtime-int/rocky10-iso
+  rhel92: datasource://ceph-teuthology--runtime-int/rhel92-iso
   rhel94: datasource://ceph-teuthology--runtime-int/rhel94-iso
   rhel96: datasource://ceph-teuthology--runtime-int/rhel96-iso
 
