@@ -11,6 +11,11 @@ log = Log(__name__)
 
 
 def run(ceph_cluster, **kw):
+    fuse_mount_dir = None
+    client1 = None
+    fs_util = None
+    fs_name = None
+    standby_reply_mdss_objs = []
     try:
         """
          CEPH-83575624 - when a standby-replay node is laggy it should be thrown out from the MDS map
@@ -148,17 +153,25 @@ def run(ceph_cluster, **kw):
         log.error(traceback.format_exc())
         return 1
     finally:
-        client1.exec_command(sudo=True, cmd=f"umount {fuse_mount_dir}", check_ec=False)
-        client1.exec_command(sudo=True, cmd=f"rm -rf {fuse_mount_dir}", check_ec=False)
-        client1.exec_command(
-            sudo=True, cmd=f"ceph fs set {fs_name} allow_standby_replay 0"
-        )
-        client1.exec_command(
-            sudo=True, cmd="ceph config set mon mon_allow_pool_delete true"
-        )
-        fs_util.remove_fs(client1, fs_name)
-        standby_node_obj = ceph_cluster.get_ceph_objects()
-        for node in standby_node_obj:
-            if node.node.hostname == standby_reply_mdss_objs[0].hostname:
-                fs_util.wait_for_host_online(client1, node)
-                break
+        if fuse_mount_dir and client1:
+            client1.exec_command(
+                sudo=True, cmd=f"umount {fuse_mount_dir}", check_ec=False
+            )
+            client1.exec_command(
+                sudo=True, cmd=f"rm -rf {fuse_mount_dir}", check_ec=False
+            )
+        if client1 and fs_name:
+            client1.exec_command(
+                sudo=True, cmd=f"ceph fs set {fs_name} allow_standby_replay 0"
+            )
+            client1.exec_command(
+                sudo=True, cmd="ceph config set mon mon_allow_pool_delete true"
+            )
+        if fs_util and client1 and fs_name:
+            fs_util.remove_fs(client1, fs_name)
+        if standby_reply_mdss_objs and fs_util and client1:
+            standby_node_obj = ceph_cluster.get_ceph_objects()
+            for node in standby_node_obj:
+                if node.node.hostname == standby_reply_mdss_objs[0].hostname:
+                    fs_util.wait_for_host_online(client1, node)
+                    break

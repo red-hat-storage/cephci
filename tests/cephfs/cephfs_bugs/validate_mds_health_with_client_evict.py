@@ -15,6 +15,10 @@ log = Log(__name__)
 
 
 def run(ceph_cluster, **kw):
+    fuse_mount_dir = None
+    client1 = None
+    fs_util = None
+    fs_name = None
     try:
         """
          CEPH-83591136 - Verify Ceph Health Warning for Slow MDS Requests After Cluster Installation.
@@ -86,15 +90,22 @@ def run(ceph_cluster, **kw):
         log.error(traceback.format_exc())
         return 1
     finally:
-        client1.exec_command(sudo=True, cmd=f"umount {fuse_mount_dir}", check_ec=False)
-        client1.exec_command(sudo=True, cmd=f"rm -rf {fuse_mount_dir}", check_ec=False)
-        client1.exec_command(
-            sudo=True, cmd=f"ceph fs set {fs_name} allow_standby_replay 0"
-        )
-        client1.exec_command(
-            sudo=True, cmd="ceph config set mon mon_allow_pool_delete true"
-        )
-        fs_util.remove_fs(client1, fs_name)
+        if fuse_mount_dir and client1:
+            client1.exec_command(
+                sudo=True, cmd=f"umount {fuse_mount_dir}", check_ec=False
+            )
+            client1.exec_command(
+                sudo=True, cmd=f"rm -rf {fuse_mount_dir}", check_ec=False
+            )
+        if client1 and fs_name:
+            client1.exec_command(
+                sudo=True, cmd=f"ceph fs set {fs_name} allow_standby_replay 0"
+            )
+            client1.exec_command(
+                sudo=True, cmd="ceph config set mon mon_allow_pool_delete true"
+            )
+        if fs_util and client1 and fs_name:
+            fs_util.remove_fs(client1, fs_name)
 
 
 def evict_unblock_client(fs_util, client1, fs_name, fuse_mount_dir):

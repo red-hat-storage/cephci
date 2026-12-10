@@ -24,6 +24,14 @@ def run(ceph_cluster, **kw):
     Returns :
     0 if succesful, 1 if any errors found.
     """
+    kernel_mounting_dir_1 = None
+    fuse_mounting_dir_1 = None
+    target_user_new = None
+    source_fs_new = None
+    target_fs_new = None
+    fs_mirroring_utils = None
+    source_clients = None
+    target_clients = None
 
     try:
         config = kw.get("config")
@@ -679,36 +687,39 @@ def run(ceph_cluster, **kw):
     finally:
         log.info("Clean up the system")
         log.info("Unmount the paths on source")
-        mounting_dirs = [
-            kernel_mounting_dir_1,
-            fuse_mounting_dir_1,
-        ]
-        for mounting_dir in mounting_dirs:
-            source_clients[0].exec_command(sudo=True, cmd=f"umount -l {mounting_dir}")
+        mounting_dirs = [d for d in (kernel_mounting_dir_1, fuse_mounting_dir_1) if d]
+        if source_clients:
+            for mounting_dir in mounting_dirs:
+                source_clients[0].exec_command(
+                    sudo=True, cmd=f"umount -l {mounting_dir}"
+                )
 
-        log.info("Delete the mounted paths")
-        mounting_dirs = [
-            kernel_mounting_dir_1,
-            fuse_mounting_dir_1,
-        ]
-        for mounting_dir in mounting_dirs:
-            source_clients[0].exec_command(sudo=True, cmd=f"rm -rf {mounting_dir}")
+            log.info("Delete the mounted paths")
+            for mounting_dir in mounting_dirs:
+                source_clients[0].exec_command(sudo=True, cmd=f"rm -rf {mounting_dir}")
 
-        log.info("Delete the users used for creating peer bootstrap")
-        fs_mirroring_utils.remove_user_used_for_peer_connection(
-            target_user_new, target_clients[0]
-        )
+        if fs_mirroring_utils and target_user_new and target_clients:
+            log.info("Delete the users used for creating peer bootstrap")
+            fs_mirroring_utils.remove_user_used_for_peer_connection(
+                target_user_new, target_clients[0]
+            )
 
         log.info("Delete filesystem on Source and Target Cluster")
-        source_clients[0].exec_command(
-            sudo=True, cmd="ceph config set mon mon_allow_pool_delete true"
-        )
-        target_clients[0].exec_command(
-            sudo=True, cmd="ceph config set mon mon_allow_pool_delete true"
-        )
-        source_clients[0].exec_command(
-            sudo=True, cmd=f"ceph fs volume rm {source_fs_new} --yes-i-really-mean-it"
-        )
-        target_clients[0].exec_command(
-            sudo=True, cmd=f"ceph fs volume rm {target_fs_new} --yes-i-really-mean-it"
-        )
+        if source_clients:
+            source_clients[0].exec_command(
+                sudo=True, cmd="ceph config set mon mon_allow_pool_delete true"
+            )
+            if source_fs_new:
+                source_clients[0].exec_command(
+                    sudo=True,
+                    cmd=f"ceph fs volume rm {source_fs_new} --yes-i-really-mean-it",
+                )
+        if target_clients:
+            target_clients[0].exec_command(
+                sudo=True, cmd="ceph config set mon mon_allow_pool_delete true"
+            )
+            if target_fs_new:
+                target_clients[0].exec_command(
+                    sudo=True,
+                    cmd=f"ceph fs volume rm {target_fs_new} --yes-i-really-mean-it",
+                )
