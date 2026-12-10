@@ -12,9 +12,11 @@ log = Log(__name__)
 def run(ceph_cluster, **kw):
     try:
         log.info(f"MetaData Information {log.metadata} in {__name__}")
-        fs_util = FsUtils(ceph_cluster)
-
+        test_data = kw.get("test_data")
         config = kw.get("config")
+        fs_util = FsUtils(ceph_cluster, test_data=test_data)
+        backends = FsUtils.get_client_backends(test_data, config)
+
         build = config.get("build", config.get("rhbuild"))
         clients = ceph_cluster.get_ceph_objects("client")
         fs_util.prepare_clients(clients, build)
@@ -27,40 +29,47 @@ def run(ceph_cluster, **kw):
             random.choice(string.ascii_lowercase + string.digits)
             for _ in list(range(10))
         )
-        fuse_mounting_dir = f"/mnt/cephfs_fuse{mounting_dir}/"
-        fs_util.fuse_mount(clients, fuse_mounting_dir)
+        fuse_mounting_dir = None
+        kernel_mounting_dir = None
 
-        mount_test_case(clients, fuse_mounting_dir)
+        if "fuse" in backends:
+            fuse_mounting_dir = f"/mnt/cephfs_fuse{mounting_dir}/"
+            fs_util.fuse_mount(clients, fuse_mounting_dir)
+            mount_test_case(clients, fuse_mounting_dir)
 
-        kernel_mounting_dir = f"/mnt/cephfs_kernel{mounting_dir}/"
-        mon_node_ips = fs_util.get_mon_node_ips()
-        fs_util.kernel_mount(clients, kernel_mounting_dir, ",".join(mon_node_ips))
+        if "kernel" in backends:
+            kernel_mounting_dir = f"/mnt/cephfs_kernel{mounting_dir}/"
+            mon_node_ips = fs_util.get_mon_node_ips()
+            fs_util.kernel_mount(clients, kernel_mounting_dir, ",".join(mon_node_ips))
+            mount_test_case(clients, kernel_mounting_dir)
 
-        mount_test_case(clients, kernel_mounting_dir)
+        if not fuse_mounting_dir and not kernel_mounting_dir:
+            log.error("No client backends enabled for cephfs_basic_tests")
+            return 1
 
         log.info("Cleaning up!-----")
 
-        # Clean up kernel mount
-        rc = fs_util.client_clean_up(
-            clients,  # kernel clients
-            [],  # no fuse clients
-            kernel_mounting_dir,
-            "umount",
-        )
-        if rc != 0:
-            raise CommandFailed("Kernel clients cleanup failed")
-        log.info("Kernel clients cleaned up successfully")
+        if kernel_mounting_dir:
+            rc = fs_util.client_clean_up(
+                clients,  # kernel clients
+                [],  # no fuse clients
+                kernel_mounting_dir,
+                "umount",
+            )
+            if rc != 0:
+                raise CommandFailed("Kernel clients cleanup failed")
+            log.info("Kernel clients cleaned up successfully")
 
-        # Clean up fuse mount
-        rc = fs_util.client_clean_up(
-            [],  # no kernel clients
-            clients,  # fuse clients
-            fuse_mounting_dir,
-            "umount",
-        )
-        if rc != 0:
-            raise CommandFailed("Fuse clients cleanup failed")
-        log.info("Fuse clients cleaned up successfully")
+        if fuse_mounting_dir:
+            rc = fs_util.client_clean_up(
+                [],  # no kernel clients
+                clients,  # fuse clients
+                fuse_mounting_dir,
+                "umount",
+            )
+            if rc != 0:
+                raise CommandFailed("Fuse clients cleanup failed")
+            log.info("Fuse clients cleaned up successfully")
         return 0
 
     except Exception as e:

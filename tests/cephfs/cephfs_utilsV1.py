@@ -30,7 +30,7 @@ from cli.ceph.ceph import Ceph
 from cli.cephadm.cephadm import CephAdm
 from cli.utilities.filesys import Mount
 from compute.openstack import get_openstack_driver
-from tests.cephfs.exceptions import ValueMismatchError
+from tests.cephfs.exceptions import MountBackendNotAllowed, ValueMismatchError
 from utility.log import Log
 from utility.retry import retry
 
@@ -835,7 +835,15 @@ class FsUtils(object):
 
         Exceptions:
             assertion error will occur if the device is not mounted
+            MountBackendNotAllowed: if fuse is disabled via cephfs_client_backends
         """
+        if not FsUtils.is_client_backend_allowed(
+            "fuse", self.test_data, kwargs.get("config")
+        ):
+            allowed = FsUtils.get_client_backends(self.test_data, kwargs.get("config"))
+            raise MountBackendNotAllowed(
+                f"fuse mount disabled by cephfs_client_backends (allowed={allowed})"
+            )
         for client in fuse_clients:
             log.info("Creating mounting dir:")
             client.exec_command(sudo=True, cmd="mkdir -p %s" % mount_point)
@@ -1068,7 +1076,15 @@ class FsUtils(object):
 
         Exceptions:
             assertion error will occur if the device is not mounted
+            MountBackendNotAllowed: if kernel is disabled via cephfs_client_backends
         """
+        if not FsUtils.is_client_backend_allowed(
+            "kernel", self.test_data, kwargs.get("config")
+        ):
+            allowed = FsUtils.get_client_backends(self.test_data, kwargs.get("config"))
+            raise MountBackendNotAllowed(
+                f"kernel mount disabled by cephfs_client_backends (allowed={allowed})"
+            )
         for client in kernel_clients:
             log.info("Creating mounting dir:")
             client.exec_command(sudo=True, cmd="mkdir -p %s" % mount_point)
@@ -1229,7 +1245,9 @@ class FsUtils(object):
                     check_ec=False,
                 )
                 log.info("Removing mounting directory:")
-                client.exec_command(sudo=True, cmd=f"rmdir {mounting_dir}")
+                client.exec_command(
+                    sudo=True, cmd=f"rmdir {mounting_dir}", check_ec=False
+                )
 
                 # If retain_keyring is not set, remove the keyring file and permissions
                 if not kwargs.get("retain_keyring", False):
@@ -1237,11 +1255,13 @@ class FsUtils(object):
                     client.exec_command(
                         sudo=True,
                         cmd=f"rm -rf /etc/ceph/ceph.client.{kwargs.get('client_name', client.node.hostname)}.keyring",
+                        check_ec=False,
                     )
                     log.info("Removing permissions:")
                     client.exec_command(
                         sudo=True,
                         cmd=f"ceph auth del client.{kwargs.get('client_name', client.node.hostname)}",
+                        check_ec=False,
                     )
 
                 client.exec_command(sudo=True, cmd="iptables -F", check_ec=False)
@@ -1561,14 +1581,64 @@ class FsUtils(object):
         Returns:
             bool, dict, list, str: The configuration value in the required format.
         """
-        if "custom-config" in test_data and isinstance(
-            test_data["custom-config"], list
+        if (
+            test_data
+            and "custom-config" in test_data
+            and isinstance(test_data["custom-config"], list)
         ):
             for config in test_data["custom-config"]:
                 key, value = config.split("=")
                 if key == key_name:
                     return FsUtils.parse_value(value.strip())
         return False
+
+    @staticmethod
+    def get_client_backends(test_data=None, config=None):
+        """
+        Return allowed CephFS client mount backends for a run/test.
+
+        Default: ``["fuse", "kernel"]``.
+        Run-level: ``--custom-config cephfs_client_backends=fuse``.
+        Per-test override (wins): ``config["client_backends"]`` as list or
+        comma-separated string.
+
+        Args:
+            test_data (dict, optional): run-level test_data with custom-config.
+            config (dict, optional): per-test kw["config"].
+
+        Returns:
+            list[str]: e.g. ``["fuse"]`` or ``["fuse", "kernel"]``.
+        """
+        default = ["fuse", "kernel"]
+        backends = None
+
+        if config:
+            raw = config.get("client_backends")
+            if raw:
+                if isinstance(raw, str):
+                    backends = [b.strip() for b in raw.split(",") if b.strip()]
+                elif isinstance(raw, (list, tuple)):
+                    backends = [str(b).strip() for b in raw if str(b).strip()]
+
+        if backends is None and test_data:
+            raw = FsUtils.get_custom_config_value(test_data, "cephfs_client_backends")
+            if raw:
+                if isinstance(raw, list):
+                    backends = [str(b).strip() for b in raw if str(b).strip()]
+                elif isinstance(raw, str):
+                    backends = [b.strip() for b in raw.split(",") if b.strip()]
+                else:
+                    backends = [str(raw).strip()]
+
+        if not backends:
+            backends = list(default)
+
+        return [b.lower() for b in backends]
+
+    @staticmethod
+    def is_client_backend_allowed(backend, test_data=None, config=None):
+        """Return True if ``backend`` is enabled for this run/test."""
+        return backend.lower() in FsUtils.get_client_backends(test_data, config)
 
     def create_fs(self, client, vol_name, validate=True, **kwargs):
         """
@@ -1610,25 +1680,30 @@ class FsUtils(object):
         cmd_out, cmd_rc = client.exec_command(
             sudo=True, cmd=fs_cmd, check_ec=kwargs.get("check_ec", True)
         )
-        if kwargs.get("check_ec", True) and validate:
+        # Skip validation when validate=False or create failed with check_ec=False.
+        do_validate = validate and (kwargs.get("check_ec", True) or cmd_rc == 0)
+        if do_validate:
             out, rc = client.exec_command(sudo=True, cmd="ceph fs ls --format json")
             volname_ls = json.loads(out)
             if vol_name not in [i["name"] for i in volname_ls]:
                 raise CommandFailed(f"Creation of filesystem: {vol_name} failed")
 
-        log.info("Validating the creation of pools")
-        outpools, rcpools = client.exec_command(
-            sudo=True,
-            cmd=f"ceph osd lspools | grep -E 'cephfs.{vol_name}.data|cephfs.{vol_name}.meta' | wc -l",
-        )
-        if outpools.strip() != "2":
-            raise CommandFailed(
-                f"Creation of pools: {vol_name} failed. Actual Output: {outpools}"
+            log.info("Validating the creation of pools")
+            outpools, rcpools = client.exec_command(
+                sudo=True,
+                cmd=(
+                    f"ceph osd lspools | grep -E "
+                    f"'cephfs.{vol_name}.data|cephfs.{vol_name}.meta' | wc -l"
+                ),
             )
-        log.info(f"Creation of pools for {vol_name} is successful")
+            if outpools.strip() != "2":
+                raise CommandFailed(
+                    f"Creation of pools: {vol_name} failed. Actual Output: {outpools}"
+                )
+            log.info(f"Creation of pools for {vol_name} is successful")
 
         apply_cmd = f"ceph orch apply mds {vol_name}"
-        if erasure and validate:
+        if erasure and do_validate:
             if kwargs.get("placement"):
                 apply_cmd += f" --placement='{kwargs.get('placement')}'"
             client.exec_command(

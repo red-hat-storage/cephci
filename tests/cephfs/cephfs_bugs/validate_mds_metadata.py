@@ -13,6 +13,10 @@ log = Log(__name__)
 
 
 def run(ceph_cluster, **kw):
+    fuse_mount_dir = None
+    fs_name = "cephfs_mds_metadata"
+    client1 = None
+    fs_util = None
     try:
         """
          CEPH-83583721 - Validate the details of all MDS servers are displayed with command `ceph mds metadata`.
@@ -40,7 +44,9 @@ def run(ceph_cluster, **kw):
         fs_util.prepare_clients(clients, build)
         fs_util.auth_list(clients)
         client1 = clients[0]
-        fs_name = "cephfs_mds_metadata"
+        client1.exec_command(
+            sudo=True, cmd="ceph fs flag set enable_multiple true", check_ec=False
+        )
         fs_util.create_fs(client1, fs_name)
         mds_nodes = ceph_cluster.get_nodes("mds")
         host_list = [node.hostname for node in mds_nodes]
@@ -119,15 +125,29 @@ def run(ceph_cluster, **kw):
         log.error(traceback.format_exc())
         return 1
     finally:
-        client1.exec_command(sudo=True, cmd=f"umount {fuse_mount_dir}", check_ec=False)
-        client1.exec_command(sudo=True, cmd=f"rm -rf {fuse_mount_dir}", check_ec=False)
-        client1.exec_command(
-            sudo=True, cmd=f"ceph fs set {fs_name} allow_standby_replay 0"
-        )
-        client1.exec_command(
-            sudo=True, cmd="ceph config set mon mon_allow_pool_delete true"
-        )
-        fs_util.remove_fs(client1, fs_name)
+        if client1:
+            if fuse_mount_dir:
+                client1.exec_command(
+                    sudo=True, cmd=f"umount {fuse_mount_dir}", check_ec=False
+                )
+                client1.exec_command(
+                    sudo=True, cmd=f"rm -rf {fuse_mount_dir}", check_ec=False
+                )
+            client1.exec_command(
+                sudo=True,
+                cmd=f"ceph fs set {fs_name} allow_standby_replay 0",
+                check_ec=False,
+            )
+            client1.exec_command(
+                sudo=True,
+                cmd="ceph config set mon mon_allow_pool_delete true",
+                check_ec=False,
+            )
+            if fs_util:
+                try:
+                    fs_util.remove_fs(client1, fs_name, validate=False, check_ec=False)
+                except Exception as cleanup_err:
+                    log.warning(f"Cleanup {fs_name} skipped/failed: {cleanup_err}")
 
 
 def get_info(json_output, fs_name):

@@ -20,6 +20,7 @@ def run(ceph_cluster, **kw):
     3. Disable enable_multiple if enabled and try creating filesystem
     4. Enable enable_multiple and try creating filesystem
     """
+    client1 = None
     try:
         test_data = kw.get("test_data")
         fs_util = FsUtils(ceph_cluster, test_data=test_data)
@@ -36,7 +37,7 @@ def run(ceph_cluster, **kw):
             return 1
         client1 = clients[0]
         total_fs = fs_util.get_fs_details(client1)
-        if len(total_fs) == 1:
+        if len(total_fs) >= 1:
             client1.exec_command(
                 sudo=True, cmd="ceph fs flag set enable_multiple false"
             )
@@ -63,9 +64,19 @@ def run(ceph_cluster, **kw):
         log.info(traceback.format_exc())
         return 1
     finally:
-        commands = [
-            "ceph config set mon mon_allow_pool_delete true",
-            "ceph fs volume rm cephfs_new --yes-i-really-mean-it",
-        ]
-        for command in commands:
-            client1.exec_command(sudo=True, cmd=command)
+        if client1:
+            client1.exec_command(
+                sudo=True,
+                cmd="ceph fs flag set enable_multiple true",
+                check_ec=False,
+            )
+            client1.exec_command(
+                sudo=True,
+                cmd="ceph config set mon mon_allow_pool_delete true",
+                check_ec=False,
+            )
+            client1.exec_command(
+                sudo=True,
+                cmd="ceph fs volume rm cephfs_new --yes-i-really-mean-it",
+                check_ec=False,
+            )

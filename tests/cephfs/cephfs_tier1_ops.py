@@ -63,8 +63,13 @@ def run(ceph_cluster, **kw):
 
     """
     try:
-        fs_util = FsUtils(ceph_cluster)
+        test_data = kw.get("test_data")
         config = kw.get("config")
+        fs_util = FsUtils(ceph_cluster, test_data=test_data)
+        backends = FsUtils.get_client_backends(test_data, config)
+        if "fuse" not in backends and "kernel" not in backends:
+            log.error("No client backends enabled for cephfs_tier1_ops")
+            return 1
         build = config.get("build", config.get("rhbuild"))
         clients = ceph_cluster.get_ceph_objects("client")
         log.info("checking Pre-requisites")
@@ -151,59 +156,66 @@ def run(ceph_cluster, **kw):
         log.info(
             "Mount 1 subvolumegroup/subvolume on kernal and 1 subvloume on Fuse → Client1"
         )
-        kernel_mounting_dir_1 = f"/mnt/cephfs_kernel{mounting_dir}_1/"
+        kernel_mounting_dir_1 = None
+        fuse_mounting_dir_1 = None
         mon_node_ips = fs_util.get_mon_node_ips()
-        log.info("Get the path of sub volume")
-        subvol_path, rc = clients[0].exec_command(
-            sudo=True,
-            cmd=f"ceph fs subvolume getpath {default_fs} subvol_1 subvolgroup_1",
-        )
-        fs_util.kernel_mount(
-            [clients[0]],
-            kernel_mounting_dir_1,
-            ",".join(mon_node_ips),
-            sub_dir=f"{subvol_path.strip()}",
-            extra_params=f",fs={default_fs}",
-        )
+        if "kernel" in backends:
+            kernel_mounting_dir_1 = f"/mnt/cephfs_kernel{mounting_dir}_1/"
+            log.info("Get the path of sub volume")
+            subvol_path, rc = clients[0].exec_command(
+                sudo=True,
+                cmd=f"ceph fs subvolume getpath {default_fs} subvol_1 subvolgroup_1",
+            )
+            fs_util.kernel_mount(
+                [clients[0]],
+                kernel_mounting_dir_1,
+                ",".join(mon_node_ips),
+                sub_dir=f"{subvol_path.strip()}",
+                extra_params=f",fs={default_fs}",
+            )
 
-        subvol_path, rc = clients[0].exec_command(
-            sudo=True, cmd=f"ceph fs subvolume getpath {default_fs} subvol_5"
-        )
-        fuse_mounting_dir_1 = f"/mnt/cephfs_fuse{mounting_dir}_1/"
-        fs_util.fuse_mount(
-            [clients[0]],
-            fuse_mounting_dir_1,
-            extra_params=f" -r {subvol_path.strip()} --client_fs {default_fs}",
-        )
+        if "fuse" in backends:
+            subvol_path, rc = clients[0].exec_command(
+                sudo=True, cmd=f"ceph fs subvolume getpath {default_fs} subvol_5"
+            )
+            fuse_mounting_dir_1 = f"/mnt/cephfs_fuse{mounting_dir}_1/"
+            fs_util.fuse_mount(
+                [clients[0]],
+                fuse_mounting_dir_1,
+                extra_params=f" -r {subvol_path.strip()} --client_fs {default_fs}",
+            )
 
         log.info(
             "Mount 1 subvolumeon kernal and 1 subvloumegroup/subvolume on Fuse → Client2"
         )
-        kernel_mounting_dir_2 = f"/mnt/cephfs_kernel{mounting_dir}_2/"
+        kernel_mounting_dir_2 = None
+        fuse_mounting_dir_2 = None
         mon_node_ips = fs_util.get_mon_node_ips()
-        log.info("Get the path of sub volume")
+        if "kernel" in backends:
+            kernel_mounting_dir_2 = f"/mnt/cephfs_kernel{mounting_dir}_2/"
+            log.info("Get the path of sub volume")
+            subvol_path, rc = clients[1].exec_command(
+                sudo=True, cmd=f"ceph fs subvolume getpath {default_fs} subvol_6"
+            )
+            fs_util.kernel_mount(
+                [clients[1]],
+                kernel_mounting_dir_2,
+                ",".join(mon_node_ips),
+                sub_dir=f"{subvol_path.strip()}",
+                extra_params=f",fs={default_fs}",
+            )
 
-        subvol_path, rc = clients[1].exec_command(
-            sudo=True, cmd=f"ceph fs subvolume getpath {default_fs} subvol_6"
-        )
-        fs_util.kernel_mount(
-            [clients[1]],
-            kernel_mounting_dir_2,
-            ",".join(mon_node_ips),
-            sub_dir=f"{subvol_path.strip()}",
-            extra_params=f",fs={default_fs}",
-        )
-
-        subvol_path, rc = clients[1].exec_command(
-            sudo=True,
-            cmd=f"ceph fs subvolume getpath {default_fs} subvol_2 subvolgroup_2",
-        )
-        fuse_mounting_dir_2 = f"/mnt/cephfs_fuse{mounting_dir}_2/"
-        fs_util.fuse_mount(
-            [clients[1]],
-            fuse_mounting_dir_2,
-            extra_params=f" -r {subvol_path.strip()} --client_fs {default_fs}",
-        )
+        if "fuse" in backends:
+            subvol_path, rc = clients[1].exec_command(
+                sudo=True,
+                cmd=f"ceph fs subvolume getpath {default_fs} subvol_2 subvolgroup_2",
+            )
+            fuse_mounting_dir_2 = f"/mnt/cephfs_fuse{mounting_dir}_2/"
+            fs_util.fuse_mount(
+                [clients[1]],
+                fuse_mounting_dir_2,
+                extra_params=f" -r {subvol_path.strip()} --client_fs {default_fs}",
+            )
 
         log.info(
             "CEPH-83624141: Run parallel IOs on subvolumegroup/subvolume on kernel client and subvolume in Fuse client"
@@ -252,72 +264,86 @@ def run(ceph_cluster, **kw):
         log.info(
             "On EC,Mount 1 subvolumegroup/subvolume on kernal and 1 subvloume on Fuse → Client2"
         )
+        kernel_mounting_dir_3 = None
+        fuse_mounting_dir_3 = None
         if build.startswith("5"):
-            kernel_mounting_dir_3 = f"/mnt/cephfs_kernel{mounting_dir}_EC_3/"
             mon_node_ips = fs_util.get_mon_node_ips()
-            log.info("Get the path of sub volume")
+            if "kernel" in backends:
+                kernel_mounting_dir_3 = f"/mnt/cephfs_kernel{mounting_dir}_EC_3/"
+                log.info("Get the path of sub volume")
+                subvol_path, rc = clients[0].exec_command(
+                    sudo=True,
+                    cmd="ceph fs subvolume getpath cephfs-ec subvol_3 subvolgroup_1",
+                )
+                fs_util.kernel_mount(
+                    [clients[0]],
+                    kernel_mounting_dir_3,
+                    ",".join(mon_node_ips),
+                    sub_dir=f"{subvol_path.strip()}",
+                    extra_params=",fs=cephfs-ec",
+                )
 
-            subvol_path, rc = clients[0].exec_command(
-                sudo=True,
-                cmd="ceph fs subvolume getpath cephfs-ec subvol_3 subvolgroup_1",
-            )
-            fs_util.kernel_mount(
-                [clients[0]],
-                kernel_mounting_dir_3,
-                ",".join(mon_node_ips),
-                sub_dir=f"{subvol_path.strip()}",
-                extra_params=",fs=cephfs-ec",
-            )
-
-            subvol_path, rc = clients[0].exec_command(
-                sudo=True, cmd="ceph fs subvolume getpath cephfs-ec subvol_7"
-            )
-            fuse_mounting_dir_3 = f"/mnt/cephfs_fuse{mounting_dir}_EC_3/"
-            fs_util.fuse_mount(
-                [clients[0]],
-                fuse_mounting_dir_3,
-                extra_params=f" -r {subvol_path.strip()} --client_fs cephfs-ec",
-            )
+            if "fuse" in backends:
+                subvol_path, rc = clients[0].exec_command(
+                    sudo=True, cmd="ceph fs subvolume getpath cephfs-ec subvol_7"
+                )
+                fuse_mounting_dir_3 = f"/mnt/cephfs_fuse{mounting_dir}_EC_3/"
+                fs_util.fuse_mount(
+                    [clients[0]],
+                    fuse_mounting_dir_3,
+                    extra_params=f" -r {subvol_path.strip()} --client_fs cephfs-ec",
+                )
 
         log.info(
             "On EC,Mount 1 subvolumeon kernal and 1 subvloumegroup/subvolume on Fuse → Client1"
         )
+        kernel_mounting_dir_4 = None
+        fuse_mounting_dir_4 = None
         if build.startswith("5"):
-            kernel_mounting_dir_4 = f"/mnt/cephfs_kernel{mounting_dir}_EC_4/"
             mon_node_ips = fs_util.get_mon_node_ips()
-            log.info("Get the path of sub volume")
+            if "kernel" in backends:
+                kernel_mounting_dir_4 = f"/mnt/cephfs_kernel{mounting_dir}_EC_4/"
+                log.info("Get the path of sub volume")
+                subvol_path, rc = clients[1].exec_command(
+                    sudo=True, cmd="ceph fs subvolume getpath cephfs-ec subvol_8"
+                )
+                fs_util.kernel_mount(
+                    [clients[1]],
+                    kernel_mounting_dir_4,
+                    ",".join(mon_node_ips),
+                    sub_dir=f"{subvol_path.strip()}",
+                    extra_params=",fs=cephfs-ec",
+                )
 
-            subvol_path, rc = clients[1].exec_command(
-                sudo=True, cmd="ceph fs subvolume getpath cephfs-ec subvol_8"
-            )
-            fs_util.kernel_mount(
-                [clients[1]],
-                kernel_mounting_dir_4,
-                ",".join(mon_node_ips),
-                sub_dir=f"{subvol_path.strip()}",
-                extra_params=",fs=cephfs-ec",
-            )
+            if "fuse" in backends:
+                subvol_path, rc = clients[1].exec_command(
+                    sudo=True,
+                    cmd="ceph fs subvolume getpath cephfs-ec subvol_4 subvolgroup_2",
+                )
+                fuse_mounting_dir_4 = f"/mnt/cephfs_fuse{mounting_dir}_EC_4/"
+                fs_util.fuse_mount(
+                    [clients[1]],
+                    fuse_mounting_dir_4,
+                    extra_params=f" -r {subvol_path.strip()} --client_fs cephfs-ec",
+                )
 
-            subvol_path, rc = clients[1].exec_command(
-                sudo=True,
-                cmd="ceph fs subvolume getpath cephfs-ec subvol_4 subvolgroup_2",
-            )
-            fuse_mounting_dir_4 = f"/mnt/cephfs_fuse{mounting_dir}_EC_4/"
-            fs_util.fuse_mount(
-                [clients[1]],
-                fuse_mounting_dir_4,
-                extra_params=f" -r {subvol_path.strip()} --client_fs cephfs-ec",
-            )
-
-        run_ios(clients[0], kernel_mounting_dir_1)
-        run_ios(clients[0], fuse_mounting_dir_1)
-        run_ios(clients[1], kernel_mounting_dir_2)
-        run_ios(clients[1], fuse_mounting_dir_2)
+        if kernel_mounting_dir_1:
+            run_ios(clients[0], kernel_mounting_dir_1)
+        if fuse_mounting_dir_1:
+            run_ios(clients[0], fuse_mounting_dir_1)
+        if kernel_mounting_dir_2:
+            run_ios(clients[1], kernel_mounting_dir_2)
+        if fuse_mounting_dir_2:
+            run_ios(clients[1], fuse_mounting_dir_2)
         if build.startswith("5"):
-            run_ios(clients[0], kernel_mounting_dir_3)
-            run_ios(clients[1], kernel_mounting_dir_4)
-            run_ios(clients[0], fuse_mounting_dir_3)
-            run_ios(clients[1], fuse_mounting_dir_4)
+            if kernel_mounting_dir_3:
+                run_ios(clients[0], kernel_mounting_dir_3)
+            if kernel_mounting_dir_4:
+                run_ios(clients[1], kernel_mounting_dir_4)
+            if fuse_mounting_dir_3:
+                run_ios(clients[0], fuse_mounting_dir_3)
+            if fuse_mounting_dir_4:
+                run_ios(clients[1], fuse_mounting_dir_4)
 
         log.info("Create Snapshots.Verify the snap ls")
         snapshot_list = [
@@ -413,33 +439,36 @@ def run(ceph_cluster, **kw):
             "Set File Level Quota on 2 directories under subvolume and Size Level Quota on "
             "under 2 directories under subvolume"
         )
-        subvol_path, rc = clients[0].exec_command(
-            sudo=True, cmd=f"ceph fs subvolume getpath {default_fs} subvol_9"
-        )
-        fuse_mounting_dir_5 = f"/mnt/cephfs_fuse{mounting_dir}_5/"
-        fs_util.fuse_mount(
-            [clients[1]],
-            fuse_mounting_dir_5,
-            extra_params=f" -r {subvol_path.strip()} --client_fs {default_fs}",
-        )
-        clients[1].exec_command(
-            sudo=True,
-            cmd=f"setfattr -n ceph.quota.max_files -v 10 {fuse_mounting_dir_5}",
-        )
-        clients[1].exec_command(
-            sudo=True, cmd=f"getfattr -n ceph.quota.max_files {fuse_mounting_dir_5}"
-        )
-        out, rc = clients[1].exec_command(
-            sudo=True,
-            cmd=f"cd {fuse_mounting_dir_5};touch quota{{1..15}}.txt",
-        )
-        log.info(out)
-        if clients[1].node.exit_status == 0:
-            log.warning(
-                "Quota set has been failed,Able to create more files."
-                "This is known limitation"
+        fuse_mounting_dir_5 = None
+        kernel_mounting_dir_5 = None
+        if "fuse" in backends:
+            subvol_path, rc = clients[0].exec_command(
+                sudo=True, cmd=f"ceph fs subvolume getpath {default_fs} subvol_9"
             )
-        if build.startswith("5"):
+            fuse_mounting_dir_5 = f"/mnt/cephfs_fuse{mounting_dir}_5/"
+            fs_util.fuse_mount(
+                [clients[1]],
+                fuse_mounting_dir_5,
+                extra_params=f" -r {subvol_path.strip()} --client_fs {default_fs}",
+            )
+            clients[1].exec_command(
+                sudo=True,
+                cmd=f"setfattr -n ceph.quota.max_files -v 10 {fuse_mounting_dir_5}",
+            )
+            clients[1].exec_command(
+                sudo=True, cmd=f"getfattr -n ceph.quota.max_files {fuse_mounting_dir_5}"
+            )
+            out, rc = clients[1].exec_command(
+                sudo=True,
+                cmd=f"cd {fuse_mounting_dir_5};touch quota{{1..15}}.txt",
+            )
+            log.info(out)
+            if clients[1].node.exit_status == 0:
+                log.warning(
+                    "Quota set has been failed,Able to create more files."
+                    "This is known limitation"
+                )
+        if build.startswith("5") and "kernel" in backends:
             subvol_path, rc = clients[0].exec_command(
                 sudo=True, cmd="ceph fs subvolume getpath cephfs-ec subvol_10"
             )
@@ -473,45 +502,56 @@ def run(ceph_cluster, **kw):
                 # return 1
 
         log.info("Clean up the system")
-        fs_util.client_clean_up(
-            "umount", kernel_clients=[clients[0]], mounting_dir=kernel_mounting_dir_1
-        )
-        fs_util.client_clean_up(
-            "umount", kernel_clients=[clients[1]], mounting_dir=kernel_mounting_dir_2
-        )
-        if build.startswith("5"):
+        if kernel_mounting_dir_1:
+            fs_util.client_clean_up(
+                "umount",
+                kernel_clients=[clients[0]],
+                mounting_dir=kernel_mounting_dir_1,
+            )
+        if kernel_mounting_dir_2:
+            fs_util.client_clean_up(
+                "umount",
+                kernel_clients=[clients[1]],
+                mounting_dir=kernel_mounting_dir_2,
+            )
+        if kernel_mounting_dir_3:
             fs_util.client_clean_up(
                 "umount",
                 kernel_clients=[clients[0]],
                 mounting_dir=kernel_mounting_dir_3,
             )
-
+        if kernel_mounting_dir_4:
             fs_util.client_clean_up(
                 "umount",
                 kernel_clients=[clients[1]],
                 mounting_dir=kernel_mounting_dir_4,
             )
+        if kernel_mounting_dir_5:
             fs_util.client_clean_up(
                 "umount",
                 kernel_clients=[clients[1]],
                 mounting_dir=kernel_mounting_dir_5,
             )
-        fs_util.client_clean_up(
-            "umount", fuse_clients=[clients[0]], mounting_dir=fuse_mounting_dir_1
-        )
-        fs_util.client_clean_up(
-            "umount", fuse_clients=[clients[1]], mounting_dir=fuse_mounting_dir_2
-        )
-        if build.startswith("5"):
+        if fuse_mounting_dir_1:
+            fs_util.client_clean_up(
+                "umount", fuse_clients=[clients[0]], mounting_dir=fuse_mounting_dir_1
+            )
+        if fuse_mounting_dir_2:
+            fs_util.client_clean_up(
+                "umount", fuse_clients=[clients[1]], mounting_dir=fuse_mounting_dir_2
+            )
+        if fuse_mounting_dir_3:
             fs_util.client_clean_up(
                 "umount", fuse_clients=[clients[0]], mounting_dir=fuse_mounting_dir_3
             )
+        if fuse_mounting_dir_4:
             fs_util.client_clean_up(
                 "umount", fuse_clients=[clients[1]], mounting_dir=fuse_mounting_dir_4
             )
-        fs_util.client_clean_up(
-            "umount", fuse_clients=[clients[1]], mounting_dir=fuse_mounting_dir_5
-        )
+        if fuse_mounting_dir_5:
+            fs_util.client_clean_up(
+                "umount", fuse_clients=[clients[1]], mounting_dir=fuse_mounting_dir_5
+            )
         clients[1].exec_command(
             sudo=True, cmd="ceph config set mon mon_allow_pool_delete true"
         )

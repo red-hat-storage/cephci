@@ -19,6 +19,9 @@ def run(ceph_cluster, **kw):
     2. Try to create a subvolume with the same name
     3. Try to create a subvolume group with the same name
     """
+    volume_name = None
+    client1 = None
+    fs_util = None
     try:
         tc = "CEPH-83573428"
         log.info(f"Running CephFS tests for BZ-{tc}")
@@ -40,6 +43,9 @@ def run(ceph_cluster, **kw):
             fs_util.create_fs(client1, fs_name)
         fs_util.auth_list([client1])
         fs_util.prepare_clients(clients, build)
+        client1.exec_command(
+            sudo=True, cmd="ceph fs flag set enable_multiple true", check_ec=False
+        )
 
         random_name = "".join(
             random.choice(string.ascii_lowercase + string.digits)
@@ -52,14 +58,16 @@ def run(ceph_cluster, **kw):
         fs_util.create_fs(client1, volume_name)
         fs_util.create_subvolume(client1, volume_name, subvolume_name)
         fs_util.create_subvolumegroup(client1, f"{fs_name}", subvolume_group_name)
-        output1, err1 = fs_util.create_fs(client1, volume_name, check_ec=False)
-        output2, err2 = fs_util.create_subvolume(
+        _out1, rc1 = fs_util.create_fs(
+            client1, volume_name, check_ec=False, validate=False
+        )
+        _out2, rc2 = fs_util.create_subvolume(
             client1, volume_name, subvolume_name, check_ec=False
         )
-        output3, err3 = fs_util.create_subvolumegroup(
+        _out3, rc3 = fs_util.create_subvolumegroup(
             client1, volume_name, subvolume_name, check_ec=False
         )
-        if output1 == 0 or output2 == 0 or output3 == 0:
+        if rc1 == 0 or rc2 == 0 or rc3 == 0:
             return 1
         return 0
 
@@ -67,3 +75,14 @@ def run(ceph_cluster, **kw):
         log.error(e)
         log.error(traceback.format_exc())
         return 1
+    finally:
+        if client1 and fs_util and volume_name:
+            client1.exec_command(
+                sudo=True,
+                cmd="ceph config set mon mon_allow_pool_delete true",
+                check_ec=False,
+            )
+            try:
+                fs_util.remove_fs(client1, volume_name, validate=False, check_ec=False)
+            except Exception as cleanup_err:
+                log.warning(f"Cleanup {volume_name} skipped/failed: {cleanup_err}")

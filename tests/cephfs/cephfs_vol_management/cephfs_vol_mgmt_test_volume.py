@@ -396,6 +396,10 @@ def test_volume_deletion_with_mon_allow_pool_delete_false(fs_util, client):
 
 
 def run(ceph_cluster, **kw):
+    fs_name_1 = None
+    fs_name_2 = None
+    client1 = None
+    fs_util = None
     try:
         tc = "CEPH-83604097"
         log.info(f"Running CephFS tests for BZ-{tc}")
@@ -421,6 +425,9 @@ def run(ceph_cluster, **kw):
 
         fs_name_1 = f"cephfs_1_{rand}"
         fs_name_2 = f"cephfs_2_{rand}"
+        client1.exec_command(
+            sudo=True, cmd="ceph fs flag set enable_multiple true", check_ec=False
+        )
         mon_node_ips = {"mon_addrs": fs_util.get_mon_node_ips()}
         log.info(mon_node_ips)
 
@@ -668,6 +675,16 @@ def run(ceph_cluster, **kw):
         return 1
 
     finally:
-        fs_util.remove_fs(client1, fs_name_1, validate=True)
-        fs_util.remove_fs(client1, fs_name_2, validate=True)
-        return 0
+        if client1 and fs_util:
+            client1.exec_command(
+                sudo=True,
+                cmd="ceph config set mon mon_allow_pool_delete true",
+                check_ec=False,
+            )
+            for vol in (fs_name_1, fs_name_2):
+                if not vol:
+                    continue
+                try:
+                    fs_util.remove_fs(client1, vol, validate=False, check_ec=False)
+                except Exception as cleanup_err:
+                    log.warning(f"Cleanup {vol} skipped/failed: {cleanup_err}")
