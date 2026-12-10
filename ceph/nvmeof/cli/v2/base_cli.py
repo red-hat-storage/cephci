@@ -108,16 +108,17 @@ class BaseCLI:
 
         # Gateway address
         # TODO: Remove this once we have a proper way to determine right argument for the command.
-        # ``top`` uses --server_address as an *output filter* (restrict to one GW),
-        # not as the RPC target. Auto-injecting would break multi-GW top samples
-        # and overwrite an explicit filter when traddr is absent (OR condition).
-        # Inject only when neither address flag is set, and never for top entity.
+        # ``server_address`` is the RPC target on Ceph > 20.1.0-145. ``traddr`` is the
+        # listener address. ``listener add`` sets ``traddr`` (and ``host_name``) but not
+        # ``server_address``; the RPC must still go to that gateway or it returns
+        # "Host name mismatch".
+        # ``top`` uses --server_address only as an output filter, so do not inject it.
         if entity != "top":
-            if not cmd_args.get("traddr") and not cmd_args.get("server_address"):
-                if self.get_ceph_version() > "20.1.0-145":
+            if self.get_ceph_version() > "20.1.0-145":
+                if not cmd_args.get("server_address"):
                     cmd_args["server_address"] = self.node.ip_address
-                else:
-                    cmd_args["traddr"] = self.node.ip_address
+            elif not cmd_args.get("traddr"):
+                cmd_args["traddr"] = self.node.ip_address
 
         # Image size flag: --rbd-image-size (9.2+ / >= 20.2.1); --size (older)
         if "rbd-image-size" in cmd_args:
