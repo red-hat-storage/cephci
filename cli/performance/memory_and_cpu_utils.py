@@ -1,6 +1,7 @@
 import os
 from threading import Thread
 
+from ceph.parallel import parallel
 from cli.utilities.configs import get_cephci_config
 from utility.log import Log
 
@@ -12,32 +13,41 @@ SCRIPT_PATH = "cli/performance/utilities/"
 SCRIPT_DST_PATH = "/home/"
 
 
+def _upload_logger_script(node):
+    """Upload the logger script to one node; returns presence (or an exception)."""
+    # Copy file only if not present, avoid repetitive copy
+    if SCRIPT not in node.get_dir_list(dir_path=f"{SCRIPT_DST_PATH}"):
+        node.upload_file(
+            sudo=True,
+            src=f"{SCRIPT_PATH}{SCRIPT}",
+            dst=f"{SCRIPT_DST_PATH}{SCRIPT}",
+        )
+
+        # Check if the upload was successful or not
+        if SCRIPT not in node.get_dir_list(dir_path=f"{SCRIPT_DST_PATH}"):
+            log.error(f"Failed to copy script to {node.hostname}")
+            return False
+        return True
+    log.info("Memory monitoring script already present, skipping copy")
+    return True
+
+
 def upload_mem_and_cpu_logger_script(cluster):
     """Check and upload memory_and_cpu_logger.py to servers if not present
+
+    Per-node uploads run in parallel; each node owns its own SSH connection,
+    so a sequential loop only serializes the SFTP transfers.
 
     Args:
      cluster(ceph): List of all nodes where script has to be uploaded
     """
-    is_present = []
-    for node in cluster:
-        # Copy file only if not present, avoid repetitive copy
-        if SCRIPT not in node.get_dir_list(dir_path=f"{SCRIPT_DST_PATH}"):
-            node.upload_file(
-                sudo=True,
-                src=f"{SCRIPT_PATH}{SCRIPT}",
-                dst=f"{SCRIPT_DST_PATH}{SCRIPT}",
-            )
-
-            # Check if the upload was successful or not
-            if SCRIPT not in node.get_dir_list(dir_path=f"{SCRIPT_DST_PATH}"):
-                is_present.append(False)
-                log.error(f"Failed to copy script to {node.hostname}")
-            else:
-                is_present.append(True)
-        else:
-            log.info("Memory monitoring script already present, skipping copy")
-            is_present.append(True)
-    return all(is_present)
+    results = []
+    with parallel() as p:
+        for node in cluster:
+            p.spawn(_upload_logger_script, node)
+        for result in p:
+            results.append(result)
+    return all(result is True for result in results)
 
 
 def start_logging_processes(ceph_cluster, test_name):
@@ -95,10 +105,13 @@ def stop_logging_process(ceph_cluster, logging_process, download_path, tracker):
         tracker(dict): Dict keeping track of each mon job
     """
     nodes = ceph_cluster.get_nodes()
-    for node in nodes:
-        # Set the stop_flag as 1 to stop the script running on the node
-        cmd = f"echo '1' > {SCRIPT_DST_PATH}status"
-        node.exec_command(cmd=cmd, sudo=True)
+    # Flip every node's stop flag in parallel; the logger threads exit once
+    # their commands notice the flag.
+    with parallel() as p:
+        for node in nodes:
+            # Set the stop_flag as 1 to stop the script running on the node
+            cmd = f"echo '1' > {SCRIPT_DST_PATH}status"
+            p.spawn(node.exec_command, cmd=cmd, sudo=True)
 
     # Wait for all the process to complete
     wait_for_logging_processes_to_stop(logging_process)
@@ -124,8 +137,9 @@ def download_logger_data_from_nodes(download_path, tracker):
         download_path(str): Path where the logs are to be downloaded
         tracker(dict): Tracker Dictionary containing nodes and files to be copied for each node
     """
-    try:
-        for node, files in tracker.items():
+
+    def _download_node_files(node, files):
+        try:
             for file in files:
                 src_file = f"/root/{file}.csv"
                 download_dir = (
@@ -136,9 +150,16 @@ def download_logger_data_from_nodes(download_path, tracker):
                     src=src_file, dst=f"{download_dir}/{file}.csv", sudo=True
                 )
                 log.info(f"Downloading {file} from {node.hostname} to {download_dir}")
-        log.info("All files downloaded from all the nodes")
-    except Exception:
-        log.error(f"Failed to download {file} from {node.hostname}")
+        except Exception as exc:  # noqa: broad - one node must not abort the rest
+            log.error(f"Failed to download logger data from {node.hostname}: {exc}")
+
+    # Per-node downloads in parallel: each node owns its own SSH connection
+    # and writes its own files, so a sequential loop only serializes the
+    # transfers on large fleets.
+    with parallel() as p:
+        for node, files in tracker.items():
+            p.spawn(_download_node_files, node, files)
+    log.info("All files downloaded from all the nodes")
 
 
 def _get_process_list_to_monitor():
