@@ -8,12 +8,13 @@ import requests
 
 from ceph.ceph import CommandFailed
 from ceph.ceph_admin import CephAdmin
-from ceph.ceph_admin.common import fetch_method, parallel_for_nodes
+from ceph.ceph_admin.common import fetch_method
 from ceph.ceph_admin.helper import (
     file_or_path_exists,
     get_cluster_state,
     get_hosts_deployed,
 )
+from ceph.parallel import parallel_for_nodes
 from utility.log import Log
 
 log = Log(__name__)
@@ -595,8 +596,10 @@ def validate_log_file_generation(cls):
     def _ceph_volume_log_exists(node):
         return node, file_or_path_exists(node, ceph_volume_log)
 
-    # cephadm.log must exist on every deployed host. No retries.
-    for node, exists in parallel_for_nodes(deployed, _cephadm_log_exists, cls.config):
+    # cephadm.log must exist on every deployed host. No retries. These are
+    # sub-second existence checks, so the pacing knobs meant for heavy
+    # bootstrap work are deliberately not forwarded (config=None).
+    for node, exists in parallel_for_nodes(deployed, _cephadm_log_exists):
         if not exists:
             raise BootStrapValidationFailure(
                 f"cephadm.log is not present in the node {node.ip_address}"
@@ -618,9 +621,7 @@ def validate_log_file_generation(cls):
             sleep(interval)
         pending = {
             node
-            for node, exists in parallel_for_nodes(
-                pending, _ceph_volume_log_exists, cls.config
-            )
+            for node, exists in parallel_for_nodes(pending, _ceph_volume_log_exists)
             if not exists
         }
 

@@ -107,7 +107,9 @@ def build_append_cmds(path, content, chunk_size=APPEND_CHUNK_BYTES):
     quoting is involved. ``exec_command`` dispatches the command string as a
     single SSH exec request, so large payloads are split into bounded
     chunks; concatenating every chunk's decoded output reproduces
-    ``content`` exactly. Payloads of one chunk yield a single command.
+    ``content`` byte-for-byte (the payload is sliced on its encoded form, so
+    multi-byte characters split across chunks reassemble exactly). Payloads
+    of one chunk yield a single command.
 
     Args:
         path (str): Remote file to append to (created when absent)
@@ -116,14 +118,20 @@ def build_append_cmds(path, content, chunk_size=APPEND_CHUNK_BYTES):
 
     Returns: list of self-contained shell commands (list)
     """
+    payload = content.encode()
     cmds = []
-    for offset in range(0, len(content), chunk_size):
-        chunk = content[offset : offset + chunk_size]
+    for offset in range(0, len(payload), chunk_size):
+        chunk = payload[offset : offset + chunk_size]
         cmds.append(
-            f"echo '{base64.b64encode(chunk.encode()).decode()}'"
-            f" | base64 -d >> {path}"
+            f"echo '{base64.b64encode(chunk).decode()}'" f" | base64 -d >> {path}"
         )
     return cmds
+
+
+# Prepended to every packed call so an intermediate line failing aborts the
+# script with a non-zero exit status; without it the packed call would
+# report only the last line's exit status and swallow earlier failures.
+FAIL_FAST_PREFIX = "set -e\n"
 
 
 def pack_exec_cmds(cmds, max_cmd_bytes=MAX_EXEC_CMD_BYTES):
@@ -131,22 +139,38 @@ def pack_exec_cmds(cmds, max_cmd_bytes=MAX_EXEC_CMD_BYTES):
 
     Order is preserved and only adjacent lines are merged. Each packed call
     stays under ``max_cmd_bytes`` so the exec request remains below the SSH
-    per-packet limit even when a line on its own approaches the bound.
+    per-packet limit even when a line on its own approaches the bound, and
+    is prefixed with ``set -e`` so any failing line aborts the call instead
+    of being masked by a successful last line.
 
     Args:
         cmds (list): Shell command lines, in execution order
         max_cmd_bytes (int): Length bound per packed call
 
+    Raises:
+        ValueError: when a single line cannot fit one packed call
+
     Returns: list of packed command strings (list)
     """
+    # Room left for a line once the fail-fast prefix is accounted for.
+    prefix_len = len(FAIL_FAST_PREFIX.encode())
+    line_budget = max_cmd_bytes - prefix_len
+
+    for cmd in cmds:
+        if len(cmd.encode()) > line_budget:
+            raise ValueError(
+                f"command of {len(cmd.encode())} bytes cannot fit a "
+                f"{max_cmd_bytes}-byte exec call: {cmd[:64]!r}..."
+            )
+
     packed, buf = [], ""
     for cmd in cmds:
         candidate = cmd if not buf else f"{buf}\n{cmd}"
-        if buf and len(candidate.encode()) > max_cmd_bytes:
+        if buf and prefix_len + len(candidate.encode()) > max_cmd_bytes:
             packed.append(buf)
             buf = cmd
         else:
             buf = candidate
     if buf:
         packed.append(buf)
-    return packed
+    return [FAIL_FAST_PREFIX + call for call in packed]

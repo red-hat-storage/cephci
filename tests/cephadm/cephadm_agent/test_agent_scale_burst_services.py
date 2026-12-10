@@ -262,13 +262,15 @@ def _deploy_rgw_fastec(ceph_cluster, installer, scale, timings, orch) -> None:
     for placement in zone_info.get("placement_pools") or []:
         if placement.get("key") == placement_id:
             val = placement.get("val") or {}
-            # newer releases keep data_pool under the STANDARD storage class
+            # Newer releases keep data_pool under the STANDARD storage class.
+            # When that layout is present it is authoritative -- a stale
+            # top-level data_pool must not short-circuit the check.
             storage_classes = val.get("storage_classes") or {}
-            standard = storage_classes.get("STANDARD") or {}
-            data_pool_ok = (
-                val.get("data_pool") == data_pool
-                or standard.get("data_pool") == data_pool
-            )
+            if storage_classes:
+                standard = storage_classes.get("STANDARD") or {}
+                data_pool_ok = standard.get("data_pool") == data_pool
+            else:
+                data_pool_ok = val.get("data_pool") == data_pool
     if not data_pool_ok:
         raise AssertionError(
             "rgw zone placement does not use data pool {0}: {1}".format(

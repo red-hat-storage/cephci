@@ -9,7 +9,10 @@ node even for a few hundred bytes. On a 249-node fleet the two loops cost
 - both phases run through parallel_for_nodes, forwarding the config so the
   pacing knobs apply here as well
 - distribution is plain exec commands; sudo is used only for /etc/hosts
-- base64 chunking reproduces the payload exactly and stays bounded per exec
+- base64 chunking reproduces the payload exactly (byte-for-byte, even when
+  multi-byte characters split across chunks) and stays bounded per exec
+- every packed exec is fail-fast: an intermediate line failing aborts the
+  call instead of being masked by a successful last line
 - no remote_file/SFTP call is made anymore
 
 Everything is mocked, so no cluster is needed.
@@ -19,10 +22,13 @@ import base64
 import re
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from ceph.ceph import Ceph
 from ceph.parallel import parallel_for_nodes
 from cli.utilities.ssh_keys import (
     APPEND_CHUNK_BYTES,
+    FAIL_FAST_PREFIX,
     MAX_EXEC_CMD_BYTES,
     build_append_cmds,
     pack_exec_cmds,
@@ -76,20 +82,40 @@ class TestBuildAppendCmds:
     def test_empty_content_yields_no_commands(self):
         assert build_append_cmds("/etc/hosts", "") == []
 
+    def test_multibyte_payload_chunks_on_bytes_and_roundtrips(self):
+        # 4-byte UTF-8 characters sliced on encoded bytes split mid-character
+        content = "𐍈" * 100  # 400 bytes, 4 bytes per character
+        cmds = build_append_cmds("/etc/hosts", content, chunk_size=64)
+        assert len(cmds) == -(-len(content.encode()) // 64)
+        decoded = b"".join(
+            base64.b64decode(APPEND_RE.match(cmd).group("b64")) for cmd in cmds
+        )
+        assert decoded == content.encode()
+        assert all(len(cmd.encode()) < MAX_EXEC_CMD_BYTES for cmd in cmds)
+
 
 class TestPackExecCmds:
-    def test_adjacent_small_lines_merge_into_one_call(self):
+    def test_adjacent_small_lines_merge_into_one_fail_fast_call(self):
         cmds = ["true", "echo one", "echo two", "chmod 400 x"]
-        assert pack_exec_cmds(cmds) == ["\n".join(cmds)]
+        assert pack_exec_cmds(cmds) == [FAIL_FAST_PREFIX + "\n".join(cmds)]
 
     def test_bound_is_respected_and_order_kept(self):
-        big = "x" * (MAX_EXEC_CMD_BYTES - 8)  # bound minus room for "true\n"
+        # 7 bytes are reserved for the fail-fast prefix on every call.
+        big = "x" * (MAX_EXEC_CMD_BYTES - len(FAIL_FAST_PREFIX) - 1)
         cmds = ["true", big, "echo tail"]
         packed = pack_exec_cmds(cmds)
-        assert len(packed) == 2  # 'true'+big cannot also absorb 'echo tail'
-        assert packed[0] == f"true\n{big}"
-        assert packed[1] == "echo tail"
+        # neither 'true'+big nor big+'echo tail' fit alongside the prefix
+        assert len(packed) == 3
+        assert packed[0] == f"{FAIL_FAST_PREFIX}true"
+        assert packed[1] == f"{FAIL_FAST_PREFIX}{big}"
+        assert packed[2] == f"{FAIL_FAST_PREFIX}echo tail"
+        assert all(c.startswith(FAIL_FAST_PREFIX) for c in packed)
         assert all(len(c.encode()) <= MAX_EXEC_CMD_BYTES for c in packed)
+
+    def test_oversized_line_is_rejected(self):
+        oversized = "x" * MAX_EXEC_CMD_BYTES
+        with pytest.raises(ValueError):
+            pack_exec_cmds(["true", oversized])
 
     def test_no_commands_yield_no_calls(self):
         assert pack_exec_cmds([]) == []
@@ -135,9 +161,10 @@ class TestSetupSshKeysFanout:
             assert len(user_calls) == 1 and len(sudo_calls) == 1
 
             user_cmd = user_calls[0].kwargs["cmd"]
+            assert user_cmd.startswith(FAIL_FAST_PREFIX)
             # the legacy config-permission loosener must not fail the pack
             assert "[ -f ~/.ssh/config ] && chmod 700 ~/.ssh/config || true" in (
-                user_cmd.splitlines()[0]
+                user_cmd
             )
             assert user_cmd.splitlines()[-1] == (
                 "chmod 600 ~/.ssh/authorized_keys && chmod 400 ~/.ssh/config"

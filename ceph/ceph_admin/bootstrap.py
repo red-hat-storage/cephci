@@ -39,7 +39,8 @@ from utility.utils import (
 )
 
 from ..ceph import CommandFailed, ResourceNotFoundError
-from .common import config_dict_to_string, parallel_for_nodes
+from ..parallel import parallel_for_nodes
+from .common import config_dict_to_string
 from .helper import GenerateServiceSpec, create_ceph_config_file, validate_spec_services
 from .typing_ import CephAdmProtocol
 

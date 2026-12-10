@@ -2,10 +2,6 @@
 
 from typing import Dict
 
-# Moved to ceph.parallel so ceph.ceph can import it without a cycle;
-# kept importable from here for the existing call sites.
-from ceph.parallel import parallel_for_nodes  # noqa: F401
-
 
 def config_dict_to_string(data: Dict) -> str:
     """
