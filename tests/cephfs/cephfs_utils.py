@@ -2314,9 +2314,15 @@ mds standby for rank = 1
                 if args:
                     if "umount" in args:
                         log.info("Unmounting fuse client:")
+                        # el10: fuse3 provides fusermount3; classic fusermount may be absent
                         client.exec_command(
                             sudo=True,
-                            cmd="fusermount -u %s -z" % mounting_dir,
+                            cmd=(
+                                "if command -v fusermount3 >/dev/null; then "
+                                "fusermount3 -u '%s' -z; "
+                                "else fusermount -u '%s' -z; fi"
+                                % (mounting_dir, mounting_dir)
+                            ),
                             check_ec=False,
                         )
                         FsUtils.wait_until_umount_succeeds(client, mounting_dir)
@@ -2415,8 +2421,15 @@ mds standby for rank = 1
                 if args:
                     if "umount" in args:
                         log.info("Unmounting fuse client:")
+                        # el10: fuse3 provides fusermount3; classic fusermount may be absent
                         client.exec_command(
-                            sudo=True, cmd="fusermount -u %s -z" % mounting_dir
+                            sudo=True,
+                            cmd=(
+                                "if command -v fusermount3 >/dev/null; then "
+                                "fusermount3 -u '%s' -z; "
+                                "else fusermount -u '%s' -z; fi"
+                                % (mounting_dir, mounting_dir)
+                            ),
                         )
                         log.info("Removing mounting directory:")
                         client.exec_command(sudo=True, cmd="rmdir %s" % mounting_dir)

@@ -36,6 +36,8 @@ def run(ceph_cluster, **kw):
     Umount and remove data
     set back the crush to older values
     """
+    fuse_mounting_dir_1 = None
+    crush_backup_saved = False
     try:
         test_data = kw.get("test_data")
         fs_util = FsUtils(ceph_cluster, test_data=test_data)
@@ -56,24 +58,26 @@ def run(ceph_cluster, **kw):
             )
             return 1
         client1 = clients[0]
-        log.info("Install ceph-base as we require while generating crush map")
-        try:
+        out, _ = client1.exec_command(
+            sudo=True, cmd="command -v crushtool", check_ec=False
+        )
+        if not str(out).strip():
+            log.info("Install ceph-base as we require crushtool for crush map ops")
             client1.exec_command(
                 sudo=True,
                 cmd=(
                     "dnf install ceph-base -y --setopt=tsflags=noscripts "
                     "--setopt=max_parallel_downloads=10 --nogpgcheck"
                 ),
-                check_ec=False,
             )
-        except Exception as e:
-            log.error(e)
-            log.error(traceback.format_exc())
-            client1.exec_command(sudo=True, cmd="rpm -qa | grep ceph-base")
-            out, rc = client1.exec_command(
-                sudo=True, cmd="pgrep -f 'yum install ceph-base'"
+            out, _ = client1.exec_command(
+                sudo=True, cmd="command -v crushtool", check_ec=False
             )
-            client1.exec_command(sudo=True, cmd=f"kill -9 {out}")
+            if not str(out).strip():
+                raise CommandFailed(
+                    "crushtool not found after installing ceph-base; "
+                    "cannot decode/compile crush maps"
+                )
 
         fs_name = "cephfs" if not erasure else "cephfs-ec"
         fs_details = fs_util.get_fs_info(client1, fs_name)
@@ -99,6 +103,7 @@ def run(ceph_cluster, **kw):
         client1.exec_command(
             sudo=True, cmd="ceph osd getcrushmap > crush.map_initial.bin"
         )
+        crush_backup_saved = True
 
         log.info("Create root1 and root2 buckets")
         client1.exec_command(sudo=True, cmd="ceph osd crush add-bucket root1 root")
@@ -308,11 +313,13 @@ def run(ceph_cluster, **kw):
         log.error(traceback.format_exc())
         return 1
     finally:
-        fs_util.client_clean_up(
-            "umount", fuse_clients=[clients[0]], mounting_dir=fuse_mounting_dir_1
-        )
-        client1.exec_command(
-            sudo=True, cmd="ceph osd setcrushmap -i crush.map_initial.bin"
-        )
-        out, rc = client1.exec_command(sudo=True, cmd="ceph osd tree")
-        log.info(f"\n{out}")
+        if fuse_mounting_dir_1:
+            fs_util.client_clean_up(
+                "umount", fuse_clients=[clients[0]], mounting_dir=fuse_mounting_dir_1
+            )
+        if crush_backup_saved:
+            client1.exec_command(
+                sudo=True, cmd="ceph osd setcrushmap -i crush.map_initial.bin"
+            )
+            out, rc = client1.exec_command(sudo=True, cmd="ceph osd tree")
+            log.info(f"\n{out}")
