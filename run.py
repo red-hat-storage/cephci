@@ -691,7 +691,6 @@ def run(args):
     console_log_level = args.get("--log-level")
     log_directory = args.get("--log-dir")
     disable_console_log = args.get("--disable-console-log") or False
-    post_to_report_portal = args.get("--report-portal")
 
     # Get Perf and CPU mon param
     enable_perf_mon = args.get("--monitor-performance") or False
@@ -1098,7 +1097,6 @@ def run(args):
                 "end": run_end_time.strftime("%d %B %Y , %I:%M:%S %p"),
                 "total": f"{int(duration[0])} mins, {int(duration[1])} secs",
             }
-            send_to_cephci = post_results or post_to_report_portal
             info = {
                 "status": "Fail",
                 "trace": (traceback.format_exc(limit=2)).split("\n"),
@@ -1110,7 +1108,6 @@ def run(args):
                 "run_directory": run_dir,
                 "total_time": total_time,
                 "info": info,
-                "send_to_cephci": send_to_cephci,
                 "prefix": instances_name,
             }
             email_results(test_result=test_res)
@@ -1514,7 +1511,6 @@ def run(args):
 
     print("\nAll test logs located here: {base}".format(base=url_base))
     print_results(tcs)
-    send_to_cephci = post_results  # or post_to_report_portal
     run_end_time = datetime.datetime.now()
     duration = divmod((run_end_time - run_start_time).total_seconds(), 60)
     total_time = {
@@ -1534,7 +1530,6 @@ def run(args):
         "run_directory": run_dir,
         "total_time": total_time,
         "info": info,
-        "send_to_cephci": send_to_cephci,
         "cluster_info": cluster_info,
         "prefix": instances_name,
     }
