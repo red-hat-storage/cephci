@@ -713,8 +713,14 @@ def start_worker(node, cfg: Dict[str, Any]) -> None:
     )
     node.exec_command(
         sudo=True,
+        # < /dev/null is essential: without it the running worker holds
+        # the sshd session's stdin open, so the controller blocks ~120s
+        # per worker start (run 249/test5: NFS-client starts took ~123s
+        # each — 32 minutes to start 30 workers — while workers that died
+        # instantly returned in 0.25s).
         cmd=(
-            "cd {0} && nohup python3 {1} --config {2} > {3} 2>&1 & " "echo $! > {4}"
+            "cd {0} && nohup python3 {1} --config {2} < /dev/null > {3} 2>&1 & "
+            "echo $! > {4}"
         ).format(
             WORKER_DIR, paths["script"], paths["config"], paths["log"], paths["pid"]
         ),
@@ -749,6 +755,46 @@ def read_worker_stats(node) -> Dict[str, Any]:
         return json.loads(out) if out and out.strip() else {}
     except ValueError:
         return {}
+
+
+def worker_failure_detail(node) -> str:
+    """Best-effort per-node failure text: worker stats + worker.log tail.
+
+    TC-B3/TC-B4 only probe liveness (``kill -0``), so a worker that died
+    during init used to surface as a bare hostname in "IO workers died
+    during fill" — while the real error ("init failed: ...") sat in the
+    worker's stats file on the client. Read it, along with the tail of
+    the worker log, whenever a worker is dead or misbehaving.
+    """
+    try:
+        stats = read_worker_stats(node)
+        interesting = {
+            key: stats.get(key)
+            for key in (
+                "transport",
+                "mode",
+                "errors",
+                "last_error",
+                "fill_ops_write",
+                "fill_bytes_written",
+                "steady_ops_read",
+                "steady_ops_write",
+            )
+            if stats.get(key)
+        }
+        tail, _ = node.exec_command(
+            sudo=True,
+            cmd="tail -n 20 {0} 2>/dev/null".format(worker_paths(node)["log"]),
+            check_ec=False,
+        )
+        parts = ["stats: {0}".format(json.dumps(interesting))]
+        if (tail or "").strip():
+            parts.append(
+                "worker.log tail: {0}".format(" | ".join(tail.splitlines()[-20:]))
+            )
+        return "; ".join(parts)
+    except Exception as exc:  # diagnostics must never mask the real failure
+        return "worker diagnostics unavailable ({0})".format(exc)
 
 
 def stop_worker(node, timeout: float = 120.0) -> Dict[str, Any]:
