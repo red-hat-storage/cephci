@@ -1,4 +1,4 @@
-# global conf : /conf/tentacle/rgw_multisite.yaml
+# global-conf: conf/umbrella/rgw/rgw_multisite_ec2+2.yaml
 # Rgw multisite deployed with rgw module method
 tests:
   - test:
@@ -47,6 +47,21 @@ tests:
                   service: osd
                   args:
                     all-available-devices: true
+              - config:
+                  args:
+                    - "ceph osd erasure-code-profile set rgwec22_4 k=2 m=2"
+                    - "crush-failure-domain=host crush-device-class=hdd"
+                  command: shell
+              - config:
+                  args:
+                    - "ceph osd pool create primary.rgw.buckets.data 32 32"
+                    - "erasure rgwec22_4"
+                  command: shell
+              - config:
+                  args:
+                    - "ceph osd pool application enable"
+                    - "primary.rgw.buckets.data rgw"
+                  command: shell
         ceph-sec:
           config:
             verify_cluster_health: true
@@ -84,6 +99,21 @@ tests:
                   service: osd
                   args:
                     all-available-devices: true
+              - config:
+                  args:
+                    - "ceph osd erasure-code-profile set rgwec22_4 k=2 m=2"
+                    - "crush-failure-domain=host crush-device-class=hdd"
+                  command: shell
+              - config:
+                  args:
+                    - "ceph osd pool create secondary.rgw.buckets.data 32 32"
+                    - "erasure rgwec22_4"
+                  command: shell
+              - config:
+                  args:
+                    - "ceph osd pool application enable"
+                    - "secondary.rgw.buckets.data rgw"
+                  command: shell
       desc: RHCS cluster deployment using cephadm.
       polarion-id: CEPH-83575222
       destroy-cluster: false
@@ -158,7 +188,7 @@ tests:
           config:
             command: add
             id: client.1
-            node: node6
+            node: node4
             install_packages:
               - ceph-common
             copy_admin_keyring: true
@@ -166,7 +196,7 @@ tests:
           config:
             command: add
             id: client.1
-            node: node6
+            node: node4
             install_packages:
               - ceph-common
             copy_admin_keyring: true
@@ -181,15 +211,15 @@ tests:
         ceph-pri:
           config:
             haproxy_clients:
-              - node6
+              - node4
             rgw_endpoints:
-              - node5:80
+              - node3:80
         ceph-sec:
           config:
             haproxy_clients:
-              - node6
+              - node4
             rgw_endpoints:
-              - node5:80
+              - node3:80
       desc: "Configure HAproxy"
       module: haproxy.py
       name: "Configure HAproxy"
@@ -202,9 +232,9 @@ tests:
             role: client
             commands:
               - "ceph mgr module enable rgw"
-              - "ceph rgw realm bootstrap --realm-name india --zonegroup-name shared --zone-name primary --port 80 --placement=\"{node:node5}\" --start-radosgw"
+              - "ceph rgw realm bootstrap --realm-name india --zonegroup-name shared --zone-name primary --port 80 --placement=\"{node:node3}\" --start-radosgw"
               - "radosgw-admin realm default --rgw-realm=india"
-              - "radosgw-admin zone modify --rgw-realm=india --rgw-zonegroup=shared --rgw-zone=primary --endpoints=http://{node_ip:node5}:80"
+              - "radosgw-admin zone modify --rgw-realm=india --rgw-zonegroup=shared --rgw-zone=primary --endpoints=http://{node_ip:node3}:80"
               - "radosgw-admin period update --rgw-realm=india --commit"
               - "ceph config set client.rgw.{daemon_id:india.primary} rgw_realm india"
               - "ceph config set client.rgw.{daemon_id:india.primary} rgw_zonegroup shared"
@@ -218,7 +248,7 @@ tests:
               src: /home/cephuser/realm-token.txt
               dest: /tmp/realm-token.txt
               dest_cluster: ceph-sec
-              dest_node: node6
+              dest_node: node4
         ceph-sec:
           config:
             cephadm: false
@@ -231,13 +261,13 @@ tests:
                 rgw_realm_token: $TOKEN
                 placement:
                   hosts:
-                    - {node:node5}
+                    - {node:node3}
                 spec:
                   rgw_frontend_port: 80
                 EOF
               - "ceph mgr module enable rgw"
               - "ceph rgw zone create -i /tmp/zone-spec.yaml"
-              - "radosgw-admin zone modify --rgw-realm=india --rgw-zonegroup=shared --rgw-zone=secondary --endpoints=http://{node_ip:node5}:80"
+              - "radosgw-admin zone modify --rgw-realm=india --rgw-zonegroup=shared --rgw-zone=secondary --endpoints=http://{node_ip:node3}:80"
               - "radosgw-admin realm default --rgw-realm=india"
               - "radosgw-admin period update --rgw-realm=india --commit"
               - "ceph config set client.rgw rgw_verify_ssl False"
@@ -255,13 +285,35 @@ tests:
       abort-on-fail: true
       clusters:
         ceph-pri:
-          config: {}
-        ceph-sec:
-          config: {}
-      desc: Verify RGW multisite configuration
+          config:
+            cephadm: true
+            commands:
+              - "radosgw-admin sync status"
+              - "ceph -s"
+              - "radosgw-admin realm list"
+              - "radosgw-admin zonegroup list"
+              - "radosgw-admin zone list"
+      desc: Retrieve the configured environment details
       polarion-id: CEPH-83575227
-      module: verify_multisite_config.py
-      name: verify multisite configuration
+      module: exec.py
+      name: get shared realm info on primary
+
+  - test:
+      abort-on-fail: true
+      clusters:
+        ceph-sec:
+          config:
+            cephadm: true
+            commands:
+              - "radosgw-admin sync status"
+              - "ceph -s"
+              - "radosgw-admin realm list"
+              - "radosgw-admin zonegroup list"
+              - "radosgw-admin zone list"
+      desc: Retrieve the configured environment details
+      polarion-id: CEPH-83575227
+      module: exec.py
+      name: get shared realm info on secondary
 
   - test:
       clusters:
