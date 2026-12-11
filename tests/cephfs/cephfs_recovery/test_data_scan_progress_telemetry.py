@@ -71,10 +71,14 @@ def _check_single_worker_phases(client, recovery, fs_name):
             errors.append(f"{name}: event missing progress field")
         if not res["console"].strip():
             errors.append(f"empty console log for {name}")
+        msg = (final or {}).get("message", "") if final else ""
         log.info(
             f"{name}: event={bool(final)} samples={len(res['samples'])} "
             f"eta_or_rate={progress_utils.event_has_eta_or_rate(final) if final else False}"
         )
+        log.info(f"{name}: full progress event message={msg!r}")
+        if final:
+            log.info(f"{name}: full progress event={final}")
     return errors
 
 
