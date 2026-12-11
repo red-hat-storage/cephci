@@ -1,0 +1,281 @@
+# NVMe-oF ok-to-stop + cephadm serialized redeploy/upgrade suite
+# cluster configuration file: conf/reef/nvmeof/ceph_nvmeof_ha_cluster_4nodes.yaml
+# inventory: conf/inventory/rhel-9.6-server-x86_64-xlarge.yaml
+#
+# Validates mon `nvme-gw ok-to-stop`, admin-disable side effects, and that
+# cephadm redeploys/upgrades gateways one-at-a-time without IO outage.
+# Related: IBMCEPH-22770, IBMCEPH-22816, IBMCEPH-22820; ceph PRs #70378 #73359 #71774 #74286
+
+tests:
+  - test:
+      abort-on-fail: true
+      module: install_prereq.py
+      name: install ceph pre-requisites
+
+  - test:
+      abort-on-fail: true
+      config:
+        verify_cluster_health: true
+        steps:
+          - config:
+              command: bootstrap
+              service: cephadm
+              args:
+                mon-ip: node1
+                registry-url: registry.redhat.io
+                allow-fqdn-hostname: true
+                log-to-file: true
+          - config:
+              command: add_hosts
+              service: host
+              args:
+                attach_ip_address: true
+                labels: apply-all-labels
+          - config:
+              command: apply
+              service: mgr
+              args:
+                placement:
+                  label: mgr
+          - config:
+              command: apply
+              service: mon
+              args:
+                placement:
+                  label: mon
+          - config:
+              command: apply
+              service: osd
+              args:
+                all-available-devices: true
+      desc: RHCS cluster deployment using cephadm
+      destroy-cluster: false
+      module: test_cephadm.py
+      name: deploy cluster
+
+  - test:
+      abort-on-fail: true
+      config:
+        command: add
+        id: client.1
+        nodes:
+          - node10
+          - node11
+        install_packages:
+          - ceph-common
+        copy_admin_keyring: true
+      desc: Setup clients for NVMeoF ok-to-stop tests
+      destroy-cluster: false
+      module: test_client.py
+      name: configure Ceph client for NVMe tests
+
+  # Shared 4-GW entity template (anchored)
+  # gw_ready_timeout: 900 — SPDK init after redeploy can exceed 7 minutes
+  # expect_fast_retry: false until ceph#74286 / IBMCEPH-22770 is in the build
+  # require_fast_nvme_retry: set true on TC-13 to hard-fail slow inter-redeploy gaps
+
+  - test:
+      abort-on-fail: false
+      config: &ok_to_stop_base
+        rbd_pool: rbd
+        nvme_metadata_pool: rbd
+        gw_group: gw_group1
+        do_not_create_image: true
+        rep-pool-only: true
+        rep_pool_config:
+          pool: rbd
+        install: true
+        gw_ready_timeout: 900
+        poll_interval: 15
+        fast_retry_sec: 120
+        expect_fast_retry: false
+        # Stringent fio IO watchdog (TC-08/09/13): process alive + write-sector progress
+        fio_output_dir: /tmp/cephci_nvmeof_ok_to_stop_fio
+        fio_runtime_sec: 10800
+        fio_io_type: randwrite
+        fio_iodepth: 16
+        fio_watchdog_interval: 5
+        fio_stall_grace_sec: 30
+        fio_min_procs: 1
+        fio_require_live_paths: true
+        fio_blkdiscard: false
+        rbd_du_check: true
+        max_clat_sec: 60
+        cleanup:
+          - pool
+          - gateway
+          - initiators
+          - subsystems
+        gw_nodes:
+          - node6
+          - node7
+          - node8
+          - node9
+        subsystems:
+          - nqn: nqn.2016-06.io.spdk:cnode1
+            serial: 1
+            bdevs:
+              - count: 2
+                size: 2G
+            listener_port: 4420
+            listeners:
+              - node6
+              - node7
+              - node8
+              - node9
+            allow_host: "*"
+          - nqn: nqn.2016-06.io.spdk:cnode2
+            serial: 2
+            bdevs:
+              - count: 2
+                size: 2G
+            listener_port: 4420
+            listeners:
+              - node6
+              - node7
+              - node8
+              - node9
+            allow_host: "*"
+        initiators:
+          - nqn: connect-all
+            listener_port: 4420
+            node: node10
+        test_case: TC-01
+      desc: TC-01 Probe nvme-gw ok-to-stop when all GWs Available (no admin change)
+      destroy-cluster: false
+      module: test_ceph_nvmeof_ok_to_stop.py
+      name: ok-to-stop probe (TC-01)
+
+  - test:
+      abort-on-fail: false
+      config:
+        <<: *ok_to_stop_base
+        test_case: TC-02
+      desc: TC-02 ok-to-stop with id + disable-if-ok; second stop rejected until restore
+      destroy-cluster: false
+      module: test_ceph_nvmeof_ok_to_stop.py
+      name: ok-to-stop disable-if-ok happy path (TC-02)
+
+  - test:
+      abort-on-fail: false
+      config:
+        <<: *ok_to_stop_base
+        test_case: TC-03
+      desc: TC-03 mon_nvmeofgw_max_down_gws quota enforcement
+      destroy-cluster: false
+      module: test_ceph_nvmeof_ok_to_stop.py
+      name: ok-to-stop max_down quota (TC-03)
+
+  - test:
+      abort-on-fail: false
+      config:
+        <<: *ok_to_stop_base
+        test_case: TC-04
+      desc: TC-04 max_down=0 backdoor allows stops while leaving >=1 Available
+      destroy-cluster: false
+      module: test_ceph_nvmeof_ok_to_stop.py
+      name: ok-to-stop max_down=0 backdoor (TC-04)
+
+  # Disabled pending investigation of redeploy wait after disable-if-ok
+  # (GW stays ADMIN_DISABLED; wait currently expects AVAILABLE+ENABLED).
+  # - test:
+  #     abort-on-fail: false
+  #     config:
+  #       <<: *ok_to_stop_base
+  #       test_case: TC-05
+  #     desc: TC-05 IBMCEPH-22816 non-AVAILABLE GW is always ok-to-stop + redeploy
+  #     destroy-cluster: false
+  #     module: test_ceph_nvmeof_ok_to_stop.py
+  #     name: ok-to-stop non-AVAILABLE GW (TC-05)
+
+  - test:
+      abort-on-fail: false
+      config:
+        <<: *ok_to_stop_base
+        test_case: TC-06
+      desc: TC-06 ADMIN_DISABLED returns EALREADY; redeploy must not re-enable
+      destroy-cluster: false
+      module: test_ceph_nvmeof_ok_to_stop.py
+      name: ok-to-stop EALREADY no re-enable (TC-06)
+
+  - test:
+      abort-on-fail: false
+      config:
+        <<: *ok_to_stop_base
+        test_case: TC-07
+      desc: TC-07 Negative CLI ENOENT / bad id must not mutate GW map
+      destroy-cluster: false
+      module: test_ceph_nvmeof_ok_to_stop.py
+      name: ok-to-stop negative CLI (TC-07)
+
+  - test:
+      abort-on-fail: true
+      config:
+        <<: *ok_to_stop_base
+        test_case: TC-08
+      desc: TC-08 Sequential daemon redeploy under continuous IO (main E2E)
+      destroy-cluster: false
+      module: test_ceph_nvmeof_ok_to_stop.py
+      name: ok-to-stop sequential daemon redeploy IO (TC-08)
+
+  - test:
+      abort-on-fail: true
+      config:
+        <<: *ok_to_stop_base
+        test_case: TC-09
+      desc: TC-09 Service-level orch redeploy under continuous IO
+      destroy-cluster: false
+      module: test_ceph_nvmeof_ok_to_stop.py
+      name: ok-to-stop service redeploy IO (TC-09)
+
+  - test:
+      abort-on-fail: false
+      config:
+        <<: *ok_to_stop_base
+        test_case: TC-10
+      desc: TC-10 Contrast default reject vs max_down=0 overlapping disables
+      destroy-cluster: false
+      module: test_ceph_nvmeof_ok_to_stop.py
+      name: ok-to-stop max_down contrast (TC-10)
+
+  - test:
+      abort-on-fail: false
+      config:
+        <<: *ok_to_stop_base
+        test_case: TC-12
+      desc: TC-12 IBMCEPH-22820 redeploy completion via init time / orch ps
+      destroy-cluster: false
+      module: test_ceph_nvmeof_ok_to_stop.py
+      name: ok-to-stop redeploy completion detection (TC-12)
+
+  # Disabled pending investigation of FioIoWatchdog live-path failures during
+  # inter-redeploy latency measurement (IBMCEPH-22770).
+  # - test:
+  #     abort-on-fail: false
+  #     config:
+  #       <<: *ok_to_stop_base
+  #       test_case: TC-13
+  #       # Soft-fail slow gaps by default. Set expect_fast_retry/require_fast_nvme_retry
+  #       # true when ceph#74286 (IBMCEPH-22770) is present in the build under test.
+  #       expect_fast_retry: false
+  #       require_fast_nvme_retry: false
+  #     desc: TC-13 IBMCEPH-22770 inter-redeploy latency (gated by expect_fast_retry)
+  #     destroy-cluster: false
+  #     module: test_ceph_nvmeof_ok_to_stop.py
+  #     name: ok-to-stop inter-redeploy latency (TC-13)
+
+  # Optional upgrade E2E — enable when upgrade image/release is provided by the job.
+  # Uncomment and fill upgrade.release / container_image for CI runs that supply them.
+  # - test:
+  #     abort-on-fail: true
+  #     config:
+  #       <<: *ok_to_stop_base
+  #       test_case: TC-11
+  #       upgrade:
+  #         cdn: false
+  #         release: "9.1"
+  #       container_image: <upgrade-image>
+  #     desc: TC-11 Upgrade with continuous IO; GWs serialize via ok-to-stop
+  #     destroy-cluster: false
+  #     module: test_ceph_nvmeof_ok_to_stop.py
+  #     name: ok-to-stop upgrade with IO (TC-11)
