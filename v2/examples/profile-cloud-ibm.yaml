@@ -1,0 +1,137 @@
+# Example provider profile for IBM Cloud VPC (provider: cloud-ibm).
+#
+# Copy to conf/compute/<name>.yaml and adjust the values to your VPC. The
+# profile is selected by filename: --profile <name> (no extension).
+#
+# The profile describes *where* VMs are created: VPC, zones, networks,
+# images, and the common cloud-init template. Credentials live in the
+# secrets file (see secrets.yaml.example).
+
+provider: cloud-ibm
+api-endpoint: "https://eu-de.iaas.cloud.ibm.com/v1"
+vpc-name: vpc-example
+ssh-key: ci-user-rsa-fips        # name of the SSH key registered in IBM Cloud
+security-group: sg-cephci        # optional; omit to use the VPC default
+dns:
+  # Existing DNS zone (in the DNS server from secrets compute.providers.
+  # cloud-ibm.dns.id). One A record per VM is created under this zone.
+  zone: qe.ceph.lab
+
+# Zone keys -> IBM VPC zones. SUT `placement` values reference the keys.
+datacenters:
+  zone-1: eu-de-1
+  zone-2: eu-de-2
+  zone-3: eu-de-3
+
+# Per-zone network roles -> existing subnet names. Role names are free-form;
+# `default` is the conventional primary. SUT `networks` values reference
+# the roles.
+networks:
+  zone-1:
+    default: sn-example-eu-de-1
+    cluster: sn-example-eu-de-ceph-1
+    virtual: sn-example-eu-de-daemon-1
+  zone-2:
+    default: sn-example-eu-de-2
+    cluster: sn-example-eu-de-ceph-2
+    virtual: sn-example-eu-de-daemon-2
+  zone-3:
+    default: sn-example-eu-de-3
+    cluster: sn-example-eu-de-ceph-3
+    virtual: sn-example-eu-de-daemon-3
+
+vm:
+  profile: "bx2-2x8"  # default IBM VPC instance profile
+  userData:
+    # Common cloud-config template. A SUT node group may replace it entirely
+    # with its own `userData` (no merging). SSH public keys are injected by
+    # the orchestrator from the secrets file — do not embed keys here.
+    default: |
+      #cloud-config
+      no_ssh_fingerprints: true
+      disable_root: false
+      ssh_pwauth: false
+      timezone: Etc/UTC
+
+      # Derive repos/<major>/<minor>/ from guest VERSION_ID so mix-os
+      # (e.g. rhel-100 on a 9.2 default inventory) hits the matching mirror.
+      # RHEL 9 uses dnf vars under /etc/dnf/vars (yum is dnf-compatible).
+      bootcmd:
+        - |
+          set -e
+          . /etc/os-release
+          major=${VERSION_ID%%.*}
+          minor=${VERSION_ID#*.}
+          minor=${minor%%.*}
+          mkdir -p /etc/dnf/vars
+          printf '%s\n' "$major" > /etc/dnf/vars/releasever_major
+          printf '%s\n' "$minor" > /etc/dnf/vars/releasever_minor
+
+      # We are forcing an update of the packages
+      package_update: true
+
+      # Create the base repositories (dnf vars from bootcmd above)
+      yum_repos:
+        appstream:
+          name: AppStream
+          baseurl: http://nginx-vm-01.qe.ceph.lab/repos/$releasever_major/$releasever_minor/AppStream/
+          enabled: true
+          gpgcheck: false
+        baseos:
+          name: BaseOS
+          baseurl: http://nginx-vm-01.qe.ceph.lab/repos/$releasever_major/$releasever_minor/BaseOS/
+          gpgcheck: false
+          enabled: true
+
+        crb:
+          name: codeready-builder
+          baseurl: http://nginx-vm-01.qe.ceph.lab/repos/$releasever_major/$releasever_minor/CRB/
+          gpgcheck: false
+          enabled: true
+
+      write_files:
+        - content: |
+            net.core.default_qdisc=netem
+          path: /etc/sysctl.d/1000-qdisc.conf
+          owner: root:root
+          permissions: '0644'
+
+      groups:
+        - cephuser
+
+      users:
+        - name: cephuser
+          primary-group: cephuser
+          sudo: ALL=(root) NOPASSWD:ALL
+          shell: /bin/bash
+        - name: root
+
+      packages:
+        - lvm2
+        - chrony
+        - yum-utils
+        - podman
+        - net-snmp-utils
+        - net-snmp
+        - python3-devel
+        - wget
+
+      package_upgrade: true
+      # Reboot when a kernel (or other package) marks the system reboot-required
+      package_reboot_if_required: true
+
+      runcmd:
+        - sed -i 's/gpgcheck=1/gpgcheck=0/' /etc/yum.conf
+        - sed -i 's/gpgcheck=1/gpgcheck=0/' /etc/dnf/dnf.conf
+        - touch /ceph-qa-ready
+
+# Supported image keys -> image names (as known to IBM Cloud in this VPC).
+# `default` is the fallback when neither the SUT config nor --image pins one.
+images:
+  default: rhel-102-server-amd64-kvm
+  rhel-latest: rhel-102-server-amd64-kvm
+  rhel-102: rhel-102-server-amd64-kvm
+  rhel-100: rhel-100-server-amd64-kvm
+  rhel-98: rhel-98-server-amd64-kvm
+  rhel-96: rhel-96-server-amd64-kvm
+  rhel-94: rhel-94-server-amd64-kvm

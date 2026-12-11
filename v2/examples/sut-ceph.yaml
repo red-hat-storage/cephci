@@ -1,0 +1,134 @@
+# Example system under test (SUT) configuration.
+#
+# Pass to the CLI: --sut v2/examples/sut-ceph.yaml
+#
+# Every section under `sut:` is a list of node groups. Sections whose domain
+# supports multiple named instances (ceph, scale) group their node groups
+# under a cluster level carrying optional placement/image defaults.
+#
+# Provider-keyed fields (flavor, placement, networks) are matched against the
+# active profile's `provider:` value; other providers' keys are ignored. This
+# lets the same SUT config deploy on any known provider.
+
+sut:
+  ceph:
+    - name: ceph
+      # cluster-level defaults; node groups may override
+      placement:
+        cloud-ibm: zone-1
+      nodes:
+        - name: osds
+          count: 4
+          role:
+            - osd
+          compute:
+            flavor:
+              cloud-ibm: "bx2-2x8"
+              openshift-rh:
+                cpu: 2
+                ram: 8Gi
+          storage:
+            boot:
+              size: 100Gi
+            data:
+              size: 30Gi
+              count: 6
+        - name: mon-mgr
+          count: 3
+          role:
+            - mon
+            - mgr
+          placement:
+            cloud-ibm: zone-2
+          compute:
+            flavor:
+              cloud-ibm: "bx2-2x16"
+              openshift-rh:
+                cpu: 2
+                ram: 16Gi
+          storage:
+            boot:
+              size: 100Gi
+
+    # A second, independent ceph cluster in the same run.
+    - name: secondary
+      nodes:
+        - name: osds
+          count: 3
+          role:
+            - osd
+          compute:
+            flavor:
+              cloud-ibm: "bx2-2x8"
+          storage:
+            boot:
+              size: 100Gi
+            data:
+              size: 30Gi
+              count: 4
+        - name: mon
+          count: 3
+          role:
+            - mon
+          compute:
+            flavor:
+              cloud-ibm: "bx2-2x8"
+          storage:
+            boot:
+              size: 100Gi
+
+  # Flat sections (no cluster level): a plain list of node groups.
+  clients:
+    - name: default
+      count: 2
+      placement:
+        cloud-ibm: zone-2
+      compute:
+        flavor:
+          cloud-ibm: "bx2-2x8"
+      storage:
+        boot:
+          size: 30Gi
+      role:
+        - ceph-client
+
+    - name: rhel9clients
+      count: 2
+      # placement omitted -> spread across all datacenters
+      compute:
+        flavor:
+          cloud-ibm: "bx2-2x8"
+      image: rhel-98          # SUT-pinned image; CLI --image cannot override
+
+  # IBM Storage Scale (GPFS) filesystem cluster.
+  scale:
+    - name: cluster
+      nodes:
+        - name: nsd
+          count: 3
+          placement:
+            cloud-ibm: zone-1
+          compute:
+            flavor:
+              cloud-ibm: "cx2-4x16"
+          storage:
+            boot:
+              size: 100Gi
+            data:
+              size: 500Gi
+              count: 3
+        - name: ces
+          count: 6
+          placement:
+            cloud-ibm: zone-2
+          compute:
+            flavor:
+              cloud-ibm: "cx2-4x16"
+          storage:
+            boot:
+              size: 30Gi
+          # Multiple networks: first entry is the primary interface.
+          networks:
+            cloud-ibm:
+              - default
+              - virtual
