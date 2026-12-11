@@ -109,37 +109,18 @@ class FSRecovery(object):
             **kwargs:
                 debug_client : debug level for client, type - int
                 log_file : file to log debug info,type - str
+                worker_n / worker_m : parallel worker slice (int)
+                alternate_pool : recovery target pool name
+                pools : optional list of data pool names appended to the command
+                progress_update_interval : seconds between progress updates
+                background : if True, run via nohup and return {"pid","log","pid_file"}
+                scan_log / pid_file : paths used when background=True
+                timeout : sync exec timeout seconds (default 3600)
                 example on method usage: kwargs = {'log_file' : 'foo.log','debug_client':10}
                 fs_recovery.data_scan(client,debug_mds=20,**kwargs)
-        Return: None
+        Return: None for sync; dict handle when background=True and ops is a single phase
         """
         try:
-
-            def data_scan_init():
-                log.info("data scan phase : init")
-                cmd_main = f"cephfs-data-scan init --filesystem {fs_name}"
-                cmd = data_scan_params(cmd_main, debug_mds=debug_mds, **kwargs)
-                if force_init:
-                    cmd += " --force-init"
-                client.exec_command(sudo=True, cmd=cmd)
-
-            def data_scan_extents():
-                log.info("data scan phase : extents")
-                cmd_main = f"cephfs-data-scan scan_extents --filesystem {fs_name}"
-                cmd = data_scan_params(cmd_main, debug_mds=debug_mds, **kwargs)
-                client.exec_command(sudo=True, cmd=cmd)
-
-            def data_scan_inodes():
-                log.info("data scan phase : inodes")
-                cmd_main = f"cephfs-data-scan scan_inodes --filesystem {fs_name}"
-                cmd = data_scan_params(cmd_main, debug_mds=debug_mds, **kwargs)
-                client.exec_command(sudo=True, cmd=cmd)
-
-            def data_scan_links():
-                log.info("data scan phase : links")
-                cmd_main = f"cephfs-data-scan scan_links --filesystem {fs_name}"
-                cmd = data_scan_params(cmd_main, debug_mds=debug_mds, **kwargs)
-                client.exec_command(sudo=True, cmd=cmd)
 
             def data_scan_params(cmd_str, debug_mds=debug_mds, **kwargs):
                 if debug_mds:
@@ -148,7 +129,68 @@ class FSRecovery(object):
                     cmd_str += f" --debug_client={kwargs['debug_client']} --debug_ms=1"
                 if kwargs.get("log_file"):
                     cmd_str += f" --log_file={kwargs['log_file']}"
+                if (
+                    kwargs.get("worker_n") is not None
+                    and kwargs.get("worker_m") is not None
+                ):
+                    cmd_str += f" --worker_n {kwargs['worker_n']} --worker_m {kwargs['worker_m']}"
+                if kwargs.get("alternate_pool"):
+                    cmd_str += f" --alternate-pool {kwargs['alternate_pool']}"
+                if kwargs.get("progress_update_interval") is not None:
+                    cmd_str += f" --progress_update_interval {kwargs['progress_update_interval']}"
+                for pool in kwargs.get("pools") or []:
+                    cmd_str += f" {pool}"
                 return cmd_str
+
+            def run_cmd(cmd):
+                if kwargs.get("background"):
+                    scan_log = kwargs.get(
+                        "scan_log",
+                        f"/tmp/cephfs-data-scan-{ops}-{int(time.time())}.log",
+                    )
+                    pid_file = kwargs.get(
+                        "pid_file",
+                        f"/tmp/cephfs-data-scan-{ops}-{int(time.time())}.pid",
+                    )
+                    bg = f"nohup {cmd} > {scan_log} 2>&1 & echo $! > {pid_file}"
+                    client.exec_command(sudo=True, cmd=bg)
+                    out, _ = client.exec_command(sudo=True, cmd=f"cat {pid_file}")
+                    handle = {
+                        "pid": int(out.strip()),
+                        "log": scan_log,
+                        "pid_file": pid_file,
+                    }
+                    log.info(f"background data-scan started: {handle}")
+                    return handle
+                timeout = kwargs.get("timeout", 3600)
+                client.exec_command(sudo=True, cmd=cmd, timeout=timeout)
+                return None
+
+            def data_scan_init():
+                log.info("data scan phase : init")
+                cmd_main = f"cephfs-data-scan init --filesystem {fs_name}"
+                cmd = data_scan_params(cmd_main, debug_mds=debug_mds, **kwargs)
+                if force_init:
+                    cmd += " --force-init"
+                return run_cmd(cmd)
+
+            def data_scan_extents():
+                log.info("data scan phase : extents")
+                cmd_main = f"cephfs-data-scan scan_extents --filesystem {fs_name}"
+                cmd = data_scan_params(cmd_main, debug_mds=debug_mds, **kwargs)
+                return run_cmd(cmd)
+
+            def data_scan_inodes():
+                log.info("data scan phase : inodes")
+                cmd_main = f"cephfs-data-scan scan_inodes --filesystem {fs_name}"
+                cmd = data_scan_params(cmd_main, debug_mds=debug_mds, **kwargs)
+                return run_cmd(cmd)
+
+            def data_scan_links():
+                log.info("data scan phase : links")
+                cmd_main = f"cephfs-data-scan scan_links --filesystem {fs_name}"
+                cmd = data_scan_params(cmd_main, debug_mds=debug_mds, **kwargs)
+                return run_cmd(cmd)
 
             data_scan_ops_obj = {
                 "init": data_scan_init,
@@ -159,10 +201,11 @@ class FSRecovery(object):
             if ops == "all":
                 for op in data_scan_ops_obj:
                     data_scan_ops_obj[op]()
-            else:
-                data_scan_ops_obj[ops]()
+                return None
+            return data_scan_ops_obj[ops]()
         except Exception as ex:
             log.info(ex)
+            return None
 
     def journal_ops(self, client, fs_name="cephfs", ops="all", mds_ranks=["0"]):
         """
