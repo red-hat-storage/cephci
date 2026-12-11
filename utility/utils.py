@@ -5,13 +5,10 @@ import json
 import os
 import random
 import re
-import smtplib
 import subprocess
 import time
 import traceback
 from copy import deepcopy
-from email.mime.multipart import MIMEMultipart
-from email.mime.text import MIMEText
 from ipaddress import ip_address
 from string import ascii_uppercase, digits
 from typing import Any, Dict, Optional, Tuple
@@ -1217,10 +1214,10 @@ def custom_ceph_config(suite_config, custom_config, custom_config_file):
 
 def email_results(test_result):
     """
-    Email results of test run to QE
+    Write HTML summary and result.props for the test run.
 
-    If the user specifies no "email" settings in ~/.cephci.yaml, this method
-    is a no-op.
+    Pipeline/Jenkins notifications are handled separately (e.g. emailext).
+    Local SMTP delivery via smtplib was removed.
 
     Args:
         test_result (dict): contains all the various keyword arguments containing
@@ -1232,8 +1229,6 @@ def email_results(test_result):
         run_dir (str): log directory path
         suite_run_time (dict): suite total duration info
         info (dict): General information about the test run.
-        send_to_cephci (optional [bool]): send to cephci@redhat.com as well as user
-                                          email
 
     Returns: None
     """
@@ -1245,19 +1240,10 @@ def email_results(test_result):
         exit(1)
 
     run_name = "cephci-run-{id}".format(id=run_id)
-    msg = MIMEMultipart("alternative")
     run_status = get_run_status(results_list)
-    msg["Subject"] = "[{run_status}]  Suite:{suite}  Build:{compose}  ID:{id}".format(
-        suite=results_list[0]["suite-name"],
-        compose=results_list[0]["ceph-version"],
-        run_status=run_status,
-        id=run_id,
-    )
 
     test_result["run_name"] = run_name
-    html = create_html_file(test_result=test_result)
-    part1 = MIMEText(html, "html")
-    msg.attach(part1)
+    create_html_file(test_result=test_result)
 
     props_content = f"""
     run_status=\"{run_status}\"
@@ -1269,47 +1255,10 @@ def email_results(test_result):
     # gitlab JJB to parse
     abs_path = os.path.join(os.getcwd(), "result.props")
     write_to_file(data=props_content.strip(), abs_path=abs_path)
-    cfg = get_cephci_config().get("email")
-    if not cfg:
-        return
-
-    sender = "cephci@redhat.com"
-    recipients = []
-    address = cfg.get("address")
-    send_to_cephci = test_result.get("send_to_cephci", False)
-    if cfg and address:
-        recipients = re.split(r",\s*", cfg["address"])
-
-    if address.count("@") != len(recipients):
-        log.warning(
-            "No email address configured in ~/.cephci.yaml."
-            "Or please specify in this format eg., address: email1, email2.......emailn"
-            "Please configure if you would like to receive run result emails."
-        )
-
-    if send_to_cephci:
-        recipients.append(sender)
-        recipients = list(set(recipients))
-
-    if recipients:
-        msg["From"] = sender
-        msg["To"] = ", ".join(recipients)
-        try:
-            s = smtplib.SMTP("localhost")
-            s.sendmail(sender, recipients, msg.as_string())
-            s.quit()
-            log.info(
-                "Results have been emailed to {recipients}".format(
-                    recipients=recipients
-                )
-            )
-        except Exception as e:
-            print("\n")
-            log.exception(e)
 
 
 def create_html_file(test_result) -> str:
-    """Creates the HTML file from the template to be sent via mail
+    """Creates the HTML summary file for the test run.
 
     Args:
         test_result (dict): contains all the various keyword arguments containing
@@ -1322,7 +1271,7 @@ def create_html_file(test_result) -> str:
         run_time (dict): suite total duration info
         info (dict): General information about the test run
 
-    Returns: HTML file
+    Returns: HTML content (also written to run_dir/index.html)
     """
     try:
         run_name = test_result["run_name"]
