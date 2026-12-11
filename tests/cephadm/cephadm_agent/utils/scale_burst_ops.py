@@ -776,6 +776,24 @@ def stop_worker(node, timeout: float = 120.0) -> Dict[str, Any]:
     return stats
 
 
+def _node_label(item: Any) -> str:
+    """Best-effort human label for a CephNode or a client-assignment dict.
+
+    run_on_nodes is called with both node objects and assignment dicts
+    (e.g. TC-B3 passes dicts with a "node" key), so the failure logger may
+    not assume a ``hostname`` attribute.
+    """
+    hostname = getattr(item, "hostname", None)
+    if hostname:
+        return str(hostname)
+    if isinstance(item, dict):
+        node = item.get("node")
+        inner = getattr(node, "hostname", None)
+        if inner:
+            return str(inner)
+    return str(item)
+
+
 def run_on_nodes(nodes: List, fn: Callable, max_workers: int = 16) -> List:
     """Run fn(node) across nodes in parallel, collecting (node, result/exception)."""
     results = []
@@ -785,7 +803,9 @@ def run_on_nodes(nodes: List, fn: Callable, max_workers: int = 16) -> List:
             try:
                 results.append((node, future.result()))
             except Exception as exc:  # noqa: per-node failures must not abort
-                log.warning("node {0}: {1}".format(node.hostname, exc))
+                # NB: this handler must never raise a second exception, or it
+                # masks the original per-node failure and aborts the batch.
+                log.warning("node {0}: {1}".format(_node_label(node), exc))
                 results.append((node, exc))
     return results
 
