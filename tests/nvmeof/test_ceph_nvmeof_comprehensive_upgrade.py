@@ -425,6 +425,11 @@ def _run_namespace_resize_validation(ceph_cluster, config, nvme_service, rbd_obj
     verfiy_namespace_size(ns_data, gateway, "5G")
     execute_io(resize_config, gateway, ceph_cluster, ns_data)
     check_io_percent(ns_data, orch, "5")
+    config["namespace_resize_state"] = {
+        "subsystem_nqn": subsystem_nqn,
+        "size": "5G",
+        "auto_resize": True,
+    }
     _disconnect_initiator_nodes(ceph_cluster, {"initiators": resize_initiators})
 
 
