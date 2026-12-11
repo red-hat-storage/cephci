@@ -569,15 +569,15 @@ tests:
         fio_runtime: 300
         timeout: 7200
 
-  # NFS orch rm warning + .nfs RADOS cleanup (IBMCEPH-14094 / CEPH-83633264).
-  # Umbrella/10.0 only (not mirrored to suites/tentacle).
+  # NFS orch rm warning + .nfs RADOS cleanup (IBMCEPH-14094 / CEPH-83574582).
+  # Umbrella/10.0 only (not mirrored to suites/tentacle or backward).
+  # Polarion category TCs: CEPH-83633554 (Acceptance A-01..A-03), CEPH-83633555 (Regression R-01..R-02).
   # One service_id per row (isolation); ports hardcoded (no 2049 defaults); all nfs-role hosts.
-  # Acc-3 (same_name_recreate) still deletes+recreates its own id within that row (IBMCEPH-21921).
   - test:
       name: NFS orch rm warning and RADOS leftovers
       desc: orch rm removes daemon only, prints warning, leaves durable .nfs objects
       module: test_nfs_rados_cleanup.py
-      polarion-id: CEPH-83633274
+      polarion-id: CEPH-83633554
       abort-on-fail: false
       config:
         scenario: orch_rm_warning_leftovers
@@ -591,7 +591,7 @@ tests:
       name: NFS cluster rm after orch rm cleans namespace
       desc: After orch rm leftovers, nfs cluster rm empties .nfs namespace
       module: test_nfs_rados_cleanup.py
-      polarion-id: CEPH-83633275
+      polarion-id: CEPH-83633554
       abort-on-fail: false
       config:
         scenario: cluster_rm_after_orch_rm
@@ -605,7 +605,7 @@ tests:
       name: NFS same-name recreate without stale exports
       desc: After full cleanup, recreate same id must not inherit prior exports
       module: test_nfs_rados_cleanup.py
-      polarion-id: CEPH-83633276
+      polarion-id: CEPH-83633554
       # Known fail until IBMCEPH-21921 is fixed (ghost exports on same-id recreate).
       # abort-on-fail: false = suite continues on Fail; when 21921 is fixed this row
       # should Pass without changing this flag. Optional later: set true to gate the suite.
@@ -622,7 +622,7 @@ tests:
       name: NFS cluster rm alone fully cleans
       desc: nfs cluster rm without prior orch rm removes service and empties namespace
       module: test_nfs_rados_cleanup.py
-      polarion-id: CEPH-83633277
+      polarion-id: CEPH-83633555
       abort-on-fail: false
       config:
         scenario: cluster_rm_alone
@@ -636,7 +636,7 @@ tests:
       name: NFS cross-cluster .nfs namespace isolation
       desc: Removing cluster A empties A; B durable objects unchanged (ignore rec-*/grace)
       module: test_nfs_rados_cleanup.py
-      polarion-id: CEPH-83633278
+      polarion-id: CEPH-83633555
       abort-on-fail: false
       config:
         scenario: cross_cluster_isolation
