@@ -30,6 +30,8 @@ class Cluster(Cli):
         enable_rdma=False,
         rdma_port=None,
         enable_virtual_server=False,
+        ingress_mode=None,
+        port=None,
         **kwargs,
     ):
         """
@@ -44,6 +46,9 @@ class Cluster(Cli):
             rdma_port (int|str|None): RDMA listener port (--rdma_port)
             enable_virtual_server (bool): Pass --enable-virtual-server for
                 multi-network NFS (Regional File Mount / Virtual Server).
+            ingress_mode (str|None): Ingress mode when *ha* is True
+                (``keepalive-only``, ``haproxy-standard``, ``haproxy-protocol``).
+            port (int|str|None): NFS frontend / data port (``--port``).
             **kwargs: Additional keyword arguments.
             If nfs_version=3 is provided and ceph version > 19.2.1-300,
                     --enable-nfsv3 flag will be added
@@ -63,6 +68,26 @@ class Cluster(Cli):
             except (ValueError, TypeError) as exc:
                 raise ValueError(f"Invalid rdma_port: {exc}")
 
+        if port is not None:
+            try:
+                port_int = int(port)
+                if not (1 <= port_int <= 65535):
+                    raise ValueError(f"port must be 1-65535, got {port_int}")
+            except (ValueError, TypeError) as exc:
+                raise ValueError(f"Invalid port: {exc}")
+
+        if ingress_mode is not None:
+            allowed = {
+                "default",
+                "keepalive-only",
+                "haproxy-standard",
+                "haproxy-protocol",
+            }
+            if ingress_mode not in allowed:
+                raise ValueError(
+                    f"ingress_mode must be one of {sorted(allowed)}, got {ingress_mode!r}"
+                )
+
         nfs_server = nfs_server if type(nfs_server) in (list, tuple) else [nfs_server]
         nfs_server = " ".join(nfs_server)
         if active_standby and ha:
@@ -70,6 +95,11 @@ class Cluster(Cli):
         cmd = "{0} create {1} '{2}'".format(self.base_cmd, name, nfs_server)
         if ha:
             cmd += " --ingress --virtual-ip {0}".format(vip)
+            if ingress_mode:
+                cmd += " --ingress_mode {0}".format(ingress_mode)
+
+        if port is not None:
+            cmd += " --port {0}".format(port)
 
         if enable_rdma:
             cmd += " --enable-rdma"
@@ -108,7 +138,13 @@ class Cluster(Cli):
 
         # Explicit params above own these flags; filter so a shared kwargs dict
         # remains available to callers without mutating reserved keys.
-        reserved = {"enable_virtual_server", "rdma_port", "nfs_version"}
+        reserved = {
+            "enable_virtual_server",
+            "rdma_port",
+            "nfs_version",
+            "ingress_mode",
+            "port",
+        }
         passthrough = {k: v for k, v in kwargs.items() if k not in reserved}
         cmd = "".join(cmd + build_cmd_from_args(**passthrough))
         try:
