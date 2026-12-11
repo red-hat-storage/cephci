@@ -328,13 +328,17 @@ class NVMeInitiator(Initiator):
 
         Args:
             io_size: Size of the IO to be performed
-            runtime: FIO runtime in seconds. When set, size is not sent to fio.
+            runtime: FIO runtime in seconds. Sent with ``io_size`` as the
+                working set. A time-based job with no size writes the whole
+                device (``100%``) and can hit ENOSPC before ``--runtime`` ends.
             paths: List of paths to perform IO on
             serial (bool): When True, run fio on each path sequentially (one at
                 a time).  When False (default), all paths are spawned in parallel
                 via the thread pool.
             stop_io (bool): When True, stop any running FIO processes on this
                             node and return immediately without starting new IO.
+            check_exit (bool): When True, raise CommandFailed if any FIO run exits
+                nonzero. Failed I/O then cannot pass silently. Off by default.
             **kwargs: Additional arguments for FIO
 
         After FIO finishes (or is stopped), initiator kernel/dmesg for the FIO
@@ -359,10 +363,10 @@ class NVMeInitiator(Initiator):
         results = []
         io_args = {}
 
+        if io_size:
+            io_args["size"] = io_size
         if runtime:
-            io_args.update({"run_time": runtime})
-        elif io_size:
-            io_args.update({"size": io_size})
+            io_args["run_time"] = runtime
 
         # Update io_args if test_name is provided
         if kwargs.get("test_name"):
@@ -473,6 +477,13 @@ class NVMeInitiator(Initiator):
                         p.spawn(run_fio, **_build_io_args(path))
                     for op in p:
                         results.append(op)
+            if kwargs.get("check_exit"):
+                failed = [r for r in results if r and r[2] != 0]
+                if failed:
+                    raise CommandFailed(
+                        f"FIO exited nonzero on {len(failed)} of {len(results)} "
+                        f"run(s); first exit code {failed[0][2]}"
+                    )
             return results
         finally:
             self._collect_fio_window_dmesg()
