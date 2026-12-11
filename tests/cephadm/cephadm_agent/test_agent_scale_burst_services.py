@@ -23,7 +23,7 @@ import json
 import time
 from typing import Any, Dict, List
 
-from cephadm_agent.helpers import log
+from cephadm_agent.helpers import get_node_for_host, log
 from cephadm_agent.utils.scale_burst_ops import (
     TimingRecord,
     nfs_cluster_zone,
@@ -32,6 +32,7 @@ from cephadm_agent.utils.scale_burst_ops import (
     running_daemons,
     utc_now,
     wait_for_mds_split,
+    wait_for_nfs_serving,
     wait_for_service,
     write_remote_file,
     zone_of,
@@ -346,7 +347,13 @@ def _deploy_nfs_clusters(
             hosts = sorted(sum(nfs_hosts_by_zone.values(), []))
         host = hosts[idx % len(hosts)]
         clusters.append(
-            {"service_id": service_id, "zone": zone, "host": host, "index": idx}
+            {
+                "service_id": service_id,
+                "zone": zone,
+                "host": host,
+                "index": idx,
+                "port": base_port + idx,
+            }
         )
 
         _apply_spec(
@@ -431,6 +438,26 @@ def _deploy_nfs_clusters(
                     service, daemons[0], cluster["host"]
                 )
             )
+
+    # "running" above only proves the container started. ganesha binds its
+    # port (2049+idx here, not necessarily 2049) shortly after; gate on the
+    # port accepting connections on each daemon host so TC-B3 never mounts
+    # or runs IO against a half-started server.
+    gate_rec = TimingRecord(name="tcB2_nfs_serving_gate", started_at=utc_now())
+    t_gate = time.time()
+    probes = []
+    for cluster in clusters:
+        node = get_node_for_host(ceph_cluster, cluster["host"])
+        if node is None:
+            raise AssertionError(
+                "nfs daemon host {0} not found in cluster".format(cluster["host"])
+            )
+        probes.append((node, "127.0.0.1", cluster["port"]))
+    elapsed = wait_for_nfs_serving(
+        probes, timeout=int(scale["service_timeout"]), poll=15
+    )
+    gate_rec.finish(t_gate, elapsed_sec=round(elapsed, 1), clusters=len(clusters))
+    timings.append(gate_rec)
     return clusters
 
 

@@ -30,6 +30,7 @@ from cephadm_agent.utils.scale_burst_ops import (
     TimingRecord,
     allocate_clients,
     nfs_mount_for_cluster,
+    nfs_service_port,
     pool_size,
     raw_used_stats,
     read_worker_stats,
@@ -39,10 +40,13 @@ from cephadm_agent.utils.scale_burst_ops import (
     set_worker_mode,
     start_worker,
     utc_now,
+    wait_for_nfs_serving,
     worker_alive,
     worker_paths,
     write_remote_file,
 )
+
+from ceph.ceph import CommandFailed
 
 
 def _rgw_user_keys(installer, scale, orch) -> Dict[str, str]:
@@ -128,14 +132,43 @@ def _prepare_client(
         timeout=900,
         check_ec=False,
     )
-    mount = "mount -t nfs -o vers=4.1 {0}:{1} /mnt/agent_burst".format(
-        assignment["nfs_server"], assignment["nfs_pseudo"]
+    # Two hardenings:
+    # 1. The mount MUST pass the cluster's port: TC-B2 serves each NFS
+    #    cluster on nfs_base_port+idx (only cluster 0 is on 2049), so a
+    #    default-port mount hits a closed port and fails "Connection
+    #    refused".
+    # 2. Even after the serving gate, a daemon can be late to bind; use a
+    #    short per-attempt mount timeout and retry a bounded number of
+    #    times instead of failing the whole TC.
+    mount = (
+        "timeout 60 mount -t nfs -o vers=4.1,port={0} {1}:{2} /mnt/agent_burst".format(
+            assignment["nfs_port"],
+            assignment["nfs_server"],
+            assignment["nfs_pseudo"],
+        )
     )
-    node.exec_command(
-        sudo=True,
-        cmd="mountpoint -q /mnt/agent_burst || {0}".format(mount),
-        timeout=300,
-    )
+    mount_attempts, mount_retry_wait = 5, 15
+    for attempt in range(1, mount_attempts + 1):
+        try:
+            node.exec_command(
+                sudo=True,
+                cmd="mountpoint -q /mnt/agent_burst || {0}".format(mount),
+                timeout=120,
+            )
+            break
+        except CommandFailed as exc:
+            if attempt == mount_attempts:
+                raise
+            log.warning(
+                "nfs mount on {0} failed (attempt {1}/{2}): {3}; retrying in {4}s".format(
+                    node.hostname,
+                    attempt,
+                    mount_attempts,
+                    exc,
+                    mount_retry_wait,
+                )
+            )
+            time.sleep(mount_retry_wait)
     return dict(
         base,
         transport="nfs",
@@ -196,6 +229,24 @@ def execute_tc_b3(ceph_cluster, installer, scale, timings, monitor, orch, agent_
                 "no running nfs daemon for {0}".format(assignment["nfs_service_id"])
             )
         assignment["nfs_server"], assignment["nfs_pseudo"] = mount
+        assignment["nfs_port"] = nfs_service_port(scale, assignment["nfs_cluster_idx"])
+
+    # Gate: ganesha must accept connections before clients mount or run any
+    # IO. orch ps "running" is a container-level signal only, and the
+    # clients are the authoritative network path (they opened the mounts in
+    # former runs), so probe each client's assigned server from that client.
+    gate_rec = TimingRecord(name="tcB3_nfs_serving_gate", started_at=utc_now())
+    t_gate = time.time()
+    elapsed = wait_for_nfs_serving(
+        [
+            (assignment["node"], assignment["nfs_server"], assignment["nfs_port"])
+            for assignment in nfs_clients
+        ],
+        timeout=int(scale["service_timeout"]),
+        poll=15,
+    )
+    gate_rec.finish(t_gate, elapsed_sec=round(elapsed, 1), nfs_clients=len(nfs_clients))
+    timings.append(gate_rec)
 
     # ---- fill shares ---------------------------------------------------
     stats = raw_used_stats(installer, orch)

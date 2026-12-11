@@ -895,6 +895,83 @@ def nfs_mount_for_cluster(
     return None
 
 
+def nfs_service_port(scale: Dict[str, Any], cluster_idx: int) -> int:
+    """TCP port the NFS daemon for cluster_idx serves on (nfs_base_port + idx).
+
+    TC-B2 pins one port per cluster (the port is per-host relevant only when
+    several clusters share a host, but the spec always carries it), so any
+    client mounting this cluster must pass ``-o port=`` — the default 2049
+    only matches cluster 0.
+    """
+    return int(scale["nfs_base_port"]) + int(cluster_idx)
+
+
+def _tcp_port_open(node: Any, server: str, port: int, timeout: int = 5) -> bool:
+    """True when a TCP connection from node to server:port succeeds."""
+    try:
+        node.exec_command(
+            cmd="timeout {0} bash -c '</dev/tcp/{1}/{2}'".format(timeout, server, port),
+            check_ec=False,
+        )
+        return getattr(node, "exit_status", 1) == 0
+    except Exception as exc:
+        log.warning(
+            "tcp probe {0} -> {1}:{2} raised: {3}".format(
+                _node_label(node), server, port, exc
+            )
+        )
+        return False
+
+
+def wait_for_nfs_serving(
+    probes: List[Tuple[Any, str, int]], timeout: int = 600, poll: int = 15
+) -> float:
+    """Block until every (node, server, port) probe can open a TCP connection.
+
+    ``ceph orch ps`` reporting an NFS daemon "running" only proves the
+    container started; ganesha binds its (possibly non-default) port some
+    time later, so gate on the port actually accepting connections before
+    mounting or running any client IO.
+
+    Args:
+        probes: (probe_node, server_ip, port) tuples — probe_node is the node
+            the connection is opened from (the client that will mount, or the
+            daemon host itself probing 127.0.0.1).
+        timeout: maximum seconds to wait for all probes.
+        poll: seconds between probe rounds.
+
+    Returns elapsed seconds. Raises AssertionError on timeout.
+    """
+    if not probes:
+        return 0.0
+    t0 = time.time()
+    pending = list(probes)
+    while True:
+        pending = [
+            (node, server, port)
+            for node, server, port in pending
+            if not _tcp_port_open(node, server, port)
+        ]
+        elapsed = time.time() - t0
+        if not pending:
+            log.info("all nfs serving probes passed in {0:.1f}s".format(elapsed))
+            return elapsed
+        if elapsed >= timeout:
+            detail = ", ".join(
+                "{1}:{2} (from {0})".format(_node_label(n), server, port)
+                for n, server, port in pending
+            )
+            raise AssertionError(
+                "nfs daemons still not accepting connections after "
+                "{0:.0f}s: {1}".format(elapsed, detail)
+            )
+        log.info(
+            "{0} nfs serving probe(s) failing ({1:.0f}s elapsed); "
+            "retrying in {2}s".format(len(pending), elapsed, poll)
+        )
+        time.sleep(min(poll, timeout - elapsed))
+
+
 # ---------------------------------------------------------------------------
 # per-case harness (mirrors scale_regression_ops.run_scale_case, plus the
 # orchestration timer)
@@ -1094,6 +1171,7 @@ __all__ = [
     "mon_quorum_names",
     "nfs_cluster_zone",
     "nfs_mount_for_cluster",
+    "nfs_service_port",
     "nodes_with_role",
     "online_hostnames",
     "osd_up_count",
@@ -1115,6 +1193,7 @@ __all__ = [
     "wait_for_mds_split",
     "wait_for_osds_up",
     "wait_for_service",
+    "wait_for_nfs_serving",
     "worker_alive",
     "worker_paths",
     "write_remote_file",
