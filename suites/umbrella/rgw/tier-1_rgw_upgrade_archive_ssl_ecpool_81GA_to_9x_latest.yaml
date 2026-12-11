@@ -1,5 +1,6 @@
 #upgrade multisite with archive zone to latest 8.1(GA) to 9x
-#global-conf: conf/tentacle/rgw/3-way-archive-ec-profile-2+2@4nodes.yaml
+# global-conf: conf/umbrella/rgw/3-way-archive-ec-profile-2+2@4nodes.yaml
+# 4-node EC 2+2: two RGWs per site on node3+node4, client on node4.
 tests:
 
   # Cluster deployment stage
@@ -75,6 +76,7 @@ tests:
                       placement:
                         nodes:
                           - node3
+                          - node4
                       spec:
                         ssl: true
                         generate_cert: true
@@ -143,6 +145,7 @@ tests:
                       placement:
                         nodes:
                           - node3
+                          - node4
                       spec:
                         ssl: true
                         generate_cert: true
@@ -211,6 +214,7 @@ tests:
                       placement:
                         nodes:
                           - node3
+                          - node4
                       spec:
                         ssl: true
                         generate_cert: true
