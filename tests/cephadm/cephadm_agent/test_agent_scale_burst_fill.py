@@ -42,6 +42,7 @@ from cephadm_agent.utils.scale_burst_ops import (
     utc_now,
     wait_for_nfs_serving,
     worker_alive,
+    worker_failure_detail,
     worker_paths,
     write_remote_file,
 )
@@ -61,6 +62,66 @@ def _rgw_user_keys(installer, scale, orch) -> Dict[str, str]:
         "access_key": user.get("access_key", ""),
         "secret_key": user.get("secret_key", ""),
     }
+
+
+_S3_PROBE_SCRIPT = """#!/usr/bin/env python3
+\"\"\"Smoke-test the exact S3 path a TC-B3 client will use.\"\"\"
+import json
+import sys
+
+
+def main():
+    with open(sys.argv[1], "r", encoding="utf-8") as fh:
+        cfg = json.load(fh)
+    import boto3
+
+    client = boto3.client(
+        "s3",
+        endpoint_url=cfg["endpoint"],
+        aws_access_key_id=cfg["access_key"],
+        aws_secret_access_key=cfg["secret_key"],
+        region_name="us-east-1",
+    )
+    client.create_bucket(Bucket=cfg["bucket"])
+    client.put_object(Bucket=cfg["bucket"], Key="probe-obj", Body=b"burst-s3-probe")
+    client.list_objects_v2(Bucket=cfg["bucket"], MaxKeys=1)
+    body = client.get_object(Bucket=cfg["bucket"], Key="probe-obj")["Body"].read()
+    assert body == b"burst-s3-probe", body
+    print("S3 OK")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+"""
+
+
+def _smoke_test_s3(node, s3cfg: Dict[str, str]) -> None:
+    """Fail fast when the S3 path this client will use is broken.
+
+    TC-B2 only deploys the rgw service; nothing exercises the S3 data
+    path until the fill workers run. In run 249/test5 all 15 s3 workers
+    died instantly at init and the suite could only report "IO workers
+    died during fill" without a reason. Probe create+put+list+get from
+    the client itself so an endpoint/auth/placement problem fails prep
+    with the real API error.
+    """
+    write_remote_file(node, "{0}/s3_probe.py".format(WORKER_DIR), _S3_PROBE_SCRIPT)
+    write_remote_file(
+        node, "{0}/s3_probe.json".format(WORKER_DIR), json.dumps(s3cfg, indent=2)
+    )
+    out, _ = node.exec_command(
+        sudo=True,
+        cmd="python3 {0}/s3_probe.py {0}/s3_probe.json 2>&1".format(WORKER_DIR),
+        timeout=300,
+        check_ec=False,
+    )
+    if "S3 OK" not in (out or ""):
+        raise AssertionError(
+            "s3 probe failed on {0}: {1}".format(
+                node.hostname, (out or "").strip()[-1000:]
+            )
+        )
 
 
 def _prepare_client(
@@ -116,6 +177,7 @@ def _prepare_client(
                 "secret_key": s3_user["secret_key"],
                 "bucket": "burst-{0}".format(node.hostname),
             }
+            _smoke_test_s3(node, cfg["s3"])
         else:
             for remote, content in ceph_creds.items():
                 write_remote_file(node, remote, content)
@@ -186,6 +248,14 @@ def _fetch_ceph_creds(installer) -> Dict[str, str]:
         if content:
             creds[remote] = content
     return creds
+
+
+def _failure_details(dead_assignments) -> str:
+    """Per-node worker diagnostics for the failure message."""
+    return "\n".join(
+        "  {0}: {1}".format(a["node"].hostname, worker_failure_detail(a["node"]))
+        for a in dead_assignments
+    )
 
 
 def execute_tc_b3(ceph_cluster, installer, scale, timings, monitor, orch, agent_stats):
@@ -293,12 +363,38 @@ def execute_tc_b3(ceph_cluster, installer, scale, timings, monitor, orch, agent_
 
     start_rec = TimingRecord(name="tcB3_fill", started_at=utc_now())
     t_fill = time.time()
-    for assignment in assignments:
-        start_worker(assignment["node"], configs[assignment["node"].hostname])
+    # parallel start (run 249/test5 took 32 minutes for 30 workers with a
+    # serial loop) — start_worker is idempotent per node and the workers
+    # stagger themselves via start_jitter_max
+    for assignment, result in run_on_nodes(
+        assignments,
+        lambda a: start_worker(a["node"], configs[a["node"].hostname]),
+    ):
+        if isinstance(result, Exception):
+            raise AssertionError(
+                "worker start failed on {0}: {1}".format(
+                    assignment["node"].hostname, result
+                )
+            )
 
     fill_target = float(scale["fill_target_raw_percent"])
     fill_timeout = float(scale["fill_timeout"])
     poll = float(scale["fill_poll_sec"])
+
+    # Give workers a moment to get through init, then fail fast with the
+    # error a crashed init recorded in its stats file, instead of
+    # discovering the deaths minutes later in the fill loop (run
+    # 249/test5: all 15 s3 workers died instantly and the only signal was
+    # "IO workers died during fill" with a bare node list).
+    time.sleep(min(30.0, poll))
+    dead = [a for a in assignments if not worker_alive(a["node"])]
+    if dead:
+        raise AssertionError(
+            "IO workers died during startup: {0}\n{1}".format(
+                [a["node"].hostname for a in dead], _failure_details(dead)
+            )
+        )
+
     t0 = time.time()
     pct = stats["raw_used_percent"]
     while time.time() - t0 < fill_timeout:
@@ -311,10 +407,12 @@ def execute_tc_b3(ceph_cluster, installer, scale, timings, monitor, orch, agent_
         if pct >= fill_target:
             break
         if alive < len(assignments):
-            dead = [
-                a["node"].hostname for a in assignments if not worker_alive(a["node"])
-            ]
-            raise AssertionError("IO workers died during fill: {0}".format(dead))
+            dead = [a for a in assignments if not worker_alive(a["node"])]
+            raise AssertionError(
+                "IO workers died during fill: {0}\n{1}".format(
+                    [a["node"].hostname for a in dead], _failure_details(dead)
+                )
+            )
         time.sleep(poll)
     else:
         raise AssertionError(
@@ -345,12 +443,14 @@ def execute_tc_b3(ceph_cluster, installer, scale, timings, monitor, orch, agent_
             break
         time.sleep(15)
     not_steady = [
-        a["node"].hostname
-        for a in assignments
-        if read_worker_stats(a["node"]).get("mode") != "steady"
+        a for a in assignments if read_worker_stats(a["node"]).get("mode") != "steady"
     ]
     if not_steady:
-        raise AssertionError("workers not in steady mode: {0}".format(not_steady))
+        raise AssertionError(
+            "workers not in steady mode: {0}\n{1}".format(
+                [a["node"].hostname for a in not_steady], _failure_details(not_steady)
+            )
+        )
     steady_rec.finish(t_steady, clients=len(assignments))
     timings.append(steady_rec)
 
