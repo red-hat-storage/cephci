@@ -167,6 +167,23 @@ def _deploy_rgw_fastec(ceph_cluster, installer, scale, timings, orch) -> None:
         except Exception as exc:
             log.info("pool {0} exists or create deferred: {1}".format(pool, exc))
 
+    # cephadm deploys rgw daemons with cephx caps restricted to pools
+    # tagged with the 'rgw' application ('osd profile rgw', formerly
+    # 'allow rwx tag rgw *=*'). RGW tags the pools it creates itself, but
+    # these placement pools are pre-created above and would stay untagged
+    # -- every S3 op into an untagged pool then fails at the OSD with a
+    # bare -EACCES that RGW surfaces as 403 'AccessDenied' with an empty
+    # message (run 249/test5+test6: all 15 s3 clients died on
+    # CreateBucket). Enable the tag explicitly; idempotent per pool.
+    for pool in (data_pool, index_pool, non_ec_pool):
+        try:
+            orch.timed_orch(
+                "ceph osd pool application enable {0} rgw".format(pool),
+                name="tcB2_pool_app_enable_{0}".format(pool),
+            )
+        except Exception as exc:
+            log.info("app enable on {0} deferred: {1}".format(pool, exc))
+
     # realm/zonegroup/zone with the EC pool as default placement data pool
     try:
         _rgw_admin(
@@ -297,6 +314,25 @@ def _deploy_rgw_fastec(ceph_cluster, installer, scale, timings, orch) -> None:
         raise AssertionError(
             "fast_read not enabled on {0}: {1}".format(data_pool, fast_out)
         )
+
+    # A placement pool without the 'rgw' application tag is invisible to
+    # the deployed daemons (their cephx caps are restricted to rgw-tagged
+    # pools), and the first S3 op into it fails as an opaque 403
+    # 'AccessDenied' -- gate on it here so the failure lands in TC-B2
+    # with a message, not in TC-B3 client prep.
+    for pool in (data_pool, index_pool, non_ec_pool):
+        app_out, _ = orch.timed_orch(
+            "ceph osd pool application get {0} -f json".format(pool),
+            name="tcB2_pool_app_get_{0}".format(pool),
+        )
+        text = (app_out or "").strip()
+        apps = json.loads(text[text.find("{") :]) if "{" in text else {}
+        if "rgw" not in apps:
+            raise AssertionError(
+                "application 'rgw' not enabled on pool {0} (enabled: {1}); "
+                "rgw daemons have tag-restricted caps and cannot access "
+                "untagged pools".format(pool, list(apps)),
+            )
 
     rec.finish(
         t0,
