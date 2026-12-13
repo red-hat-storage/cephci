@@ -429,15 +429,58 @@ def _deploy_nfs_clusters(
             name="tcB2_subvolume_getpath_{0}".format(idx),
         )
         path = (path_out or "").strip().splitlines()[-1] if path_out else "/"
+        # drop a stale export from an earlier run of this suite: otherwise
+        # the create below fails with "export exists" (both syntaxes) and
+        # the old export — possibly with wrong squash settings — keeps
+        # serving TC-B3.
         try:
             orch.timed_orch(
-                "ceph nfs export create cephfs {0} /{1} {2} --path={3}".format(
+                "ceph nfs export delete {0} /{1}".format(service_id, service_id),
+                name="tcB2_nfs_export_delete_{0}".format(idx),
+            )
+        except Exception as exc:
+            log.info("no stale export /{0} to delete: {1}".format(service_id, exc))
+        try:
+            # Pin no_root_squash: newer releases default `ceph nfs export
+            # create` to root_squash, which maps the root-run TC-B3 IO
+            # workers to the anonymous user — their first mkdir inside the
+            # export then fails with EACCES ("Permission denied:
+            # '/mnt/agent_burst/<node>'") and the whole TC fails.
+            orch.timed_orch(
+                "ceph nfs export create cephfs {0} /{1} {2} --path={3}"
+                " --squash no_root_squash".format(
                     service_id, service_id, fs_name, path
                 ),
                 name="tcB2_nfs_export_create_{0}".format(idx),
             )
+            # --squash can be accepted yet not honored; fail TC-B2 right
+            # here instead of TC-B3's clients an hour later.
+            ls_out, _ = orch.timed_orch(
+                "ceph nfs export ls {0} --detailed -f json".format(service_id),
+                name="tcB2_nfs_export_verify_{0}".format(idx),
+            )
+            exports = json.loads(ls_out) if (ls_out or "").strip() else []
+            squash = next(
+                (
+                    e.get("squash")
+                    for e in exports
+                    if e.get("pseudo") == "/{0}".format(service_id)
+                ),
+                None,
+            )
+            if squash is not None and squash != "no_root_squash":
+                raise AssertionError(
+                    "export /{0} has squash={1} (expected no_root_squash): "
+                    "root client IO in TC-B3 would fail with EACCES".format(
+                        service_id, squash
+                    )
+                )
+        except AssertionError:
+            raise
         except Exception:
             # older releases use: nfs export create <fs> <cluster> <pseudo>
+            # (they have no --squash flag and already default to
+            # no_root_squash, so the bare form is correct there)
             orch.timed_orch(
                 "ceph nfs export create {0} {1} /{2} --path={3}".format(
                     fs_name, service_id, service_id, path

@@ -194,7 +194,7 @@ def _prepare_client(
         timeout=900,
         check_ec=False,
     )
-    # Two hardenings:
+    # Three hardenings:
     # 1. The mount MUST pass the cluster's port: TC-B2 serves each NFS
     #    cluster on nfs_base_port+idx (only cluster 0 is on 2049), so a
     #    default-port mount hits a closed port and fails "Connection
@@ -202,7 +202,12 @@ def _prepare_client(
     # 2. Even after the serving gate, a daemon can be late to bind; use a
     #    short per-attempt mount timeout and retry a bounded number of
     #    times instead of failing the whole TC.
+    # 3. Always (lazily) unmount and remount: a mount left over from an
+    #    earlier run passes `mountpoint -q` but may point at an export that
+    #    TC-B2 since deleted and recreated (new export id, possibly new
+    #    address), leaving TC-B3's workers writing to a dead/stale export.
     mount = (
+        "umount -l /mnt/agent_burst 2>/dev/null || true; "
         "timeout 60 mount -t nfs -o vers=4.1,port={0} {1}:{2} /mnt/agent_burst".format(
             assignment["nfs_port"],
             assignment["nfs_server"],
@@ -214,7 +219,7 @@ def _prepare_client(
         try:
             node.exec_command(
                 sudo=True,
-                cmd="mountpoint -q /mnt/agent_burst || {0}".format(mount),
+                cmd=mount,
                 timeout=120,
             )
             break
