@@ -68,8 +68,11 @@ def _apply_spec(installer, orch, remote: str, content: str, name: str) -> None:
 
 
 def _deploy_cephfs_mds(ceph_cluster, installer, scale, timings, orch) -> None:
-    fs_name = scale["fs_name"]
     mds_count = int(scale["mds_count"])
+    if mds_count <= 0:
+        log.info("mds_count == 0: skipping CephFS/MDS deployment (RGW-only layout)")
+        return
+    fs_name = scale["fs_name"]
     max_active = int(scale["mds_max_active"])
 
     rec = TimingRecord(name="tcB2_mds_deploy", started_at=utc_now())
@@ -347,8 +350,15 @@ def _deploy_rgw_fastec(ceph_cluster, installer, scale, timings, orch) -> None:
 def _deploy_nfs_clusters(
     ceph_cluster, installer, scale, timings, orch
 ) -> List[Dict[str, Any]]:
-    """5 NFS clusters, each daemon pinned to one zone (round-robin)."""
+    """NFS clusters, each daemon pinned to one zone (round-robin).
+
+    Returns [] without touching the cluster when nfs_clusters == 0
+    (RGW-only layouts carry no mds/nfs tier at all).
+    """
     nfs_count = int(scale["nfs_clusters"])
+    if nfs_count <= 0:
+        log.info("nfs_clusters == 0: skipping NFS deployment (RGW-only layout)")
+        return []
     fs_name = scale["fs_name"]
     group = scale["nfs_subvol_group"]
     base_port = int(scale["nfs_base_port"])
@@ -540,10 +550,105 @@ def _deploy_nfs_clusters(
     return clusters
 
 
+def _haproxy_cfg(backends: List[str], port: int) -> str:
+    """haproxy.cfg fronting the zone's rgw daemons (round-robin backend)."""
+    servers = "".join(
+        "  server rgw{0} {1}:{2} check inter 2s fall 3 rise 2\n".format(
+            i, backend, port
+        )
+        for i, backend in enumerate(backends)
+    )
+    return (
+        "global\n"
+        "    maxconn 20000\n"
+        "defaults\n"
+        "    mode http\n"
+        "    timeout connect 5s\n"
+        "    timeout client 60s\n"
+        "    timeout server 60s\n"
+        "frontend rgw_front\n"
+        "    bind *:{0}\n"
+        "    default_backend rgw_back\n"
+        "backend rgw_back\n"
+        "    balance roundrobin\n"
+        "{1}"
+    ).format(port, servers)
+
+
+def _deploy_haproxy(ceph_cluster, installer, scale, timings, orch) -> List[Dict[str, Any]]:
+    """Plain haproxy per zone (role ``haproxy`` nodes), fronting that zone's
+    rgw daemons on the rgw port.
+
+    Deliberately NOT cephadm's ingress service: its keepalived VIP relies on
+    VRRP/gARP, which does not work between IBM VPC instances. TC-B3 clients
+    point at the haproxy node directly (see rgw_endpoint_for_zone). Returns
+    [] when the conf carries no haproxy nodes (direct-daemon endpoints).
+    """
+    lb_nodes = nodes_with_role(ceph_cluster, "haproxy")
+    if not lb_nodes:
+        return []
+    port = int(scale["rgw_port"])
+    rgw_by_zone: Dict[str, List[str]] = {}
+    for daemon in running_daemons(installer, "rgw", orch):
+        node = get_node_for_host(ceph_cluster, daemon.get("hostname", ""))
+        if node is not None:
+            rgw_by_zone.setdefault(zone_of(node) or "", []).append(node.ip_address)
+
+    deployed = []
+    rec = TimingRecord(name="tcB2_haproxy_deploy", started_at=utc_now())
+    t0 = time.time()
+    for lb in sorted(lb_nodes, key=lambda n: n.hostname):
+        zone = zone_of(lb) or ""
+        backends = rgw_by_zone.get(zone) or sorted(
+            ip for ips in rgw_by_zone.values() for ip in ips
+        )
+        if not backends:
+            raise AssertionError(
+                "no running rgw daemons to front for haproxy {0} (zone {1})".format(
+                    lb.hostname, zone
+                )
+            )
+        lb.exec_command(
+            sudo=True,
+            cmd="dnf install -y haproxy >/dev/null 2>&1 || true",
+            timeout=900,
+            check_ec=False,
+        )
+        write_remote_file(lb, "/etc/haproxy/haproxy.cfg", _haproxy_cfg(backends, port))
+        lb.exec_command(
+            sudo=True,
+            cmd="systemctl restart haproxy && systemctl enable haproxy",
+            timeout=300,
+        )
+        deployed.append(
+            {
+                "host": lb.hostname,
+                "zone": zone,
+                "endpoint": "http://{0}:{1}".format(lb.ip_address, port),
+                "backends": backends,
+            }
+        )
+    rec.finish(t0, balancers=len(deployed))
+
+    # gate: every frontend must accept connections before TC-B3 points
+    # clients at it (same TCP-probe helper the NFS serving gate uses).
+    gate_rec = TimingRecord(name="tcB2_haproxy_serving_gate", started_at=utc_now())
+    t_gate = time.time()
+    probes = [(lb, "127.0.0.1", port) for lb in lb_nodes]
+    elapsed = wait_for_nfs_serving(
+        probes, timeout=int(scale["service_timeout"]), poll=15
+    )
+    gate_rec.finish(t_gate, elapsed_sec=round(elapsed, 1), balancers=len(probes))
+    timings.append(rec)
+    timings.append(gate_rec)
+    return deployed
+
+
 def execute_tc_b2(ceph_cluster, installer, scale, timings, monitor, orch, agent_stats):
-    log.info("=== TC-B2: protocol services (mds/rgw/nfs) on burst cluster ===")
+    log.info("=== TC-B2: protocol services on burst cluster ===")
     _deploy_cephfs_mds(ceph_cluster, installer, scale, timings, orch)
     _deploy_rgw_fastec(ceph_cluster, installer, scale, timings, orch)
+    haproxy = _deploy_haproxy(ceph_cluster, installer, scale, timings, orch)
     nfs_clusters = _deploy_nfs_clusters(ceph_cluster, installer, scale, timings, orch)
 
     # agent-stats after the service wave: daemon config delivery must have
@@ -563,11 +668,13 @@ def execute_tc_b2(ceph_cluster, installer, scale, timings, monitor, orch, agent_
     except Exception as exc:
         log.warning("agent-stats snapshot after services failed: {0}".format(exc))
     log.info(
-        "PASS TC-B2: mds={0} (max_mds={1}) rgw={2} nfs_clusters={3}".format(
+        "PASS TC-B2: mds={0} (max_mds={1}) rgw={2} nfs_clusters={3} "
+        "haproxy={4}".format(
             scale["mds_count"],
             scale["mds_max_active"],
             scale["rgw_count"],
             len(nfs_clusters),
+            len(haproxy),
         )
     )
     return {
@@ -576,6 +683,7 @@ def execute_tc_b2(ceph_cluster, installer, scale, timings, monitor, orch, agent_
         "rgw_count": int(scale["rgw_count"]),
         "rgw_data_pool": scale["rgw_data_pool"],
         "nfs_clusters": nfs_clusters,
+        "haproxy": haproxy,
     }
 
 

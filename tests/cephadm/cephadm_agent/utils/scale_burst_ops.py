@@ -1079,6 +1079,9 @@ def allocate_clients(ceph_cluster, scale: Dict[str, Any]) -> List[Dict[str, Any]
     RGW transport, the second half NFS. NFS clients are round-robin assigned
     to the NFS clusters of their zone (falling back to all clusters when the
     zone hosts none). Deterministic on the conf alone.
+
+    nfs_clusters == 0 (RGW-only layout): every client runs the rgw
+    transport — there is no zone_nfs_clusters list to round-robin over.
     """
     zones = scale["zones"]
     nfs_count = int(scale["nfs_clusters"])
@@ -1089,6 +1092,11 @@ def allocate_clients(ceph_cluster, scale: Dict[str, Any]) -> List[Dict[str, Any]
     assignments: List[Dict[str, Any]] = []
     for zone in sorted(by_zone):
         nodes = by_zone[zone]
+        if nfs_count <= 0:
+            assignments.extend(
+                {"node": node, "transport": "rgw", "zone": zone} for node in nodes
+            )
+            continue
         half = len(nodes) // 2
         zone_nfs_clusters = [
             i for i in range(nfs_count) if nfs_cluster_zone(scale, i) == zone
@@ -1117,7 +1125,16 @@ def allocate_clients(ceph_cluster, scale: Dict[str, Any]) -> List[Dict[str, Any]
 def rgw_endpoint_for_zone(
     ceph_cluster, installer, orch: OrchestrationTimer, zone: str, scale: Dict[str, Any]
 ) -> Optional[str]:
-    """An http://ip:port endpoint of a running rgw daemon in the zone."""
+    """An http://ip:port S3 endpoint for the zone's clients.
+
+    When the cluster conf carries haproxy nodes (role ``haproxy``), the
+    zone's haproxy VM fronts its rgw daemons, so clients point at the
+    load balancer; without haproxy nodes this falls back to a single
+    running rgw daemon in the zone (previous behavior).
+    """
+    for node in nodes_with_role(ceph_cluster, "haproxy"):
+        if (zone_of(node) or "") == zone:
+            return "http://{0}:{1}".format(node.ip_address, scale["rgw_port"])
     daemons = running_daemons(installer, "rgw", orch)
 
     def _zone_of_daemon(daemon):

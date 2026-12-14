@@ -278,9 +278,10 @@ def execute_tc_b3(ceph_cluster, installer, scale, timings, monitor, orch, agent_
             len(assignments), len(rgw_clients), len(nfs_clients)
         )
     )
-    if not rgw_clients or not nfs_clients:
+    if not rgw_clients or (int(scale["nfs_clusters"]) > 0 and not nfs_clients):
         raise AssertionError(
-            "need at least one rgw and one nfs client (got {0}/{1})".format(
+            "need at least one rgw client and, when nfs_clusters > 0, at "
+            "least one nfs client (got {0}/{1})".format(
                 len(rgw_clients), len(nfs_clients)
             )
         )
@@ -292,7 +293,9 @@ def execute_tc_b3(ceph_cluster, installer, scale, timings, monitor, orch, agent_
         )
         if not endpoint:
             raise AssertionError(
-                "no running rgw daemon found for zone {0}".format(assignment["zone"])
+                "no rgw endpoint (haproxy or daemon) found for zone {0}".format(
+                    assignment["zone"]
+                )
             )
         assignment["endpoint"] = endpoint
     for assignment in nfs_clients:
