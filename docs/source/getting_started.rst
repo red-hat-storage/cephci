@@ -183,6 +183,57 @@ connections succeed post deployment. The public key defaults to
       --ssh-private-key <path-to-private-key> \
       --ssh-pub-key <path-to-public-key>
 
+Provisioning only
+=================
+
+**run-deploy.py** is a standalone utility that only provisions the systems of a
+cluster. It creates the instances described by the cluster configuration, connects
+to them over SSH and stores the cluster state in the file given by **--store-file**.
+It neither installs Ceph nor runs any test. Supported clouds are **ibmc**, **aws**,
+**onecloud** and **ocpvirt**.
+
+The stored state can be used later by **run.py** using the **--reuse** option.
+
+.. warning:: The utility never deletes existing instances. Use a unique
+   **--instances-name** for every invocation.
+
+::
+
+    python run-deploy.py --cluster-conf <cluster_conf_file> \
+      --inventory <inventory_file> \
+      --cloud <ibmc|aws|onecloud|ocpvirt> \
+      --cloud-cred <cred_file> \
+      --instances-name <name> \
+      --store-file <path-to-state-file>
+
+The options are:
+
+* **--cloud-cred** has the same format as the **--osp-cred** file of **run.py**.
+  For **onecloud** it defaults to **~/osp-cred-ci-2.yaml**.
+* **--image** overrides the image of the inventory files. It is the image name for
+  **ibmc**, **aws** (AMI id) and **ocpvirt**, and the numeric image id for
+  **onecloud**. Image names set in the cluster configuration, and the
+  **default_image_id** of the **onecloud** credentials, take precedence.
+* **--custom-config** passes the cloud options, for example
+  **ibmc_vpc=<name>**, **aws_vpc=<name>**, **onecloud_site=<site>**,
+  **use_ipv6=true**. **ocpvirt** requires **ocpvirt_namespace=<name>**.
+* **--ssh-private-key** and **--ssh-pub-key** behave as in **run.py**.
+* The operating system is defined by the inventory. For **onecloud**, set **arch** in
+  the inventory or **default_arch** in the credentials when the architecture needs to
+  be selected.
+
+Example for IBM Cloud, followed by a test run on the provisioned systems ::
+
+    python run-deploy.py --cluster-conf conf/tentacle/cephadm/1admin-4node-1client-cluster.yaml \
+      --inventory conf/inventory/ibm-rhel-9.6.yaml \
+      --cloud ibmc \
+      --cloud-cred <cred_file> \
+      --instances-name myrun \
+      --custom-config ibmc_vpc=<vpc_name> \
+      --store-file rerun/myrun
+
+    python run.py --reuse rerun/myrun --cloud ibmc ...
+
 
 Examples
 ========
