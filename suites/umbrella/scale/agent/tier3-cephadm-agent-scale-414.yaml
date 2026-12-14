@@ -146,6 +146,12 @@ tests:
           soak_min_duration: 900            # clamp floor -> fail loudly if below
           suite_time_budget_sec: 0          # 0 = clamp disabled until budget known
           soak_gate_reserve_sec: 600        # reserved for stop + gates + report
+          # TC-B4 capacity governor (same rationale as the 249 suite):
+          # steady 70/30 is net-growth; stop the soak instead of writing
+          # the cluster into near-full/full.
+          capacity_guard: true
+          steady_max_raw_percent: 30.0      # deterministic global backstop
+          fail_on_capacity_exhaustion: true
           client_max_errors: 100
           orch_probe_under_io: true
           # optional mounted share for timing artifacts

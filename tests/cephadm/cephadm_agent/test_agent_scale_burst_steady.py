@@ -29,6 +29,7 @@ from cephadm_agent.helpers import log
 from cephadm_agent.utils.scale_burst_ops import (
     TimingRecord,
     allocate_clients,
+    check_capacity,
     clamp_soak_duration,
     mds_states,
     read_worker_stats,
@@ -119,11 +120,19 @@ def execute_tc_b4(ceph_cluster, installer, scale, timings, monitor, orch, agent_
     duration = clamp_soak_duration(scale, float(scale["soak_duration"]))
     interval = float(scale["soak_check_interval"])
     snapshots = []
+    capacity_stop = None
     # agent-stats bookends for the soak window (reports must keep flowing)
     soak_stats_start = _try_agent_stats(agent_stats)
     t0 = time.time()
     while time.time() - t0 < duration:
         time.sleep(min(interval, max(0.0, duration - (time.time() - t0))))
+        # Capacity governor: the 70/30 profile is net-growth, so end the
+        # soak (and stop the IO below) instead of writing the cluster full.
+        cap = check_capacity(installer, monitor, scale)
+        if cap.get("stop"):
+            capacity_stop = cap
+            duration = time.time() - t0
+            break
         alive = sum(1 for a in assignments if worker_alive(a["node"]))
         stats_fresh = [
             a["node"].hostname
@@ -198,6 +207,20 @@ def execute_tc_b4(ceph_cluster, installer, scale, timings, monitor, orch, agent_
 
     # ---- final gates -----------------------------------------------------
     problems = []
+    # capacity governor verdict: WARN-class early stops keep TC-B4 green
+    # (the soak served its purpose); ERR-class exhaustion fails it.
+    if capacity_stop is not None:
+        if capacity_stop.get("fail"):
+            problems.append(
+                "capacity guard ended the soak: {0} (state: {1})".format(
+                    capacity_stop["reason"], capacity_stop
+                )
+            )
+        else:
+            log.warning(
+                "TC-B4: soak ended early by capacity guard after {0:.0f}s: "
+                "{1}".format(duration, capacity_stop["reason"])
+            )
     # agent-stats soak-window gates: reports kept flowing and every host's
     # agent has reported at least once (skipped silently on builds without
     # the CLI — the budgets in run_burst_case cover the deltas then).
@@ -267,6 +290,7 @@ def execute_tc_b4(ceph_cluster, installer, scale, timings, monitor, orch, agent_
     )
     return {
         "soak_duration_sec": round(duration, 0),
+        "capacity_stop": capacity_stop,
         "clients": expected["clients"],
         "clients_rgw": expected["rgw"],
         "clients_nfs": expected["nfs"],

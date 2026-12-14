@@ -35,7 +35,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from cephadm_agent.helpers import get_node_for_host, log, setup_run
+from cephadm_agent.helpers import get_node_for_host, log, setup_run, shell
 from cephadm_agent.utils.collate_scale_timings import (
     TIMINGS_AGGREGATE_NAME,
     load_run_timings,
@@ -43,6 +43,7 @@ from cephadm_agent.utils.collate_scale_timings import (
     write_html_report,
 )
 from cephadm_agent.utils.scale_helpers import (
+    CAPACITY_HEALTH_CODES,
     BackgroundMonitor,
     TimingRecord,
     online_hostnames,
@@ -163,6 +164,114 @@ def clamp_soak_duration(scale: Dict[str, Any], desired: float) -> float:
         "gates/report".format(budget, now - start, desired, clamped, reserve)
     )
     return clamped
+
+
+# ---------------------------------------------------------------------------
+# capacity governor
+# ---------------------------------------------------------------------------
+
+# Capacity-check severity classes. WARN-class ends the soak early with a
+# note (the soak's purpose — agent behavior under IO — has been served;
+# continuing net-growth writes past near-full only damages the cluster and
+# every other metric the suite collects). ERR-class means raw exhaustion
+# (an OSD/pool is FULL, recovery is blocked) and fails TC-B4 by default.
+CAPACITY_STOP_WARN = ("OSD_NEARFULL", "OSD_BACKFILLFULL")
+CAPACITY_STOP_ERR = ("OSD_FULL", "POOL_FULL", "PG_RECOVERY_FULL")
+
+
+def check_capacity(installer, monitor, scale: Dict[str, Any]) -> Dict[str, Any]:
+    """Capacity governor for the TC-B4 soak.
+
+    The steady 70/30 IO profile is net-growth (every write creates a new
+    object), so without a governor the suite keeps writing past the fill
+    target until devices fill (test9: 20% fill target -> 36% raw, one 16 GiB
+    OSD FULL, 11 pools full including '.mgr', a PG stuck in
+    recovery_toofull and mon slow ops — none of it noticed by the suite).
+
+    Sources, in order of sensitivity:
+      1. per-OSD health warnings already sampled every 30 s by the
+         BackgroundMonitor (near-full fires on an imbalanced OSD long
+         before global numbers look bad),
+      2. a deterministic global raw-usage backstop (`steady_max_raw_percent`)
+         for clusters with raised near-full thresholds.
+
+    Returns a state dict; ``stop`` is True when the soak should end now.
+    ``fail`` is True when TC-B4 should fail with a capacity verdict
+    (ERR-class codes, gated by `fail_on_capacity_exhaustion`).
+    """
+    state: Dict[str, Any] = {"stop": False, "fail": False}
+    if not scale.get("capacity_guard"):
+        return state
+    state["raw_used_pct"] = None
+
+    events = []
+    if monitor is not None and hasattr(monitor, "capacity_events"):
+        events = monitor.capacity_events()
+    codes = list(events[-1].capacity_codes) if events else []
+    state["codes"] = codes
+    state["first_seen"] = events[0].ts if events else None
+
+    max_raw = float(scale.get("steady_max_raw_percent") or 0)
+    if max_raw > 0:
+        try:
+            out, _ = shell(installer, "ceph df -f json")
+            df = json.loads(out).get("stats", {}) or {}
+            total = float(df.get("total_bytes") or 0)
+            used = float(
+                df.get("total_used_raw_bytes")
+                or df.get("total_used_bytes")
+                or 0
+            )
+            if total > 0 and used >= 0:
+                state["raw_used_pct"] = round(used * 100.0 / total, 2)
+        except Exception as exc:
+            log.info("capacity guard: ceph df unavailable ({0})".format(exc))
+
+    err_codes = [c for c in codes if c in CAPACITY_STOP_ERR]
+    warn_codes = [c for c in codes if c in CAPACITY_STOP_WARN]
+    unknown_codes = [
+        c
+        for c in codes
+        if c not in CAPACITY_STOP_ERR and c not in CAPACITY_STOP_WARN
+    ]
+    if unknown_codes:
+        # a new code joined CAPACITY_HEALTH_CODES without a severity class
+        log.warning(
+            "capacity guard: unclassified capacity codes present: {0}".format(
+                unknown_codes
+            )
+        )
+
+    if err_codes:
+        state.update(
+            stop=True,
+            severity="exhausted",
+            reason="capacity ERR checks present: {0}".format(err_codes),
+        )
+        if scale.get("fail_on_capacity_exhaustion", True):
+            state["fail"] = True
+    elif warn_codes:
+        state.update(
+            stop=True,
+            severity="nearfull",
+            reason="capacity warnings present: {0}".format(warn_codes),
+        )
+    elif state["raw_used_pct"] is not None and state["raw_used_pct"] >= max_raw:
+        state.update(
+            stop=True,
+            severity="raw_cap",
+            reason="raw usage {0:.1f}% >= steady_max_raw_percent {1:.1f}%".format(
+                state["raw_used_pct"], max_raw
+            ),
+        )
+    if state["stop"]:
+        log.warning(
+            "capacity guard: ending soak — {0} (codes={1}, raw_used_pct={2}, "
+            "first_seen={3})".format(
+                state["reason"], codes, state["raw_used_pct"], state["first_seen"]
+            )
+        )
+    return state
 
 
 # ---------------------------------------------------------------------------

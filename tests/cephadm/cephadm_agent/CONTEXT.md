@@ -92,6 +92,18 @@ conf headers for the per-zone shape). One scenario, two sizes:
   the configured `soak_duration` when no anchor/budget exists; fails
   loudly (configurable `soak_min_duration` floor) when the budget is
   already exhausted before the soak starts.
+  **Capacity governor:** the steady 70/30 profile is net-growth (every
+  write creates a new object), and nothing used to watch capacity —
+  test9 wrote past the 20% fill target to ~36% raw, filling one 16 GiB
+  OSD and 11 pools (incl. `.mgr`) and wedging a PG in recovery_toofull
+  while the suite kept hammering. `check_capacity`
+  (scale_burst_ops, `capacity_guard`) combines per-OSD health warnings
+  (OSD_NEARFULL/BACKFILLFULL — already sampled every 30 s by the
+  BackgroundMonitor; imbalance-sensitive) with a deterministic
+  `steady_max_raw_percent` global backstop. WARN-class → end the soak
+  early, stop IO, run the gates and PASS with a `capacity_stop` note;
+  ERR-class (OSD_FULL/POOL_FULL/PG_RECOVERY_FULL) → same but fails TC-B4
+  (`fail_on_capacity_exhaustion`).
 
 **mgr RSS spike -> py-spy capture:** when an RSS sample is
 `mgr_rss_spike_threshold_pct` (default 20%) above the lowest sample seen so

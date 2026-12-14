@@ -21,6 +21,18 @@ from cephadm_agent.helpers import (
 
 ISO = "%Y-%m-%dT%H:%M:%SZ"
 
+# Health checks that mean the cluster is running out of raw capacity.
+# The steady 70/30 client IO profile is net-growth (every write creates a
+# new object), so these warnings must end the soak instead of being
+# sample-and-ignored like the rest of the health status.
+CAPACITY_HEALTH_CODES = (
+    "OSD_FULL",
+    "POOL_FULL",
+    "OSD_NEARFULL",
+    "OSD_BACKFILLFULL",
+    "PG_RECOVERY_FULL",
+)
+
 
 def utc_now() -> str:
     return datetime.now(timezone.utc).strftime(ISO)
@@ -66,6 +78,7 @@ class HealthSample:
     agent_down: bool
     agent_down_summary: str = ""
     agent_down_count: Optional[int] = None
+    capacity_codes: Optional[List[str]] = None
 
 
 @dataclass
@@ -172,6 +185,10 @@ class BackgroundMonitor:
         with self._lock:
             return [s for s in self.health_samples if s.agent_down]
 
+    def capacity_events(self) -> List[HealthSample]:
+        with self._lock:
+            return [s for s in self.health_samples if s.capacity_codes]
+
     def rss_summary(self) -> Dict[str, Any]:
         with self._lock:
             samples = list(self.rss_samples)
@@ -229,12 +246,20 @@ class BackgroundMonitor:
                     AGENT_HEALTH_WARNING, summary, count
                 )
             )
+        capacity_codes = [c for c in CAPACITY_HEALTH_CODES if c in checks]
+        if capacity_codes:
+            log.warning(
+                "HEALTH WATCH: capacity warnings present: {0} (status={1})".format(
+                    capacity_codes, health.get("status", "")
+                )
+            )
         sample = HealthSample(
             ts=utc_now(),
             status=health.get("status", ""),
             agent_down=agent_down,
             agent_down_summary=summary,
             agent_down_count=count,
+            capacity_codes=capacity_codes or None,
         )
         with self._lock:
             self.health_samples.append(sample)
