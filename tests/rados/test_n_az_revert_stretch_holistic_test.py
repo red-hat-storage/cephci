@@ -49,6 +49,7 @@ def run(ceph_cluster, **kw):
     mon_obj = MonitorWorkflows(node=cephadm)
     mon_election_obj = MonElectionStrategies(rados_obj=rados_obj)
     rule_name = config.get("rule_name", "3az_rule")
+    rhbuild = config.get("rhbuild")
     log.info(f"Stretch bucket type: {stretch_bucket}")
     log.info(f"Tiebreaker mon site name: {tiebreaker_mon_site_name}")
     log.info("Test components initialized successfully")
@@ -62,6 +63,7 @@ def run(ceph_cluster, **kw):
         "client_node": client_node,
         "mon_obj": mon_obj,
         "mon_election_obj": mon_election_obj,
+        "rhbuild": rhbuild,
     }
     test_pool_name = None
     revert_stretch_mode_scenarios = None
@@ -315,7 +317,7 @@ Step 12): Remove all offline hosts from DC3 bucket""")
             )
 
         # wait till daemon is in running state
-        for _ in range(3):
+        for _ in range(5):
             try:
                 if wait_for_daemon_status(rados_obj, "mon", dc2_hosts[0], "running"):
                     log.info(

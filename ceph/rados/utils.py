@@ -337,7 +337,7 @@ def get_cluster_timestamp(node) -> str:
     return timestamp
 
 
-def install_package(node, packages: list):
+def install_package(node, packages: list, nogpgcheck=False):
     """
     Method to install list of input packages on a node
     Args:
@@ -347,8 +347,11 @@ def install_package(node, packages: list):
     Returns:
         None if success | Exception if failed
     """
+    cmd = f'dnf -y install {" ".join(packages)}'
+    if nogpgcheck:
+        cmd += " --nogpgcheck"
     try:
-        node.exec_command(cmd=f'dnf -y install {" ".join(packages)}', sudo=True)
+        node.exec_command(cmd=cmd, sudo=True)
     except Exception:
         log.error("Failed to install packages %s on node %s", packages, node)
         raise

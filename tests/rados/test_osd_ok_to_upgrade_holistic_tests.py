@@ -100,9 +100,16 @@ def run(ceph_cluster, **kw):
     # as mgr,mon,crash are already upgraded to latest version 9.1
     new_image = get_daemon_container_images(rados_obj, daemon="mgr")[0]
 
-    license_cmd = f"ceph orch accept-license --image {new_image}"
-    out, _ = cephadm_obj.shell(args=[license_cmd])
-    log.debug(out)
+    ibm_build = config.get("product") == "ibm"
+    if ibm_build:
+        license_cmd = f"ceph orch accept-license --image {new_image}"
+        out, _ = cephadm_obj.shell(args=[license_cmd])
+        log.debug(out)
+    else:
+        log.info(
+            "Skipping 'ceph orch accept-license': not an IBM build "
+            f"(ibm_build={config.get('ibm_build')}, product={config.get('product')})"
+        )
 
     if not scenarios:
         log.error("config.scenarios cannot be empty")
@@ -430,7 +437,8 @@ def run(ceph_cluster, **kw):
                 cmd += f" --services {services_arg}"
             if bucket_type and bucket_name:
                 cmd += f" --crush-bucket-type {bucket_type} --crush-bucket-name {bucket_name}"
-            cmd += " --automatically-accept-license"
+            if ibm_build:
+                cmd += " --automatically-accept-license"
 
             active_mgr_before_upgrade = mgr_config_method.get_active_mgr()
             active_mgr_hostname_before_upgrade = active_mgr_before_upgrade.split(".")[0]

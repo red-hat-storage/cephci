@@ -124,6 +124,7 @@ def run(ceph_cluster, **kw):
         "client_node": client_node,
         "mon_obj": mon_obj,
         "mon_election_obj": mon_election_obj,
+        "rhbuild": rhbuild,
     }
     start_time = get_cluster_timestamp(rados_obj.node)
     log.debug(f"Test workflow started. Start time: {start_time}")
@@ -522,9 +523,8 @@ class RevertStretchModeScenarios(RevertStretchModeFunctionalities):
             set(group_1_hosts) == set(self.site_2_hosts)
             and set(group_2_hosts) == set(self.site_1_hosts)
         ):
-            time.sleep(120)  # sleep for sometime for cluster to enter degraded mode
-            if self.is_degraded_stretch_mode() is False:
-                raise Exception("Degraded stretch mode is not enabled")
+            # Retry until degraded stretch mode is set (gradual DC netsplit can take >120s)
+            self.wait_till_stretch_mode_status(degraded=True)
 
         log.info("Step 4 ->  Revert from degraded stretch mode")
         if crush_rule["id"] == 0:
@@ -648,9 +648,8 @@ class RevertStretchModeScenarios(RevertStretchModeFunctionalities):
         if set(hosts_to_shutdown) == set(self.site_1_hosts) or set(
             hosts_to_shutdown
         ) == set(self.site_2_hosts):
-            time.sleep(120)  # sleep for sometime for cluster to enter degraded mode
-            if self.is_degraded_stretch_mode() is False:
-                raise Exception("Degraded stretch mode is not enabled")
+            # Retry until degraded stretch mode is set after site shutdown
+            self.wait_till_stretch_mode_status(degraded=True)
 
         log.info("Step 4 ->  Revert from degraded stretch mode")
         if crush_rule["id"] == 0:
