@@ -279,7 +279,11 @@ def execute_tc_b3(ceph_cluster, installer, scale, timings, monitor, orch, agent_
     log.info(
         "=== TC-B3: client fill to {0}% raw + steady 70/30{1} IO ===".format(
             scale["fill_target_raw_percent"],
-            " + {0:.0%} delete".format(steady_delete_ratio) if steady_delete_ratio else "",
+            (
+                " + {0:.0%} delete".format(steady_delete_ratio)
+                if steady_delete_ratio
+                else ""
+            ),
         )
     )
 
@@ -322,7 +326,9 @@ def execute_tc_b3(ceph_cluster, installer, scale, timings, monitor, orch, agent_
                     [a["node"].hostname for a in dead], _failure_details(dead)
                 )
             )
-        per_client_logical = int((delta / len(assignments)) / ec_factor) if assignments else 0
+        per_client_logical = (
+            int((delta / len(assignments)) / ec_factor) if assignments else 0
+        )
         log.info(
             "fill resume: raw {0:.2f}% used, target {1:.2f}% -> {2:.2f} GiB "
             "delta; per-client bump {3:.2f} GiB (logical)".format(

@@ -23,7 +23,7 @@ import json
 import time
 from typing import Any, Dict, List
 
-from cephadm_agent.helpers import log
+from cephadm_agent.helpers import get_node_for_host, log
 from cephadm_agent.utils.scale_burst_ops import (
     TimingRecord,
     deploy_haproxy,

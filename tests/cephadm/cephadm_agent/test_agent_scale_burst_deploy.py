@@ -75,9 +75,7 @@ def _svc_doc(
 
 def execute_tc_b1(ceph_cluster, installer, scale, timings, monitor, orch, agent_stats):
     use_agent = bool(scale.get("use_agent", True))
-    log.info(
-        "=== TC-B1: single-burst deployment (use_agent={0}) ===".format(use_agent)
-    )
+    log.info("=== TC-B1: single-burst deployment (use_agent={0}) ===".format(use_agent))
     if use_agent:
         ensure_use_agent(installer)
 
@@ -104,8 +102,7 @@ def execute_tc_b1(ceph_cluster, installer, scale, timings, monitor, orch, agent_
     to_add = [
         n
         for n in initial_nodes
-        if n.hostname not in present
-        and n.hostname.split(".")[0] not in present_short
+        if n.hostname not in present and n.hostname.split(".")[0] not in present_short
     ]
     log.info(
         "Burst host add: {0} new hosts ({1} already present)".format(

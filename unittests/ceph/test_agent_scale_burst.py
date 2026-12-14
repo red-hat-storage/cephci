@@ -612,6 +612,7 @@ def test_s3_probe_script_is_valid_python():
 
     compile(_S3_PROBE_SCRIPT, "s3_probe.py", "exec")
 
+
 def test_parse_mode_line_directives():
     # bare words: no overrides
     assert client_io_worker.parse_mode_line("fill") == ("fill", {})

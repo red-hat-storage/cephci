@@ -16,7 +16,6 @@ visible in the timing artifacts.
 from __future__ import annotations
 
 import time
-from typing import Any, Dict, List
 
 from cephadm_agent.helpers import log
 from cephadm_agent.utils.scale_burst_ops import (

@@ -19,7 +19,7 @@ Every orch op is timed; agent N/N and host counts are gated at the end.
 from __future__ import annotations
 
 import time
-from typing import Any, Dict, List
+from typing import Any, Dict
 
 from cephadm_agent.helpers import log
 from cephadm_agent.utils.scale_burst_ops import (
@@ -90,9 +90,7 @@ def execute_tc_e(ceph_cluster, installer, scale, timings, monitor, orch, agent_s
     host_rec = TimingRecord(name="tcE_{0}_host_add".format(role), started_at=utc_now())
     t_host = time.time()
     remote = "/tmp/agent_expand_hosts.yaml"
-    _apply_hosts(
-        installer, orch, candidates, remote, "tcE_{0}_host_apply".format(role)
-    )
+    _apply_hosts(installer, orch, candidates, remote, "tcE_{0}_host_apply".format(role))
     h_online = wait_for_hosts_online(
         installer, target_hosts, timeout=scale["host_timeout"]
     )
@@ -134,9 +132,7 @@ def execute_tc_e(ceph_cluster, installer, scale, timings, monitor, orch, agent_s
             "cephadm shell --mount {0}:{0} -- ceph orch apply -i {0}".format(remote),
             name="tcE_osd_spec_reapply",
         )
-        o_up = wait_for_osds_up(
-            installer, expected_osds, timeout=scale["osd_timeout"]
-        )
+        o_up = wait_for_osds_up(installer, expected_osds, timeout=scale["osd_timeout"])
         timings.append(o_up)
         osd_rec.finish(t_osd, osds_target=expected_osds, osds_up_sec=o_up.seconds)
         timings.append(osd_rec)
@@ -184,7 +180,9 @@ def execute_tc_e(ceph_cluster, installer, scale, timings, monitor, orch, agent_s
         log.info(
             "agent-stats after {0} expansion: pacing={1} unique_hosts={2} "
             "reports={3}".format(
-                role, stats.get("pacing"), reports.get("unique_hosts"),
+                role,
+                stats.get("pacing"),
+                reports.get("unique_hosts"),
                 reports.get("total"),
             )
         )

@@ -432,11 +432,7 @@ def cluster_nodes(ceph_cluster) -> List:
     (adding them to orch, or counting them against expected_hosts, would
     hang the deploy waits).
     """
-    return [
-        n
-        for n in ceph_cluster.get_nodes()
-        if set(node_roles(n)) & CLUSTER_ROLES
-    ]
+    return [n for n in ceph_cluster.get_nodes() if set(node_roles(n)) & CLUSTER_ROLES]
 
 
 def host_labels_for(node) -> List[str]:
