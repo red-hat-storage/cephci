@@ -1295,26 +1295,23 @@ def create_ocpvirt_ceph_nodes(
     storage_needed_bytes = estimate_storage_requirement_bytes(
         ceph_cluster, root_disk_size
     )
-    try:
-        compute_needed = estimate_compute_requirement(
-            ceph_cluster,
-            cpu=params.get("cpu"),
-            memory=params.get("memory"),
-            instancetype_name=params.get("instancetype"),
-            ocp_cred=ocp_cred,
-        )
-    except NodeError as exc:
-        # Best-effort: profile was already validated via list; a failed get
-        # must not abort provision. PVC/storage checks still run.
-        log.warning("Skipping CPU/memory quota pre-check: %s", exc)
-        compute_needed = {"cpu_millicores": 0, "memory_bytes": 0}
+    # Fail closed on estimate errors (e.g. LimitRange list failure): skipping
+    # would under-count limits.memory and recreate the Starting hang.
+    compute_needed = estimate_compute_requirement(
+        ceph_cluster,
+        cpu=params.get("cpu"),
+        memory=params.get("memory"),
+        instancetype_name=params.get("instancetype"),
+        ocp_cred=ocp_cred,
+    )
     ensure_namespace_quota(
         params["namespace"],
         pvc_needed,
         ocp_cred,
         storage_needed_bytes=storage_needed_bytes,
         cpu_needed_millicores=compute_needed["cpu_millicores"],
-        memory_needed_bytes=compute_needed["memory_bytes"],
+        memory_requests_needed_bytes=compute_needed["memory_requests_bytes"],
+        memory_limits_needed_bytes=compute_needed["memory_limits_bytes"],
     )
 
     node_work = []
