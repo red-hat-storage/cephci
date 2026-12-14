@@ -150,8 +150,10 @@ stages on the 9.2 baseline and upgrades to umbrella under IO:
 - TC-U5 is the shared `test_cephadm_upgrade.py` module (repo/ceph-common
   update with `upgrade_client`, registry login, `ceph orch upgrade`
   monitored to completion) run while the client IO continues in the
-  background. The upgrade target comes from TC-U5 `args.rhcs-version`;
-  run the job with `--rhbuild <latest-9.2>` for the deploy version.
+  background. The upgrade target comes from TC-U5 `args.rhcs-version`
+  resolved with `release: released` — customers upgrade GA → GA and never
+  see private composes; run the job with `--rhbuild <latest-9.2>` for the
+  deploy version.
 - TC-U6 bumps the RUNNING workers' fill limits in place via the mode-file
   directive `fill +<bytes>` (no restart — the object index and steady
   stats survive) to reach 15% raw, then flips to `steady delete=0.3`

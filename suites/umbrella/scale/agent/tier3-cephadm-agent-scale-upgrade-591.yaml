@@ -13,15 +13,17 @@
 #   after expansion     510 osd hosts (4080 OSDs) + 30 rgw = 543 ceph hosts
 #   45 client VMs and 3 haproxy VMs are never added to ceph orch.
 #
-# Flow (run with --rhbuild <latest-9.2> so the deploy is on 9.2; the
-# upgrade target comes from TC-U5 args.rhcs-version = umbrella latest):
+# Flow (run with --rhbuild <latest-9.2> so the deploy is on 9.2 GA; the
+# upgrade target comes from TC-U5 args.rhcs-version, resolved as a
+# RELEASED (GA) umbrella build — customers upgrade GA -> GA and never see
+# private composes):
 #
 #   TC-U1  staged deploy of the initial footprint on 9.2, agent OFF
 #          (use_agent: false — plain SSH cephadm baseline)
 #   TC-U2  RGW fastEC 2+2 (15 daemons) + per-zone haproxy (serving-gated)
 #   TC-U3  fill to 10% raw via the haproxy endpoints, flip to 70/30
 #   TC-U4  enable cephadm agent (best effort on 9.2: agent_required false)
-#   TC-U5  upgrade to the latest umbrella build under the running IO —
+#   TC-U5  upgrade to the umbrella GA build under the running IO —
 #          the upgrade module updates the repos/ceph-common RPMs
 #          (upgrade_client covers the clients), logs into the upgrade
 #          registry and monitors `ceph orch upgrade` to completion
@@ -51,7 +53,7 @@
 # Run against an ibmc VPC with zone_aliases/subnet_catalog for zone-1/2/3:
 #   --cluster-conf conf/umbrella/scale/agent/591-node-agent-scale.yaml
 #   --custom-config ibmc_vpc=vpc-scale-tokyo
-#   --rhbuild <latest-9.2>            # deploy version (9.2 latest)
+#   --rhbuild <latest-9.2>            # deploy version (9.2 GA latest)
 # Node-setup / bootstrap pacing:
 #   --custom-config parallel_spawn_interval=2
 #   --custom-config parallel_max_worker=50
@@ -225,9 +227,9 @@ tests:
           expected_osds: 720
 
   - test:
-      name: TC-U5 upgrade to latest umbrella under IO
+      name: TC-U5 upgrade to umbrella GA under IO
       desc: >
-        TC-U5: upgrade the cluster to the latest umbrella build while the
+        TC-U5: upgrade the cluster to the umbrella GA build while the
         clients run 70/30 through haproxy. The module removes the old
         repos, sets the umbrella tool repo, updates the cephadm/ceph-common
         RPMs (upgrade_client covers the clients too), logs into the upgrade
