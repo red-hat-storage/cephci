@@ -4,7 +4,9 @@ TC-B3 — Fill the cluster from the clients, then start steady 70/30 IO.
 Client allocation (deterministic from the conf): within each zone, half the
 clients run the RGW transport (S3 against the fastEC data pool via the zone's
 rgw daemons) and half run NFS (each mounted on one of the zone's NFS cluster
-exports).
+exports). With nfs_clusters == 0 (RGW-only layouts) every client runs the
+rgw transport, through the zone's haproxy endpoint when the conf carries
+haproxy nodes.
 
 Phases:
 
@@ -13,9 +15,17 @@ Phases:
   2. fill: every client writes objects/files until the cluster reaches
      fill_target_raw_percent raw usage (~10% stored at EC 2+2 — the RGW
      share lands in the fastEC pool, the NFS share in the CephFS data pool)
-  3. steady: flip all workers to the 70% read / 30% write mix; they keep
-     running (nohup, mode-file controlled) for the rest of the suite until
-     TC-B4 stops them
+  3. steady: flip all workers to the 70% read / 30% write mix (optionally
+     with a steady_delete_ratio delete stream via the mode-file directive);
+     they keep running (nohup, mode-file controlled) for the rest of the
+     suite until TC-B4 stops them
+
+resume=true (upgrade-path suite): the workers are already running in steady
+mode from an earlier TC-B3 invocation; this case bumps each worker's fill
+limit in place ("fill +<bytes>" mode-file directive — no restart, so the
+object index and accumulated stats survive), waits for the new target
+(usually the pre-upgrade percent + fill_delta_percent), then flips back to
+steady (optionally with the delete stream enabled).
 """
 
 from __future__ import annotations
@@ -264,9 +274,12 @@ def _failure_details(dead_assignments) -> str:
 
 
 def execute_tc_b3(ceph_cluster, installer, scale, timings, monitor, orch, agent_stats):
+    resume = bool(scale.get("resume", False))
+    steady_delete_ratio = float(scale.get("steady_delete_ratio", 0.0))
     log.info(
-        "=== TC-B3: client fill to {0}% raw + steady 70/30 IO ===".format(
-            scale["fill_target_raw_percent"]
+        "=== TC-B3: client fill to {0}% raw + steady 70/30{1} IO ===".format(
+            scale["fill_target_raw_percent"],
+            " + {0:.0%} delete".format(steady_delete_ratio) if steady_delete_ratio else "",
         )
     )
 
@@ -274,8 +287,11 @@ def execute_tc_b3(ceph_cluster, installer, scale, timings, monitor, orch, agent_
     rgw_clients = [a for a in assignments if a["transport"] == "rgw"]
     nfs_clients = [a for a in assignments if a["transport"] == "nfs"]
     log.info(
-        "clients: {0} total -> {1} rgw / {2} nfs".format(
-            len(assignments), len(rgw_clients), len(nfs_clients)
+        "clients: {0} total -> {1} rgw / {2} nfs{3}".format(
+            len(assignments),
+            len(rgw_clients),
+            len(nfs_clients),
+            " (resume: fill delta on running workers)" if resume else "",
         )
     )
     if not rgw_clients or (int(scale["nfs_clusters"]) > 0 and not nfs_clients):
@@ -286,115 +302,162 @@ def execute_tc_b3(ceph_cluster, installer, scale, timings, monitor, orch, agent_
             )
         )
 
-    # ---- per-client endpoints / mounts --------------------------------
-    for assignment in rgw_clients:
-        endpoint = rgw_endpoint_for_zone(
-            ceph_cluster, installer, orch, assignment["zone"], scale
-        )
-        if not endpoint:
-            raise AssertionError(
-                "no rgw endpoint (haproxy or daemon) found for zone {0}".format(
-                    assignment["zone"]
-                )
-            )
-        assignment["endpoint"] = endpoint
-    for assignment in nfs_clients:
-        mount = nfs_mount_for_cluster(
-            ceph_cluster, installer, orch, assignment["nfs_service_id"]
-        )
-        if not mount:
-            raise AssertionError(
-                "no running nfs daemon for {0}".format(assignment["nfs_service_id"])
-            )
-        assignment["nfs_server"], assignment["nfs_pseudo"] = mount
-        assignment["nfs_port"] = nfs_service_port(scale, assignment["nfs_cluster_idx"])
-
-    # Gate: ganesha must accept connections before clients mount or run any
-    # IO. orch ps "running" is a container-level signal only, and the
-    # clients are the authoritative network path (they opened the mounts in
-    # former runs), so probe each client's assigned server from that client.
-    gate_rec = TimingRecord(name="tcB3_nfs_serving_gate", started_at=utc_now())
-    t_gate = time.time()
-    elapsed = wait_for_nfs_serving(
-        [
-            (assignment["node"], assignment["nfs_server"], assignment["nfs_port"])
-            for assignment in nfs_clients
-        ],
-        timeout=int(scale["service_timeout"]),
-        poll=15,
-    )
-    gate_rec.finish(t_gate, elapsed_sec=round(elapsed, 1), nfs_clients=len(nfs_clients))
-    timings.append(gate_rec)
-
-    # ---- fill shares ---------------------------------------------------
+    # ---- fill shares (needed in both fresh and resume paths) ------------
     stats = raw_used_stats(installer, orch)
     target_used = stats["total_bytes"] * float(scale["fill_target_raw_percent"]) / 100.0
     delta = max(0.0, target_used - stats["used_bytes"])
     # raw multiplier: EC (k+m)/k for the rgw share, pool size for cephfs
     ec_factor = (int(scale["ec_k"]) + int(scale["ec_m"])) / float(scale["ec_k"])
-    nfs_factor = float(pool_size(installer, orch, "{0}_data".format(scale["fs_name"])))
-    per_client_raw = delta / len(assignments) if assignments else 0.0
-    for assignment in rgw_clients:
-        assignment["fill_bytes_limit"] = int(per_client_raw / ec_factor)
-    for assignment in nfs_clients:
-        assignment["fill_bytes_limit"] = int(per_client_raw / nfs_factor)
-    log.info(
-        "fill target: raw {0:.1f}% -> {1:.2f} GiB delta; per-client shares "
-        "rgw={2:.2f} GiB nfs={3:.2f} GiB (logical)".format(
-            float(scale["fill_target_raw_percent"]),
-            delta / 1024**3,
-            rgw_clients[0]["fill_bytes_limit"] / 1024**3,
-            nfs_clients[0]["fill_bytes_limit"] / 1024**3,
-        )
-    )
 
-    s3_user = _rgw_user_keys(installer, scale, orch)
-    ceph_creds = _fetch_ceph_creds(installer)
-
-    # ---- prepare + start workers (fill mode) ---------------------------
-    prep_rec = TimingRecord(name="tcB3_client_prep", started_at=utc_now())
-    t_prep = time.time()
-    configs = {}
-    for assignment, result in run_on_nodes(
-        assignments,
-        lambda a: _prepare_client(a, scale, s3_user, ceph_creds),
-    ):
-        if isinstance(result, Exception):
+    if resume:
+        # ---- delta fill on the RUNNING workers (no restart) -------------
+        # The upgrade-path suite fills again after the upgrade: restarting
+        # workers would lose the object index (reads would miss until it
+        # rebuilds), so bump each worker's fill limit in place via the
+        # mode-file directive and let it keep accumulating.
+        dead = [a for a in assignments if not worker_alive(a["node"])]
+        if dead:
             raise AssertionError(
-                "client prep failed on {0}: {1}".format(
-                    assignment["node"].hostname, result
+                "IO workers not running at fill resume: {0}\n{1}".format(
+                    [a["node"].hostname for a in dead], _failure_details(dead)
                 )
             )
-        configs[assignment["node"].hostname] = result
-    prep_rec.finish(t_prep, clients=len(assignments))
-    timings.append(prep_rec)
+        per_client_logical = int((delta / len(assignments)) / ec_factor) if assignments else 0
+        log.info(
+            "fill resume: raw {0:.2f}% used, target {1:.2f}% -> {2:.2f} GiB "
+            "delta; per-client bump {3:.2f} GiB (logical)".format(
+                stats["raw_used_percent"],
+                float(scale["fill_target_raw_percent"]),
+                delta / 1024**3,
+                per_client_logical / 1024**3,
+            )
+        )
+        if delta > 0:
+            for assignment in assignments:
+                set_worker_mode(
+                    assignment["node"], "fill +{0}".format(per_client_logical)
+                )
+        else:
+            log.warning(
+                "cluster already at/above the {0}% fill target — skipping "
+                "the fill wait".format(scale["fill_target_raw_percent"])
+            )
+    else:
+        # ---- per-client endpoints / mounts --------------------------------
+        for assignment in rgw_clients:
+            endpoint = rgw_endpoint_for_zone(
+                ceph_cluster, installer, orch, assignment["zone"], scale
+            )
+            if not endpoint:
+                raise AssertionError(
+                    "no rgw endpoint (haproxy or daemon) found for zone {0}".format(
+                        assignment["zone"]
+                    )
+                )
+            assignment["endpoint"] = endpoint
+        for assignment in nfs_clients:
+            mount = nfs_mount_for_cluster(
+                ceph_cluster, installer, orch, assignment["nfs_service_id"]
+            )
+            if not mount:
+                raise AssertionError(
+                    "no running nfs daemon for {0}".format(assignment["nfs_service_id"])
+                )
+            assignment["nfs_server"], assignment["nfs_pseudo"] = mount
+            assignment["nfs_port"] = nfs_service_port(
+                scale, assignment["nfs_cluster_idx"]
+            )
+
+        # Gate: ganesha must accept connections before clients mount or run
+        # any IO. orch ps "running" is a container-level signal only, and the
+        # clients are the authoritative network path (they opened the mounts
+        # in former runs), so probe each client's assigned server from that
+        # client.
+        gate_rec = TimingRecord(name="tcB3_nfs_serving_gate", started_at=utc_now())
+        t_gate = time.time()
+        elapsed = wait_for_nfs_serving(
+            [
+                (assignment["node"], assignment["nfs_server"], assignment["nfs_port"])
+                for assignment in nfs_clients
+            ],
+            timeout=int(scale["service_timeout"]),
+            poll=15,
+        )
+        gate_rec.finish(
+            t_gate, elapsed_sec=round(elapsed, 1), nfs_clients=len(nfs_clients)
+        )
+        timings.append(gate_rec)
+
+        per_client_raw = delta / len(assignments) if assignments else 0.0
+        nfs_factor = (
+            float(pool_size(installer, orch, "{0}_data".format(scale["fs_name"])))
+            if nfs_clients
+            else 1.0
+        )
+        for assignment in rgw_clients:
+            assignment["fill_bytes_limit"] = int(per_client_raw / ec_factor)
+        for assignment in nfs_clients:
+            assignment["fill_bytes_limit"] = int(per_client_raw / nfs_factor)
+        log.info(
+            "fill target: raw {0:.1f}% -> {1:.2f} GiB delta; per-client shares "
+            "rgw={2:.2f} GiB nfs={3:.2f} GiB (logical)".format(
+                float(scale["fill_target_raw_percent"]),
+                delta / 1024**3,
+                rgw_clients[0]["fill_bytes_limit"] / 1024**3,
+                nfs_clients[0]["fill_bytes_limit"] / 1024**3 if nfs_clients else 0.0,
+            )
+        )
+
+    configs = {}
+    if not resume:
+        s3_user = _rgw_user_keys(installer, scale, orch)
+        ceph_creds = _fetch_ceph_creds(installer)
+
+        # ---- prepare + start workers (fill mode) -----------------------
+        prep_rec = TimingRecord(name="tcB3_client_prep", started_at=utc_now())
+        t_prep = time.time()
+        for assignment, result in run_on_nodes(
+            assignments,
+            lambda a: _prepare_client(a, scale, s3_user, ceph_creds),
+        ):
+            if isinstance(result, Exception):
+                raise AssertionError(
+                    "client prep failed on {0}: {1}".format(
+                        assignment["node"].hostname, result
+                    )
+                )
+            configs[assignment["node"].hostname] = result
+        prep_rec.finish(t_prep, clients=len(assignments))
+        timings.append(prep_rec)
 
     start_rec = TimingRecord(name="tcB3_fill", started_at=utc_now())
     t_fill = time.time()
-    # parallel start (run 249/test5 took 32 minutes for 30 workers with a
-    # serial loop) — start_worker is idempotent per node and the workers
-    # stagger themselves via start_jitter_max
-    for assignment, result in run_on_nodes(
-        assignments,
-        lambda a: start_worker(a["node"], configs[a["node"].hostname]),
-    ):
-        if isinstance(result, Exception):
-            raise AssertionError(
-                "worker start failed on {0}: {1}".format(
-                    assignment["node"].hostname, result
+    if not resume:
+        # parallel start (run 249/test5 took 32 minutes for 30 workers with
+        # a serial loop) — start_worker is idempotent per node and the
+        # workers stagger themselves via start_jitter_max
+        for assignment, result in run_on_nodes(
+            assignments,
+            lambda a: start_worker(a["node"], configs[a["node"].hostname]),
+        ):
+            if isinstance(result, Exception):
+                raise AssertionError(
+                    "worker start failed on {0}: {1}".format(
+                        assignment["node"].hostname, result
+                    )
                 )
-            )
 
     fill_target = float(scale["fill_target_raw_percent"])
     fill_timeout = float(scale["fill_timeout"])
     poll = float(scale["fill_poll_sec"])
 
-    # Give workers a moment to get through init, then fail fast with the
-    # error a crashed init recorded in its stats file, instead of
-    # discovering the deaths minutes later in the fill loop (run
-    # 249/test5: all 15 s3 workers died instantly and the only signal was
-    # "IO workers died during fill" with a bare node list).
-    time.sleep(min(30.0, poll))
+    if not resume:
+        # Give workers a moment to get through init, then fail fast with the
+        # error a crashed init recorded in its stats file, instead of
+        # discovering the deaths minutes later in the fill loop (run
+        # 249/test5: all 15 s3 workers died instantly and the only signal was
+        # "IO workers died during fill" with a bare node list).
+        time.sleep(min(30.0, poll))
     dead = [a for a in assignments if not worker_alive(a["node"])]
     if dead:
         raise AssertionError(
@@ -405,42 +468,51 @@ def execute_tc_b3(ceph_cluster, installer, scale, timings, monitor, orch, agent_
 
     t0 = time.time()
     pct = stats["raw_used_percent"]
-    while time.time() - t0 < fill_timeout:
-        pct = raw_used_stats(installer, orch)["raw_used_percent"]
-        alive = sum(1 for a in assignments if worker_alive(a["node"]))
-        log.info(
-            "fill progress: raw used {0:.2f}% (target {1:.2f}%), workers alive "
-            "{2}/{3}".format(pct, fill_target, alive, len(assignments))
-        )
-        if pct >= fill_target:
-            break
-        if alive < len(assignments):
-            dead = [a for a in assignments if not worker_alive(a["node"])]
+    if resume and delta <= 0:
+        log.warning("fill resume: no delta to fill — skipping the fill wait")
+    else:
+        while time.time() - t0 < fill_timeout:
+            pct = raw_used_stats(installer, orch)["raw_used_percent"]
+            alive = sum(1 for a in assignments if worker_alive(a["node"]))
+            log.info(
+                "fill progress: raw used {0:.2f}% (target {1:.2f}%), workers alive "
+                "{2}/{3}".format(pct, fill_target, alive, len(assignments))
+            )
+            if pct >= fill_target:
+                break
+            if alive < len(assignments):
+                dead = [a for a in assignments if not worker_alive(a["node"])]
+                raise AssertionError(
+                    "IO workers died during fill: {0}\n{1}".format(
+                        [a["node"].hostname for a in dead], _failure_details(dead)
+                    )
+                )
+            time.sleep(poll)
+        else:
             raise AssertionError(
-                "IO workers died during fill: {0}\n{1}".format(
-                    [a["node"].hostname for a in dead], _failure_details(dead)
+                "fill timed out after {0}s at {1:.2f}% raw (target {2:.2f}%)".format(
+                    fill_timeout, pct, fill_target
                 )
             )
-        time.sleep(poll)
-    else:
-        raise AssertionError(
-            "fill timed out after {0}s at {1:.2f}% raw (target {2:.2f}%)".format(
-                fill_timeout, pct, fill_target
-            )
-        )
     fill_stats = raw_used_stats(installer, orch)
     start_rec.finish(
         t_fill,
         raw_used_percent=round(fill_stats["raw_used_percent"], 2),
         target_percent=fill_target,
+        resumed=resume,
     )
     timings.append(start_rec)
 
-    # ---- flip every client to steady 70/30 ------------------------------
+    # ---- flip every client to steady 70/30 (+ optional delete stream) ---
     steady_rec = TimingRecord(name="tcB3_steady_start", started_at=utc_now())
     t_steady = time.time()
+    steady_line = (
+        "steady delete={0}".format(steady_delete_ratio)
+        if steady_delete_ratio
+        else "steady"
+    )
     for assignment in assignments:
-        set_worker_mode(assignment["node"], "steady")
+        set_worker_mode(assignment["node"], steady_line)
     # confirm all workers report steady mode and are progressing
     deadline = time.time() + 300
     while time.time() < deadline:

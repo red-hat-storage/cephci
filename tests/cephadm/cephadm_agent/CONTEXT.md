@@ -132,6 +132,41 @@ suite (`agent_scale_timings*.json` / `.html`), including per-orch-op
 durations and mgr RSS summaries.
 
 
+## Upgrade-then-expand path suite (591 nodes)
+
+`suites/<release>/scale/agent/tier3-cephadm-agent-scale-upgrade-591.yaml`
+uses the SAME conf as the single-burst 591 suite
+(`conf/<release>/scale/agent/591-node-agent-scale.yaml`) but deploys in
+stages on the 9.2 baseline and upgrades to umbrella under IO:
+
+- Initial footprint: 1 mon-mgr + 30 osd hosts (720 OSDs) + 5 rgw per zone =
+  108 ceph hosts, agent OFF (`use_agent: false` in TC-U1/TC-U2; the burst
+  deploy module skips the agent waits, and `cluster_nodes()` excludes the
+  bare client/haproxy VMs from the host-add spec).
+- TC-U3 fills to 10% raw through the haproxy endpoints; TC-U4 enables the
+  agent best-effort on 9.2 (`agent_required: false` — a build without
+  `mgr/cephadm/use_agent` logs the miss and passes; TC-U4b re-runs
+  post-upgrade with `agent_required: true` and gates on N/N agents).
+- TC-U5 is the shared `test_cephadm_upgrade.py` module (repo/ceph-common
+  update with `upgrade_client`, registry login, `ceph orch upgrade`
+  monitored to completion) run while the client IO continues in the
+  background. The upgrade target comes from TC-U5 `args.rhcs-version`;
+  run the job with `--rhbuild <latest-9.2>` for the deploy version.
+- TC-U6 bumps the RUNNING workers' fill limits in place via the mode-file
+  directive `fill +<bytes>` (no restart — the object index and steady
+  stats survive) to reach 15% raw, then flips to `steady delete=0.3`
+  (70% read / 30% write with a per-iteration 30% delete stream; the
+  delete mix is gated in TC-E4 via `steady_delete_ratio`).
+- TC-E1/TC-E3 (`test_agent_scale_burst_expand.py`) add the remaining osd
+  (420) / rgw (15) hosts with ONE orch apply each while the IO runs; the
+  label-based service specs reconcile the new daemons onto them, and
+  TC-E3 re-runs `deploy_haproxy` so the balancers front all 30 daemons.
+  TC-E2 is the burst mgr-failover case at 528 hosts.
+- Every phase TC merges the shared `agent-upgrade-scale-591` base scale
+  (YAML merge key at the top level; the suite loader reads only `tests:`)
+  and overrides the counts in play, so `expected_hosts` grows
+  108 → 528 → 543 across the suite.
+
 ## Guest image
 
 Per-node `image-name` is omitted. The VM image comes from `--inventory`:

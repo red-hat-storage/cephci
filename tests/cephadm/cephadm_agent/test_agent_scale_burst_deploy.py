@@ -20,13 +20,13 @@ from cephadm_agent.helpers import log
 from cephadm_agent.utils.scale_burst_ops import (
     TimingRecord,
     build_burst_host_spec,
-    cluster_nodes,
     mon_quorum_names,
     nodes_with_role,
     online_hostnames,
     osd_up_count,
     run_burst_case,
     running_agent_hostnames,
+    staged_initial_nodes,
     utc_now,
     wait_for_agents_running,
     wait_for_hosts_online,
@@ -74,31 +74,38 @@ def _svc_doc(
 
 
 def execute_tc_b1(ceph_cluster, installer, scale, timings, monitor, orch, agent_stats):
-    log.info("=== TC-B1: single-burst deployment (use_agent) ===")
-    ensure_use_agent(installer)
+    use_agent = bool(scale.get("use_agent", True))
+    log.info(
+        "=== TC-B1: single-burst deployment (use_agent={0}) ===".format(use_agent)
+    )
+    if use_agent:
+        ensure_use_agent(installer)
 
     expected_hosts = int(scale["expected_hosts"])
     expected_osds = int(scale["expected_osds"])
 
     # fail fast on a conf/suite mismatch instead of hanging the host
-    # timeout: cluster_nodes() excludes pure-client VMs, so expected_hosts
-    # must equal the CEPH host count, not the total VM count of the conf
-    ceph_host_count = len(cluster_nodes(ceph_cluster))
-    if expected_hosts != ceph_host_count:
+    # timeout: cluster_nodes() excludes pure-client/haproxy VMs, and the
+    # staged-initial knobs (upgrade-path suite) shrink the deploy set, so
+    # expected_hosts must equal the CEPH host count being added in THIS
+    # case — not necessarily the total VM count of the conf
+    initial_nodes = staged_initial_nodes(ceph_cluster, scale)
+    if expected_hosts != len(initial_nodes):
         raise AssertionError(
             "suite expected_hosts={0} does not match the conf: {1} ceph "
-            "hosts found (client VMs are never added to ceph orch — set "
-            "expected_hosts to the ceph-host count, not the total VM "
-            "count)".format(expected_hosts, ceph_host_count)
+            "hosts in the deploy set (client/haproxy VMs are never added "
+            "to ceph orch — set expected_hosts to the ceph-host count "
+            "being deployed in this case)".format(expected_hosts, len(initial_nodes))
         )
 
     # ---- 1. single-burst host add -------------------------------------
     present = online_hostnames(installer)
+    present_short = {h.split(".")[0] for h in present}
     to_add = [
         n
-        for n in cluster_nodes(ceph_cluster)
+        for n in initial_nodes
         if n.hostname not in present
-        and n.hostname.split(".")[0] not in {h.split(".")[0] for h in present}
+        and n.hostname.split(".")[0] not in present_short
     ]
     log.info(
         "Burst host add: {0} new hosts ({1} already present)".format(
@@ -120,16 +127,23 @@ def execute_tc_b1(ceph_cluster, installer, scale, timings, monitor, orch, agent_
         installer, expected_hosts, timeout=scale["host_timeout"]
     )
     timings.append(h_online)
-    a_run = wait_for_agents_running(
-        installer, expected_hosts, timeout=scale["agent_timeout"]
-    )
-    timings.append(a_run)
+    # agent waits only make sense with use_agent (the upgrade-path suite
+    # deploys its initial footprint on a build without the agent; TC-U4
+    # enables and verifies agents later)
+    if use_agent:
+        a_run = wait_for_agents_running(
+            installer, expected_hosts, timeout=scale["agent_timeout"]
+        )
+        timings.append(a_run)
+        agents_up_sec = a_run.seconds
+    else:
+        agents_up_sec = 0
     burst_rec.finish(
         t_burst,
         hosts_added=len(to_add),
         hosts_total=expected_hosts,
         hosts_online_sec=h_online.seconds,
-        agents_up_sec=a_run.seconds,
+        agents_up_sec=agents_up_sec,
     )
     timings.append(burst_rec)
 
@@ -242,12 +256,12 @@ def execute_tc_b1(ceph_cluster, installer, scale, timings, monitor, orch, agent_
 
     # ---- 5. validation --------------------------------------------------
     hosts = online_hostnames(installer)
-    agents = running_agent_hostnames(installer)
+    agents = running_agent_hostnames(installer) if use_agent else set()
     osds = osd_up_count(installer)
     problems = []
     if len(hosts) < expected_hosts:
         problems.append("hosts {0}/{1}".format(len(hosts), expected_hosts))
-    if len(agents) < expected_hosts:
+    if use_agent and len(agents) < expected_hosts:
         problems.append("agents {0}/{1}".format(len(agents), expected_hosts))
     if osds < expected_osds:
         problems.append("osds {0}/{1}".format(osds, expected_osds))

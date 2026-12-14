@@ -420,9 +420,23 @@ def clients(ceph_cluster) -> List:
     return sorted(ceph_cluster.get_nodes(role="client"), key=lambda n: n.hostname)
 
 
+#: conf roles that mark a node as a ceph cluster host (everything else —
+#: bare ``client``/``haproxy`` VMs — is never added to ceph orch)
+CLUSTER_ROLES = {"_admin", "installer", "mon", "mgr", "osd", "mds", "nfs", "rgw"}
+
+
 def cluster_nodes(ceph_cluster) -> List:
-    """All non-client nodes (bootstrap host included)."""
-    return [n for n in ceph_cluster.get_nodes() if set(node_roles(n)) != {"client"}]
+    """All nodes that belong to the ceph cluster (bootstrap host included).
+
+    Pure client and haproxy VMs carry no cluster role, so they are excluded
+    (adding them to orch, or counting them against expected_hosts, would
+    hang the deploy waits).
+    """
+    return [
+        n
+        for n in ceph_cluster.get_nodes()
+        if set(node_roles(n)) & CLUSTER_ROLES
+    ]
 
 
 def host_labels_for(node) -> List[str]:
@@ -1147,6 +1161,136 @@ def rgw_endpoint_for_zone(
         if node is not None:
             return "http://{0}:{1}".format(node.ip_address, scale["rgw_port"])
     return None
+
+
+def haproxy_cfg(backends: List[str], port: int) -> str:
+    """haproxy.cfg fronting the zone's rgw daemons (round-robin backend)."""
+    servers = "".join(
+        "  server rgw{0} {1}:{2} check inter 2s fall 3 rise 2\n".format(
+            i, backend, port
+        )
+        for i, backend in enumerate(backends)
+    )
+    return (
+        "global\n"
+        "    maxconn 20000\n"
+        "defaults\n"
+        "    mode http\n"
+        "    timeout connect 5s\n"
+        "    timeout client 60s\n"
+        "    timeout server 60s\n"
+        "frontend rgw_front\n"
+        "    bind *:{0}\n"
+        "    default_backend rgw_back\n"
+        "backend rgw_back\n"
+        "    balance roundrobin\n"
+        "{1}"
+    ).format(port, servers)
+
+
+def deploy_haproxy(
+    ceph_cluster, installer, scale: Dict[str, Any], timings: List, orch
+) -> List[Dict[str, Any]]:
+    """Plain haproxy per zone (role ``haproxy`` nodes), fronting that zone's
+    rgw daemons on the rgw port; TCP serving-gated before TC-B3 uses it.
+
+    Deliberately NOT cephadm's ingress service: its keepalived VIP relies on
+    VRRP/gARP, which does not work between IBM VPC instances. Clients point
+    at the haproxy node directly (see rgw_endpoint_for_zone). Returns []
+    when the conf carries no haproxy nodes (direct-daemon endpoints).
+
+    Idempotent and re-runnable: TC-E3 (rgw expansion) calls it again so the
+    backends pick up the newly added rgw daemons.
+    """
+    lb_nodes = nodes_with_role(ceph_cluster, "haproxy")
+    if not lb_nodes:
+        return []
+    port = int(scale["rgw_port"])
+    rgw_by_zone: Dict[str, List[str]] = {}
+    for daemon in running_daemons(installer, "rgw", orch):
+        node = get_node_for_host(ceph_cluster, daemon.get("hostname", ""))
+        if node is not None:
+            rgw_by_zone.setdefault(zone_of(node) or "", []).append(node.ip_address)
+
+    deployed = []
+    rec = TimingRecord(name="tc_haproxy_deploy", started_at=utc_now())
+    t0 = time.time()
+    for lb in sorted(lb_nodes, key=lambda n: n.hostname):
+        zone = zone_of(lb) or ""
+        backends = rgw_by_zone.get(zone) or sorted(
+            ip for ips in rgw_by_zone.values() for ip in ips
+        )
+        if not backends:
+            raise AssertionError(
+                "no running rgw daemons to front for haproxy {0} (zone {1})".format(
+                    lb.hostname, zone
+                )
+            )
+        lb.exec_command(
+            sudo=True,
+            cmd="dnf install -y haproxy >/dev/null 2>&1 || true",
+            timeout=900,
+            check_ec=False,
+        )
+        write_remote_file(lb, "/etc/haproxy/haproxy.cfg", haproxy_cfg(backends, port))
+        lb.exec_command(
+            sudo=True,
+            cmd="systemctl restart haproxy && systemctl enable haproxy",
+            timeout=300,
+        )
+        deployed.append(
+            {
+                "host": lb.hostname,
+                "zone": zone,
+                "endpoint": "http://{0}:{1}".format(lb.ip_address, port),
+                "backends": backends,
+            }
+        )
+    rec.finish(t0, balancers=len(deployed))
+
+    # gate: every frontend must accept connections before TC-B3 points
+    # clients at it (same TCP-probe helper the NFS serving gate uses).
+    gate_rec = TimingRecord(name="tc_haproxy_serving_gate", started_at=utc_now())
+    t_gate = time.time()
+    probes = [(lb, "127.0.0.1", port) for lb in lb_nodes]
+    elapsed = wait_for_nfs_serving(
+        probes, timeout=int(scale["service_timeout"]), poll=15
+    )
+    gate_rec.finish(t_gate, elapsed_sec=round(elapsed, 1), balancers=len(probes))
+    timings.append(rec)
+    timings.append(gate_rec)
+    return deployed
+
+
+def staged_initial_nodes(ceph_cluster, scale: Dict[str, Any]) -> List:
+    """Initial-deploy subset for the staged (upgrade-path) suites.
+
+    Every mon/mgr node plus, per zone, the first ``initial_osd_hosts_per_zone``
+    osd nodes and ``initial_rgw_hosts_per_zone`` rgw nodes in conf order.
+    Returns all cluster nodes when the knobs are absent (full single burst).
+    """
+    n_osd = scale.get("initial_osd_hosts_per_zone")
+    n_rgw = scale.get("initial_rgw_hosts_per_zone")
+    if n_osd is None and n_rgw is None:
+        return cluster_nodes(ceph_cluster)
+
+    selected: List = [
+        n for n in cluster_nodes(ceph_cluster) if set(node_roles(n)) & {"mon", "mgr"}
+    ]
+    osd_taken: Dict[str, int] = {}
+    rgw_taken: Dict[str, int] = {}
+    for node in cluster_nodes(ceph_cluster):
+        roles = set(node_roles(node))
+        zone = zone_of(node) or "zone-?"
+        if "osd" in roles and "mon" not in roles and "mgr" not in roles:
+            if n_osd is None or osd_taken.get(zone, 0) < int(n_osd):
+                osd_taken[zone] = osd_taken.get(zone, 0) + 1
+                selected.append(node)
+        elif "rgw" in roles:
+            if n_rgw is None or rgw_taken.get(zone, 0) < int(n_rgw):
+                rgw_taken[zone] = rgw_taken.get(zone, 0) + 1
+                selected.append(node)
+    return selected
 
 
 def nfs_mount_for_cluster(
