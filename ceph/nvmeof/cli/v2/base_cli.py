@@ -98,11 +98,13 @@ class BaseCLI:
         not the address the dashboard registered for the gateway
         (IBMCEPH-16272). The helper therefore leaves the address unset while
         mTLS is on, unless the caller passed one. A plaintext command still
-        targets this gateway node.
+        targets this gateway node. On Ceph > 20.1.0-145, ``--server_address``
+        is that RPC target and is injected whenever the caller did not set
+        it, even if ``--traddr`` (the listener address) is already set.
 
         ``top`` uses ``--server_address`` as an *output filter* (restrict to
         one GW), not as the RPC target. Auto-injecting would break multi-GW
-        top samples and overwrite an explicit filter when traddr is absent.
+        top samples.
         """
         base_cmd_args = kwargs.get("base_cmd_args", {})
         cmd_args = kwargs.get("args", {})
@@ -112,15 +114,19 @@ class BaseCLI:
             cmd_args["gw_group"] = self.gateway_group
 
         # Gateway address. Skip while mTLS is on (IBMCEPH-16272) and never
-        # for ``top``. Inject only when neither address flag is set.
+        # for ``top``.
+        # ``server_address`` is the RPC target on Ceph > 20.1.0-145. ``traddr``
+        # is the listener address. ``listener add`` sets ``traddr`` (and
+        # ``host_name``) but not ``server_address``; the RPC must still go to
+        # that gateway or it returns "Host name mismatch".
         # TODO: Remove the plaintext injection once we have a proper way to
         # determine the right argument for the command.
         if entity != "top" and not self.mtls:
-            if not cmd_args.get("traddr") and not cmd_args.get("server_address"):
-                if ceph_version > "20.1.0-145":
+            if ceph_version > "20.1.0-145":
+                if not cmd_args.get("server_address"):
                     cmd_args["server_address"] = self.node.ip_address
-                else:
-                    cmd_args["traddr"] = self.node.ip_address
+            elif not cmd_args.get("traddr"):
+                cmd_args["traddr"] = self.node.ip_address
 
         # Image size flag: --rbd-image-size (9.2+ / >= 20.2.1); --size (older)
         if "rbd-image-size" in cmd_args:
