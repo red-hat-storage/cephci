@@ -93,16 +93,18 @@ def run(ceph_cluster, **kw):
         for cmd in list_cmds:
             clients[0].exec_command(sudo=True, cmd=cmd)
         # Create multi-MDS config
-        nodes = ceph_cluster.get_nodes()
-        log.info(len(nodes))
-        mds_nodes = nodes[2:6]
-        log.info(len(mds_nodes))
+        mds_role_nodes = ceph_cluster.get_nodes("mds")
+        mds_nodes = mds_role_nodes[:4]
+        log.info(
+            "Selected nodes for MDS placement: %s",
+            [node.hostname for node in mds_nodes],
+        )
         mds_cnt = active_mds_cnt * 2
         cmd = f'ceph orch apply mds {default_fs} --placement="{mds_cnt}'
         for mds_nodes_iter in mds_nodes:
             cmd += f" {mds_nodes_iter.hostname}"
         cmd += '"'
-        log.info("Adding %s MDS to cluster", mds_cnt)
+        log.info("Adding %s MDS daemons for filesystem %s", mds_cnt, default_fs)
         out, rc = clients[0].exec_command(sudo=True, cmd=cmd)
         if cephfs_common_utils.wait_for_healthy_ceph(clients[0], 300):
             log.error(
