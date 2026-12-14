@@ -43,7 +43,6 @@ from cephadm_agent.utils.collate_scale_timings import (
     write_html_report,
 )
 from cephadm_agent.utils.scale_helpers import (
-    CAPACITY_HEALTH_CODES,
     BackgroundMonitor,
     TimingRecord,
     online_hostnames,
@@ -70,6 +69,7 @@ WORKER_SCRIPT = "client_io_worker.py"
 # ---------------------------------------------------------------------------
 # suite wall-clock budget (deadline-aware soak)
 # ---------------------------------------------------------------------------
+
 
 def _suite_start_epoch() -> Optional[float]:
     """Best-effort wall-clock start of the cephci suite run.
@@ -218,9 +218,7 @@ def check_capacity(installer, monitor, scale: Dict[str, Any]) -> Dict[str, Any]:
             df = json.loads(out).get("stats", {}) or {}
             total = float(df.get("total_bytes") or 0)
             used = float(
-                df.get("total_used_raw_bytes")
-                or df.get("total_used_bytes")
-                or 0
+                df.get("total_used_raw_bytes") or df.get("total_used_bytes") or 0
             )
             if total > 0 and used >= 0:
                 state["raw_used_pct"] = round(used * 100.0 / total, 2)
@@ -230,9 +228,7 @@ def check_capacity(installer, monitor, scale: Dict[str, Any]) -> Dict[str, Any]:
     err_codes = [c for c in codes if c in CAPACITY_STOP_ERR]
     warn_codes = [c for c in codes if c in CAPACITY_STOP_WARN]
     unknown_codes = [
-        c
-        for c in codes
-        if c not in CAPACITY_STOP_ERR and c not in CAPACITY_STOP_WARN
+        c for c in codes if c not in CAPACITY_STOP_ERR and c not in CAPACITY_STOP_WARN
     ]
     if unknown_codes:
         # a new code joined CAPACITY_HEALTH_CODES without a severity class
