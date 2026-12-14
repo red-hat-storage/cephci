@@ -10,8 +10,7 @@ sleep) is mocked, so no cluster is needed.
 
 from unittest.mock import MagicMock, patch
 
-from ceph.ceph_admin.common import parallel_for_nodes
-from ceph.parallel import DEFAULT_MAX_WORKERS
+from ceph.parallel import DEFAULT_MAX_WORKERS, parallel_for_nodes
 
 DEFAULT_TIMEOUT = 86400
 
@@ -23,8 +22,8 @@ def _nodes(count):
 class TestParallelForNodes:
     def _run(self, nodes, config=None, func=None):
         """Run parallel_for_nodes; return the parallel, pool and sleep mocks."""
-        with patch("ceph.ceph_admin.common.parallel") as parallel, patch(
-            "ceph.ceph_admin.common.sleep"
+        with patch("ceph.parallel.parallel") as parallel, patch(
+            "ceph.parallel.sleep"
         ) as sleep_mock:
             parallel_for_nodes(nodes, func or MagicMock(), config=config)
         pool = parallel.return_value.__enter__.return_value

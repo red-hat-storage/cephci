@@ -37,6 +37,7 @@ from cephadm_agent.utils.scale_burst_ops import (
     summarize_agent_stats,
     utc_now,
     worker_alive,
+    worker_failure_detail,
 )
 from cephadm_agent.utils.scale_helpers import online_hostnames, osd_up_count
 
@@ -132,13 +133,30 @@ def execute_tc_b4(ceph_cluster, installer, scale, timings, monitor, orch, agent_
             )
         )
         if alive < expected["clients"]:
-            dead = [
-                a["node"].hostname for a in assignments if not worker_alive(a["node"])
-            ]
-            raise AssertionError("IO workers died during soak: {0}".format(dead))
-        if stats_fresh:
+            dead = [a for a in assignments if not worker_alive(a["node"])]
             raise AssertionError(
-                "IO workers stopped reporting stats: {0}".format(stats_fresh)
+                "IO workers died during soak: {0}\n{1}".format(
+                    [a["node"].hostname for a in dead],
+                    "\n".join(
+                        "  {0}: {1}".format(
+                            a["node"].hostname, worker_failure_detail(a["node"])
+                        )
+                        for a in dead
+                    ),
+                )
+            )
+        if stats_fresh:
+            stale = [a for a in assignments if a["node"].hostname in stats_fresh]
+            raise AssertionError(
+                "IO workers stopped reporting stats: {0}\n{1}".format(
+                    stats_fresh,
+                    "\n".join(
+                        "  {0}: {1}".format(
+                            a["node"].hostname, worker_failure_detail(a["node"])
+                        )
+                        for a in stale
+                    ),
+                )
             )
         snapshots.append(_steady_checks(ceph_cluster, installer, scale, orch))
     soak_stats_end = _try_agent_stats(agent_stats)

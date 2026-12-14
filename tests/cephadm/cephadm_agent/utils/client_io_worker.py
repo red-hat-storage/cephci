@@ -31,6 +31,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import traceback
 
 STATS_VERSION = 1
 
@@ -110,10 +111,15 @@ class S3Store(object):
         self.seq = 0
 
     def setup(self):
+        self.setup_error = ""
         try:
             self.client.create_bucket(Bucket=self.bucket)
-        except Exception:
-            pass  # already exists
+        except Exception as exc:
+            # Do not fail here: re-runs hit an already-existing bucket too.
+            # Remember the error for triage — if the S3 path is genuinely
+            # broken (auth/endpoint/placement) list_names() below raises
+            # with the real API error and init fails with that message.
+            self.setup_error = str(exc)
 
     def write(self, data):
         name = "obj-{0:08d}".format(self.seq)
@@ -189,6 +195,14 @@ class RadosStore(object):
             ).stdout
         except subprocess.CalledProcessError:
             return []
+        except OSError as exc:
+            # raise a self-explaining error instead of a bare
+            # FileNotFoundError that hides the actual problem (the rados
+            # CLI is not installed on bare client VMs)
+            raise RuntimeError(
+                "rados CLI unavailable on this client ({0}); install "
+                "ceph-common on the client or use the s3 transport".format(exc)
+            )
         names = [ln for ln in out.splitlines() if ln.startswith(self.prefix)]
         return sorted(names)[:cap]
 
@@ -251,16 +265,41 @@ def main():
         "objects": 0,
     }
 
-    try:
-        store = make_store(cfg)
-        store.setup()
-        names = store.list_names(index_cap)
-        stats["objects"] = len(names)
-    except Exception as exc:
-        stats["last_error"] = "init failed: {0}".format(exc)
-        stats["errors"] += 1
-        atomic_json(stats_file, stats)
-        return 1
+    # Transport init can fail transiently right after a mass deployment
+    # (ganesha still binding, rgw still picking up the period, ...), so
+    # retry a bounded number of times before giving up. Whatever the
+    # failure, record it in the stats file where the controller's failure
+    # report can read it — an init-crash must never be silent (run
+    # 249/test5 lost all 15 s3 workers this way).
+    init_attempts = max(1, int(cfg.get("init_retries", 3)))
+    init_retry_delay = float(cfg.get("init_retry_delay", 10))
+    names = []
+    store = None
+    for attempt in range(1, init_attempts + 1):
+        try:
+            store = make_store(cfg)
+            store.setup()
+            names = store.list_names(index_cap)
+            break
+        except Exception as exc:
+            stats["errors"] += 1
+            stats["last_error"] = "init failed (attempt {0}/{1}): {2}".format(
+                attempt, init_attempts, exc
+            )
+            atomic_json(stats_file, stats)
+            if attempt == init_attempts:
+                sys.stderr.write(
+                    "worker init failed after {0} attempt(s): {1}\n{2}".format(
+                        init_attempts, exc, traceback.format_exc()
+                    )
+                )
+                return 1
+            time.sleep(init_retry_delay)
+    stats["objects"] = len(names)
+    setup_error = getattr(store, "setup_error", "")
+    if setup_error:
+        # non-fatal (usually 'bucket already exists'), kept for triage
+        stats["last_error"] = "bucket setup: {0}".format(setup_error)
 
     # Stagger worker starts so 15-30 clients do not act in lockstep.
     time.sleep(random.uniform(0, float(cfg.get("start_jitter_max", 10))))

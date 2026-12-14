@@ -713,8 +713,14 @@ def start_worker(node, cfg: Dict[str, Any]) -> None:
     )
     node.exec_command(
         sudo=True,
+        # < /dev/null is essential: without it the running worker holds
+        # the sshd session's stdin open, so the controller blocks ~120s
+        # per worker start (run 249/test5: NFS-client starts took ~123s
+        # each — 32 minutes to start 30 workers — while workers that died
+        # instantly returned in 0.25s).
         cmd=(
-            "cd {0} && nohup python3 {1} --config {2} > {3} 2>&1 & " "echo $! > {4}"
+            "cd {0} && nohup python3 {1} --config {2} < /dev/null > {3} 2>&1 & "
+            "echo $! > {4}"
         ).format(
             WORKER_DIR, paths["script"], paths["config"], paths["log"], paths["pid"]
         ),
@@ -751,6 +757,46 @@ def read_worker_stats(node) -> Dict[str, Any]:
         return {}
 
 
+def worker_failure_detail(node) -> str:
+    """Best-effort per-node failure text: worker stats + worker.log tail.
+
+    TC-B3/TC-B4 only probe liveness (``kill -0``), so a worker that died
+    during init used to surface as a bare hostname in "IO workers died
+    during fill" — while the real error ("init failed: ...") sat in the
+    worker's stats file on the client. Read it, along with the tail of
+    the worker log, whenever a worker is dead or misbehaving.
+    """
+    try:
+        stats = read_worker_stats(node)
+        interesting = {
+            key: stats.get(key)
+            for key in (
+                "transport",
+                "mode",
+                "errors",
+                "last_error",
+                "fill_ops_write",
+                "fill_bytes_written",
+                "steady_ops_read",
+                "steady_ops_write",
+            )
+            if stats.get(key)
+        }
+        tail, _ = node.exec_command(
+            sudo=True,
+            cmd="tail -n 20 {0} 2>/dev/null".format(worker_paths(node)["log"]),
+            check_ec=False,
+        )
+        parts = ["stats: {0}".format(json.dumps(interesting))]
+        if (tail or "").strip():
+            parts.append(
+                "worker.log tail: {0}".format(" | ".join(tail.splitlines()[-20:]))
+            )
+        return "; ".join(parts)
+    except Exception as exc:  # diagnostics must never mask the real failure
+        return "worker diagnostics unavailable ({0})".format(exc)
+
+
 def stop_worker(node, timeout: float = 120.0) -> Dict[str, Any]:
     set_worker_mode(node, "stop")
     end = time.time() + timeout
@@ -776,6 +822,24 @@ def stop_worker(node, timeout: float = 120.0) -> Dict[str, Any]:
     return stats
 
 
+def _node_label(item: Any) -> str:
+    """Best-effort human label for a CephNode or a client-assignment dict.
+
+    run_on_nodes is called with both node objects and assignment dicts
+    (e.g. TC-B3 passes dicts with a "node" key), so the failure logger may
+    not assume a ``hostname`` attribute.
+    """
+    hostname = getattr(item, "hostname", None)
+    if hostname:
+        return str(hostname)
+    if isinstance(item, dict):
+        node = item.get("node")
+        inner = getattr(node, "hostname", None)
+        if inner:
+            return str(inner)
+    return str(item)
+
+
 def run_on_nodes(nodes: List, fn: Callable, max_workers: int = 16) -> List:
     """Run fn(node) across nodes in parallel, collecting (node, result/exception)."""
     results = []
@@ -785,7 +849,9 @@ def run_on_nodes(nodes: List, fn: Callable, max_workers: int = 16) -> List:
             try:
                 results.append((node, future.result()))
             except Exception as exc:  # noqa: per-node failures must not abort
-                log.warning("node {0}: {1}".format(node.hostname, exc))
+                # NB: this handler must never raise a second exception, or it
+                # masks the original per-node failure and aborts the batch.
+                log.warning("node {0}: {1}".format(_node_label(node), exc))
                 results.append((node, exc))
     return results
 
@@ -873,6 +939,83 @@ def nfs_mount_for_cluster(
                 pseudo = "/{0}".format(service_id)
                 return node.ip_address, pseudo
     return None
+
+
+def nfs_service_port(scale: Dict[str, Any], cluster_idx: int) -> int:
+    """TCP port the NFS daemon for cluster_idx serves on (nfs_base_port + idx).
+
+    TC-B2 pins one port per cluster (the port is per-host relevant only when
+    several clusters share a host, but the spec always carries it), so any
+    client mounting this cluster must pass ``-o port=`` — the default 2049
+    only matches cluster 0.
+    """
+    return int(scale["nfs_base_port"]) + int(cluster_idx)
+
+
+def _tcp_port_open(node: Any, server: str, port: int, timeout: int = 5) -> bool:
+    """True when a TCP connection from node to server:port succeeds."""
+    try:
+        node.exec_command(
+            cmd="timeout {0} bash -c '</dev/tcp/{1}/{2}'".format(timeout, server, port),
+            check_ec=False,
+        )
+        return getattr(node, "exit_status", 1) == 0
+    except Exception as exc:
+        log.warning(
+            "tcp probe {0} -> {1}:{2} raised: {3}".format(
+                _node_label(node), server, port, exc
+            )
+        )
+        return False
+
+
+def wait_for_nfs_serving(
+    probes: List[Tuple[Any, str, int]], timeout: int = 600, poll: int = 15
+) -> float:
+    """Block until every (node, server, port) probe can open a TCP connection.
+
+    ``ceph orch ps`` reporting an NFS daemon "running" only proves the
+    container started; ganesha binds its (possibly non-default) port some
+    time later, so gate on the port actually accepting connections before
+    mounting or running any client IO.
+
+    Args:
+        probes: (probe_node, server_ip, port) tuples — probe_node is the node
+            the connection is opened from (the client that will mount, or the
+            daemon host itself probing 127.0.0.1).
+        timeout: maximum seconds to wait for all probes.
+        poll: seconds between probe rounds.
+
+    Returns elapsed seconds. Raises AssertionError on timeout.
+    """
+    if not probes:
+        return 0.0
+    t0 = time.time()
+    pending = list(probes)
+    while True:
+        pending = [
+            (node, server, port)
+            for node, server, port in pending
+            if not _tcp_port_open(node, server, port)
+        ]
+        elapsed = time.time() - t0
+        if not pending:
+            log.info("all nfs serving probes passed in {0:.1f}s".format(elapsed))
+            return elapsed
+        if elapsed >= timeout:
+            detail = ", ".join(
+                "{1}:{2} (from {0})".format(_node_label(n), server, port)
+                for n, server, port in pending
+            )
+            raise AssertionError(
+                "nfs daemons still not accepting connections after "
+                "{0:.0f}s: {1}".format(elapsed, detail)
+            )
+        log.info(
+            "{0} nfs serving probe(s) failing ({1:.0f}s elapsed); "
+            "retrying in {2}s".format(len(pending), elapsed, poll)
+        )
+        time.sleep(min(poll, timeout - elapsed))
 
 
 # ---------------------------------------------------------------------------
@@ -1074,6 +1217,7 @@ __all__ = [
     "mon_quorum_names",
     "nfs_cluster_zone",
     "nfs_mount_for_cluster",
+    "nfs_service_port",
     "nodes_with_role",
     "online_hostnames",
     "osd_up_count",
@@ -1095,6 +1239,7 @@ __all__ = [
     "wait_for_mds_split",
     "wait_for_osds_up",
     "wait_for_service",
+    "wait_for_nfs_serving",
     "worker_alive",
     "worker_paths",
     "write_remote_file",

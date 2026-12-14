@@ -503,3 +503,109 @@ def test_svc_doc_omits_service_id_for_mon_mgr():
     assert "  hosts:\n    - mon-1\n    - mon-2\n" in mon
     osd = _svc_doc("osd", "burst-all-devices", {"label": "osd"})
     assert "service_id: burst-all-devices\n" in osd
+
+
+def test_client_io_worker_init_failure_records_error():
+    """An init that keeps failing must exit non-zero with the reason in stats.
+
+    Run 249/test5: all 15 s3 workers died at init and the controller could
+    only report hostnames. The worker now retries init, records each
+    failure in the stats file and writes the traceback to its log.
+    """
+    base = tempfile.mkdtemp(prefix="burst-worker-init-")
+    blocker = os.path.join(base, "not-a-dir")
+    with open(blocker, "w") as fh:
+        fh.write("file so makedirs() below it must fail")
+    cfg = {
+        "transport": "nfs",
+        "dir": os.path.join(blocker, "sub", "dir"),
+        "mode": "fill",
+        "read_ratio": 0.7,
+        "object_size": 4096,
+        "init_retries": 2,
+        "init_retry_delay": 0,
+        "stats_interval": 0.2,
+        "start_jitter_max": 0,
+    }
+    cfg_file = os.path.join(base, "worker.json")
+    with open(cfg_file, "w") as fh:
+        json.dump(
+            dict(
+                cfg,
+                mode_file=os.path.join(base, "mode.json"),
+                stats_file=os.path.join(base, "stats.json"),
+            ),
+            fh,
+        )
+    worker = os.path.join(
+        REPO, "tests", "cephadm", "cephadm_agent", "utils", "client_io_worker.py"
+    )
+    proc = subprocess.run(
+        [sys.executable, worker, "--config", cfg_file],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert proc.returncode == 1, proc.stderr
+    assert "init failed" in proc.stderr, proc.stderr
+    stats = _read_stats(os.path.join(base, "stats.json"))
+    assert stats["errors"] >= 1
+    assert stats["last_error"].startswith("init failed (attempt 2/2):"), stats
+
+
+def test_start_worker_detaches_stdin():
+    """nohup must redirect stdin or each worker start blocks ~2 minutes.
+
+    A running worker holds the sshd session's stdin open, so the
+    controller stall-per-start observed in run 249/test5 (30 workers, 32
+    minutes) only ends when the exec times out.
+    """
+    from cephadm_agent.utils.scale_burst_ops import start_worker
+
+    node = RecordingNode()
+    node.hostname = "client-01"
+    start_worker(node, {"transport": "nfs", "dir": "/mnt/x"})
+    # the last command is the spawn (earlier ones push the script/config)
+    nohup = node.commands[-1]
+    assert "nohup python3" in nohup, node.commands
+    assert "< /dev/null" in nohup, nohup
+
+
+def test_worker_failure_detail_reads_stats_and_log_tail():
+    """Dead-worker reports carry the error the worker recorded, not just a name."""
+    from cephadm_agent.utils.scale_burst_ops import worker_failure_detail
+
+    class Node:
+        hostname = "client-02"
+
+        def exec_command(self, sudo=True, cmd=None, timeout=None, check_ec=False):
+            if "stats.json" in cmd:
+                return (
+                    '{"transport": "s3", "errors": 1, "last_error": '
+                    '"init failed (attempt 3/3): boom"}',
+                    "",
+                )
+            if "worker.log" in cmd:
+                return ("Traceback (most recent call last):\nboom", "")
+            raise AssertionError(cmd)
+
+    detail = worker_failure_detail(Node())
+    assert "init failed (attempt 3/3)" in detail
+    assert "boom" in detail
+    assert "worker.log tail" in detail
+
+    # a node that is gone must not break diagnostics
+    class DeadNode:
+        hostname = "client-03"
+
+        def exec_command(self, **kw):
+            raise RuntimeError("ssh unreachable")
+
+    assert "unavailable" in worker_failure_detail(DeadNode())
+
+
+def test_s3_probe_script_is_valid_python():
+    """The prep-time S3 smoke probe must at least compile (it is a string)."""
+    from cephadm_agent.test_agent_scale_burst_fill import _S3_PROBE_SCRIPT
+
+    compile(_S3_PROBE_SCRIPT, "s3_probe.py", "exec")

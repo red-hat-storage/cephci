@@ -14,6 +14,7 @@ from ceph.ceph_admin.helper import (
     get_cluster_state,
     get_hosts_deployed,
 )
+from ceph.parallel import parallel_for_nodes
 from utility.log import Log
 
 log = Log(__name__)
@@ -565,47 +566,71 @@ def validate_ssh_private_key(cls, ssh_private_key):
 
 def validate_log_file_generation(cls):
     """
-    Method to verify generation of log files in default log directory
+    Method to verify generation of log files in default log directory.
+
+    The per-host checks run in parallel and the retry wait is applied once
+    per pass over the batch instead of once per node. A sequential per-node
+    wait does not scale on large clusters (200+ hosts).
+
     Args:
         cls: cephadm instance object
-
-    Returns:
-        string
     """
     out, _ = cls.shell(args=["ceph", "fsid"])
     fsid = out.strip()
     log_file_path = "/var/log/ceph"
     hosts = get_hosts_deployed(cls)
     retry_count = 3
-    for node in cls.cluster.get_nodes():
-        try:
-            if node.hostname not in hosts:
-                continue
-            file = os.path.join(log_file_path, "cephadm.log")
-            fileExists = file_or_path_exists(node, file)
-            if not fileExists:
-                raise BootStrapValidationFailure(
-                    f"cephadm.log is not present in the node {node.ip_address}"
-                )
-            count = 0
-            fileExists = False
-            while count < retry_count:
-                count += 1
-                sleep(60)
-                file = os.path.join(log_file_path, fsid, "ceph-volume.log")
-                fileExists = file_or_path_exists(node, file)
-                if fileExists:
-                    break
-            if not fileExists:
-                raise BootStrapValidationFailure(
-                    f"ceph-volume.log is not present in the node {node.ip_address}"
-                )
-            log.info(f"Log verification on node {node.ip_address} successful")
-        except CommandFailed as err:
-            log.error("Error: %s" % err)
+    interval = 60
+
+    deployed = [node for node in cls.cluster.get_nodes() if node.hostname in hosts]
+    if not deployed:
+        log.warning("No deployed hosts found for log file validation")
+        return
+
+    cephadm_log = os.path.join(log_file_path, "cephadm.log")
+    ceph_volume_log = os.path.join(log_file_path, fsid, "ceph-volume.log")
+
+    def _cephadm_log_exists(node):
+        return node, file_or_path_exists(node, cephadm_log)
+
+    def _ceph_volume_log_exists(node):
+        return node, file_or_path_exists(node, ceph_volume_log)
+
+    # cephadm.log must exist on every deployed host. No retries. These are
+    # sub-second existence checks, so the pacing knobs meant for heavy
+    # bootstrap work are deliberately not forwarded (config=None).
+    for node, exists in parallel_for_nodes(deployed, _cephadm_log_exists):
+        if not exists:
             raise BootStrapValidationFailure(
-                f"ceph-volume.log is not present in the node {node.ip_address}"
+                f"cephadm.log is not present in the node {node.ip_address}"
             )
+
+    # ceph-volume.log may appear late. Check every pending host, wait
+    # once for the whole batch, then re-check only the hosts still missing.
+    pending = set(deployed)
+    for attempt in range(retry_count + 1):
+        if not pending:
+            break
+        if attempt:
+            log.info(
+                "ceph-volume.log not yet present on %d host(s),"
+                " waiting %s seconds before retry",
+                len(pending),
+                interval,
+            )
+            sleep(interval)
+        pending = {
+            node
+            for node, exists in parallel_for_nodes(pending, _ceph_volume_log_exists)
+            if not exists
+        }
+
+    if pending:
+        hosts_str = ", ".join(node.ip_address for node in pending)
+        raise BootStrapValidationFailure(
+            f"ceph-volume.log is not present in the node(s): {hosts_str}"
+        )
+
     log.info("Log file validation successful")
 
 

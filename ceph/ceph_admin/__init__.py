@@ -14,8 +14,8 @@ from cephci.utils.build_info import CephTestManifest
 from cli.utilities.configure import setup_ibm_licence
 from utility.log import Log
 
+from ..parallel import parallel_for_nodes
 from .bootstrap import BootstrapMixin
-from .common import parallel_for_nodes
 from .registry_login import RegistryLoginMixin
 from .shell import ShellMixin
 
