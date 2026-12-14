@@ -2626,9 +2626,40 @@ def get_ganesha_info_from_container(installer, nfs_service_name, nfs_host_node):
 
         log.info(f"NFS container ID: {container_id} on host: {hostname}")
 
-        # Method 1: Get PID from container inspection
+        # Method 1: Get PID from container inspection.
+        # The daemon can be redeployed between the orch ps capture above and this
+        # inspect (the delegation suite issues many orch redeploy/restart calls),
+        # which invalidates the container ID with 'no such object'. Re-fetch the
+        # ID fresh from orch ps on failure before giving up (t-reg#164: 8 rows).
         cmd = f"podman inspect {container_id} --format '{{{{.State.Pid}}}}'"
-        out, err = nfs_host_node.exec_command(cmd=cmd, sudo=True)
+        out, err = nfs_host_node.exec_command(cmd=cmd, sudo=True, check_ec=False)
+
+        if "no such object" in (str(out) + str(err)).lower():
+            log.warning(
+                f"Container {container_id} not found on {hostname};"
+                " daemon likely redeployed — re-fetching container ID"
+            )
+            out = CephAdm(installer).ceph.orch.ps(
+                service_name=f"nfs.{nfs_service_name}", format="json"
+            )
+            try:
+                refreshed = json.loads(out)
+                if refreshed:
+                    container_id = refreshed[0].get("container_id", container_id)
+                    hostname = refreshed[0].get("hostname", hostname)
+                    log.info(f"Refreshed NFS container ID: {container_id}")
+                    cmd = f"podman inspect {container_id} --format '{{{{.State.Pid}}}}'"
+                    out, err = nfs_host_node.exec_command(
+                        cmd=cmd, sudo=True, check_ec=False
+                    )
+            except (ValueError, IndexError) as e:
+                # The refresh is best-effort: on a malformed/empty orch ps
+                # response we keep the original inspect result and fall
+                # through to the function's existing failure handling.
+                log.warning(
+                    f"Could not refresh NFS container ID from orch ps ({e});"
+                    " keeping original inspect result"
+                )
 
         if not err and out.strip().isdigit():
             container_pid = int(out.strip())
