@@ -630,6 +630,12 @@ def _wait_for_osd_and_rgw_ready(node, timeout=600, interval=10):
     ``ceph orch restart osd.all-available-devices`` leaves OSDs down on 9.1.
     The next multisite user-create then hits ``(2200) Unknown error 2200``
     (failed to fetch master sync status) while those OSDs and PGs are still out.
+
+    After that restart, ``ceph orch ps`` can leave OSD daemons off
+    ``status_desc=running`` for longer than this wait on Reef and on 9.1,
+    even when every OSD is up and PGs are active. Readiness is every OSD up,
+    every RGW daemon running, and ``ceph status`` clear of down OSDs, peering,
+    and inactive PGs. The orchestrator OSD flag is logged and does not block.
     """
     end = time.time() + timeout
     last_msg = ""
@@ -666,7 +672,15 @@ def _wait_for_osd_and_rgw_ready(node, timeout=600, interval=10):
                 f"RGW running={rgw_ready}; pgs unavailable={pgs_down}"
             )
             log.info(last_msg)
-            if total > 0 and up == total and osd_ready and rgw_ready and not pgs_down:
+            cluster_ready = total > 0 and up == total and rgw_ready and not pgs_down
+            if cluster_ready:
+                if not osd_ready:
+                    log.info(
+                        "ceph orch ps still reports OSD daemons not running; "
+                        "continuing because %s/%s OSDs are up and PGs are available",
+                        up,
+                        total,
+                    )
                 if attempts > 1:
                     time.sleep(15)
                 log.info("OSDs and RGW recovered after config restart")
