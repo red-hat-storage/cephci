@@ -1033,7 +1033,11 @@ def create_unique_test_name(test_name, name_list):
     Returns:
         unique name for the test case
     """
+    # Replace whitespace and path-unsafe characters so logfile names cannot
+    # introduce directories (e.g. "I/O" -> parent/child path under run_dir).
     base = "_".join(str(test_name).split())
+    for ch in ("/", "\\", ":", "*", "?", '"', "<", ">", "|"):
+        base = base.replace(ch, "_")
     num = 0
     while "{base}_{num}".format(base=base, num=num) in name_list:
         num += 1

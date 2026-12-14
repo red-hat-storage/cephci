@@ -1,13 +1,17 @@
+# Scale Multi-AZ NFS+MDS suite
+# Section 1 (Cases 1–8): deploy/validate steps below
+# Section 1 (Cases 9–12) + Section 2 (13–15) + snap/clone bug pack: after client prep
+# Spec: Multi-AZ NFS regression test cases (SharePoint; see module docstring)
 tests:
 - test:
     name: Install prerequisites
-    desc: Install prerequisites
+    desc: "Section 1 prep — Install prerequisites"
     module: install_prereq.py
     abort-on-fail: true
     destroy-cluster: false
 - test:
     name: Verify IBM Cloud prerequisites for reduced model
-    desc: Verify IBM Cloud prerequisites for exact model
+    desc: "Section 1 / Cases 1–5 preflight — hosts, labels, zones"
     module: test_scale_nfs_mds_specs.py
     abort-on-fail: true
     destroy-cluster: false
@@ -290,7 +294,7 @@ tests:
           crush_device_class: ssd
 - test:
     name: Create and validate zone CRUSH rule
-    desc: Create and validate zone CRUSH rule
+    desc: "Section 1 / Case 1 — CRUSH zones and replica placement intent"
     module: test_scale_nfs_mds_specs.py
     abort-on-fail: true
     destroy-cluster: false
@@ -372,7 +376,7 @@ tests:
       expected_hosts: *id019
 - test:
     name: Create CephFS with explicit pools
-    desc: Create CephFS with explicit pools
+    desc: "Section 1 / Case 3 — CephFS volume (and .nfs via pools)"
     module: test_scale_nfs_mds_specs.py
     abort-on-fail: true
     destroy-cluster: false
@@ -390,7 +394,7 @@ tests:
         max_file_size: 1099511627776
 - test:
     name: Apply MDS spec and filesystem rank settings
-    desc: Apply MDS spec and filesystem rank settings
+    desc: "Section 1 / Case 3 — MDS active at density"
     module: test_scale_nfs_mds_specs.py
     abort-on-fail: true
     destroy-cluster: false
@@ -415,7 +419,7 @@ tests:
       expected_mds: 12
 - test:
     name: Apply six NFS service specs
-    desc: Apply six NFS service specs
+    desc: "Section 1 / Cases 5–6 — zone labels + NFS services across zones"
     module: test_scale_nfs_mds_specs.py
     abort-on-fail: true
     destroy-cluster: false
@@ -502,7 +506,7 @@ tests:
           monitoring_port: 19006
 - test:
     name: Apply subvolume and NFS export manifest
-    desc: Apply subvolume and NFS export manifest
+    desc: "Section 1 / Case 7 — Create NFS exports on CephFS paths"
     module: test_scale_nfs_mds_specs.py
     abort-on-fail: true
     destroy-cluster: false
@@ -1131,9 +1135,142 @@ tests:
       max_mds: 6
 - test:
     name: Prepare dedicated NFS client(s)
-    desc: Install NFS utilities on dedicated client nodes (no server roles or admin keyring)
+    desc: "Section 1 / Case 8 prep — Install NFS utilities on dedicated client nodes"
     module: test_scale_nfs_mds_specs.py
     abort-on-fail: true
     destroy-cluster: false
     config:
       action: client
+
+# ---------------------------------------------------------------------------
+# Section 1 asserts (Cases 9–12) — Cases 1–8 covered by deploy/validate above
+# Spec: Multi-AZ NFS regression §1 (see test_scale_nfs_mds_regression.py docstring)
+# ---------------------------------------------------------------------------
+- test:
+    name: "Section1 Case 9 NFS service deploy ladder"
+    desc: Verify nfsc1–nfsc6 clusters exist with published backends at density
+    module: test_scale_nfs_mds_regression.py
+    abort-on-fail: true
+    destroy-cluster: false
+    config:
+      case: section1_case09
+      filesystem: densityfs
+      nfs_cluster: nfsc5
+- test:
+    name: "Section1 Case 10 Protocol host packing stability"
+    desc: Expect 3 backends per nfsc* service
+    module: test_scale_nfs_mds_regression.py
+    abort-on-fail: true
+    destroy-cluster: false
+    config:
+      case: section1_case10
+      filesystem: densityfs
+      nfs_cluster: nfsc5
+- test:
+    name: "Section1 Case 11 Idle MDS baseline at density"
+    desc: max_mds active ranks plus standby-replay
+    module: test_scale_nfs_mds_regression.py
+    abort-on-fail: true
+    destroy-cluster: false
+    config:
+      case: section1_case11
+      filesystem: densityfs
+      max_mds: 6
+      require_standby_replay: true
+- test:
+    name: "Section1 Case 12 Same-zone peer NFS checksum"
+    desc: Two Ganesha backends, one export, matching file digests
+    module: test_scale_nfs_mds_regression.py
+    abort-on-fail: true
+    destroy-cluster: false
+    config:
+      case: section1_case12
+      filesystem: densityfs
+      nfs_cluster: nfsc5
+      nfs_version: "4.1"
+
+# ---------------------------------------------------------------------------
+# Section 2 — Snapshot and clone (Cases 13–15)
+# Spec: Multi-AZ NFS regression §2 (see test_scale_nfs_mds_regression.py docstring)
+# ---------------------------------------------------------------------------
+- test:
+    name: "Section2 Case 13 Parent snapshot delete under clone NFS IO"
+    desc: Delete parent snap while clone NFS writer runs; clone data intact
+    module: test_scale_nfs_mds_regression.py
+    abort-on-fail: true
+    destroy-cluster: false
+    config:
+      case: section2_case13
+      filesystem: densityfs
+      nfs_cluster: nfsc5
+      nfs_version: "4.1"
+- test:
+    name: "Section2 Case 14 Cascaded snap-clone chain with checksums"
+    desc: snap→clone→snap→clone depth 3 with inherited and unique markers
+    module: test_scale_nfs_mds_regression.py
+    abort-on-fail: true
+    destroy-cluster: false
+    config:
+      case: section2_case14
+      filesystem: densityfs
+      nfs_cluster: nfsc5
+      nfs_version: "4.1"
+      cascade_depth: 3
+- test:
+    name: "Section2 Case 15 BYOK independent enctag on clone skip without GKLM"
+    desc: Skipped unless config.byok_enabled; needs GKLM/--enctag
+    module: test_scale_nfs_mds_regression.py
+    abort-on-fail: false
+    destroy-cluster: false
+    config:
+      case: section2_case15
+      byok_enabled: false
+
+# ---------------------------------------------------------------------------
+# Snap/clone bug pack (lab findings) — assert correct behavior; do not abort suite
+# ---------------------------------------------------------------------------
+- test:
+    name: "BUG CephFS clone loses group ACL vs source snapshot"
+    desc: "BUG-cephfs-clone-loses-group-acl — snap group ACL must match clone"
+    module: test_scale_nfs_mds_regression.py
+    abort-on-fail: false
+    destroy-cluster: false
+    config:
+      case: bug_clone_acl
+      filesystem: densityfs
+      acl_gid: 4020
+      acl_uid: 14020
+      acl_user: nfsacluser
+- test:
+    name: "BUG NFS snap delete stale listing"
+    desc: "BUG-nfs-snap-delete-stale-listing — no phantom .snap name after rm"
+    module: test_scale_nfs_mds_regression.py
+    abort-on-fail: false
+    destroy-cluster: false
+    config:
+      case: bug_nfs_snap_stale_list
+      filesystem: densityfs
+      nfs_cluster: nfsc5
+      nfs_version: "4.1"
+      stale_window: 15
+- test:
+    name: "BUG CephFS snap still readable after delete"
+    desc: "BUG-snap-delete-still-readable — kernel must not serve deleted snap"
+    module: test_scale_nfs_mds_regression.py
+    abort-on-fail: false
+    destroy-cluster: false
+    config:
+      case: bug_cephfs_snap_still_readable
+      filesystem: densityfs
+      stale_window: 5
+- test:
+    name: "BUG NFS same-name snap wrong generation"
+    desc: "BUG-nfs-same-name-snap-wrong-generation — existing mount must see new gen"
+    module: test_scale_nfs_mds_regression.py
+    abort-on-fail: false
+    destroy-cluster: false
+    config:
+      case: bug_nfs_snap_wrong_gen
+      filesystem: densityfs
+      nfs_cluster: nfsc5
+      nfs_version: "4.1"
