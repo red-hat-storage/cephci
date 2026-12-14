@@ -43,10 +43,8 @@
 #  username: <user_name>
 #  password: <user_password>
 
-# Provide email address(es) in comma-seperated values
-# Example., address: email1, email2, ...... ,emailn
-# To completely disable all email, remove the "email:" and "address:" settings
-# entirely.
+# Email notifications for suite runs are handled by Jenkins/pipeline (emailext),
+# not by run.py. The unused email config below is retained for reference only.
 
 # email:
 #  address: cephci@redhat.com
