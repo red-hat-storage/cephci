@@ -27,6 +27,7 @@ scale_regression_ops.py).
 
 from __future__ import annotations
 
+import glob
 import json
 import os
 import threading
@@ -63,6 +64,105 @@ ExecuteFn = Callable[
 
 WORKER_DIR = "/tmp/agent_burst"
 WORKER_SCRIPT = "client_io_worker.py"
+
+
+# ---------------------------------------------------------------------------
+# suite wall-clock budget (deadline-aware soak)
+# ---------------------------------------------------------------------------
+
+def _suite_start_epoch() -> Optional[float]:
+    """Best-effort wall-clock start of the cephci suite run.
+
+    All suite tests execute inside run.py's own process, and run.py creates
+    the run directory (/tmp/cephci-run-<ID>) before the first test. The
+    oldest top-level file in the *active* run dir is therefore created at
+    (or seconds after) suite start. Returns None when no anchor is found;
+    callers must treat None as "do not clamp".
+    """
+    try:
+        dirs = [d for d in glob.glob("/tmp/cephci-run-*") if os.path.isdir(d)]
+        if not dirs:
+            return None
+
+        def latest_entry(d: str) -> float:
+            try:
+                entries = [os.path.join(d, f) for f in os.listdir(d)]
+                return max(
+                    (os.path.getmtime(e) for e in entries if os.path.exists(e)),
+                    default=-1.0,
+                )
+            except OSError:
+                return -1.0
+
+        # The active run dir is the one most recently written to; stale dirs
+        # from earlier runs would otherwise anchor the budget in the past.
+        active = max(dirs, key=latest_entry)
+        files = [
+            os.path.join(active, f)
+            for f in os.listdir(active)
+            if os.path.isfile(os.path.join(active, f))
+        ]
+        mtimes = [os.path.getmtime(f) for f in files]
+        if not mtimes:
+            return None
+        start = min(mtimes)
+        log.info(
+            "suite budget: anchored start={0} from {1}".format(
+                time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(start)), active
+            )
+        )
+        return start
+    except Exception as exc:  # anchor is best-effort; never break the TC
+        log.info("suite budget: start anchor unavailable ({0})".format(exc))
+        return None
+
+
+def clamp_soak_duration(scale: Dict[str, Any], desired: float) -> float:
+    """Shrink the TC-B4 soak so its final gates finish inside the job budget.
+
+    The Jenkins job wraps run.py in a wall-clock timeout that delivers
+    SIGINT; when it fires mid-soak, TC-B4 loses the entire final phase
+    (worker stop, IO aggregation, gates, report) and is recorded as Failed
+    (test9: interrupted 43:55 into a 60-minute soak, 16 minutes short).
+
+    The soak duration is clamped to what remains of suite_time_budget_sec
+    (measured from the suite start anchor) minus soak_gate_reserve_sec, so
+    TC-B4 completes with a full report even when the pre-soak phases
+    (install/bootstrap/burst/fill/failover) ran long. Falls back to the
+    configured duration when no anchor or no budget is configured.
+    """
+    budget = float(scale.get("suite_time_budget_sec") or 0)
+    reserve = float(scale.get("soak_gate_reserve_sec") or 600)
+    minimum = float(scale.get("soak_min_duration") or 0)
+    if budget <= 0:
+        return desired
+    start = _suite_start_epoch()
+    if start is None:
+        log.warning(
+            "soak clamp: no suite-start anchor; running full soak ({0:.0f}s)".format(
+                desired
+            )
+        )
+        return desired
+    now = time.time()
+    available = start + budget - now - reserve
+    if available >= desired:
+        return desired
+    if minimum and available < minimum:
+        raise AssertionError(
+            "suite budget exhausted before the TC-B4 soak: {0:.0f}s elapsed of "
+            "{1:.0f}s budget leaves only {2:.0f}s for the soak (after the "
+            "{3:.0f}s gate reserve), below the {4:.0f}s minimum. Increase "
+            "suite_time_budget_sec / the job wrapper timeout, or trim the "
+            "earlier TCs.".format(now - start, budget, available, reserve, minimum)
+        )
+    clamped = max(0.0, available)
+    log.warning(
+        "soak clamp: suite budget {0:.0f}s, {1:.0f}s elapsed -> shrinking soak "
+        "from {2:.0f}s to {3:.0f}s to reserve {4:.0f}s for the final "
+        "gates/report".format(budget, now - start, desired, clamped, reserve)
+    )
+    return clamped
 
 
 # ---------------------------------------------------------------------------

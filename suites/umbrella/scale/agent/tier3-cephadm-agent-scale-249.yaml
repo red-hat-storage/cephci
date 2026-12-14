@@ -150,8 +150,16 @@ tests:
           object_size: 4194304
           read_ratio: 0.7
           read_ratio_tolerance: 0.10
-          soak_duration: 3600
+          # TC-B4 deadline-aware soak (test9: the job wrapper SIGINTs run.py
+          # at ~2h15m wall; the interrupt landed 43:55 into a 60-min soak
+          # and TC-B4 lost its entire final phase). The clamp shrinks the
+          # soak to fit suite_time_budget_sec minus the gate reserve so the
+          # stop/aggregation/gates/report always complete.
+          soak_duration: 1800               # desired soak (clamped when over budget)
           soak_check_interval: 300
+          soak_min_duration: 900            # clamp floor -> fail loudly if below
+          suite_time_budget_sec: 7800       # ~2h10m; keep under the job wrapper
+          soak_gate_reserve_sec: 600        # reserved for stop + gates + report
           client_max_errors: 100
           orch_probe_under_io: true
           # optional mounted share for timing artifacts

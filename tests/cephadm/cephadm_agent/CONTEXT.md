@@ -82,6 +82,16 @@ conf headers for the per-zone shape). One scenario, two sizes:
   (`agent_stats_max_bad_metadata` / `agent_stats_max_handler_errors`,
   0 = report only) run in the shared harness; builds without the CLI are
   tolerated (`available: false` in the artifacts).
+  **Deadline-aware soak:** the job wrapper SIGINTs run.py at a wall-clock
+  budget (test9: ~2h15m — the interrupt landed 43:55 into the 60-min soak
+  and TC-B4 lost its entire final phase). `clamp_soak_duration`
+  (scale_burst_ops) anchors the suite start on the active
+  `/tmp/cephci-run-*` dir's oldest top-level file and shrinks the soak to
+  `suite_time_budget_sec` minus `soak_gate_reserve_sec` (reserved for
+  stop+gates+report) so TC-B4 always completes post-TC-B5. Falls back to
+  the configured `soak_duration` when no anchor/budget exists; fails
+  loudly (configurable `soak_min_duration` floor) when the budget is
+  already exhausted before the soak starts.
 
 **mgr RSS spike -> py-spy capture:** when an RSS sample is
 `mgr_rss_spike_threshold_pct` (default 20%) above the lowest sample seen so

@@ -29,6 +29,7 @@ from cephadm_agent.helpers import log
 from cephadm_agent.utils.scale_burst_ops import (
     TimingRecord,
     allocate_clients,
+    clamp_soak_duration,
     mds_states,
     read_worker_stats,
     run_burst_case,
@@ -113,7 +114,9 @@ def execute_tc_b4(ceph_cluster, installer, scale, timings, monitor, orch, agent_
 
     soak_rec = TimingRecord(name="tcB4_steady_soak", started_at=utc_now())
     t_soak = time.time()
-    duration = float(scale["soak_duration"])
+    # Deadline-aware: shrink the soak to what fits the suite's wall budget
+    # so the final gates/report always run (see clamp_soak_duration).
+    duration = clamp_soak_duration(scale, float(scale["soak_duration"]))
     interval = float(scale["soak_check_interval"])
     snapshots = []
     # agent-stats bookends for the soak window (reports must keep flowing)
