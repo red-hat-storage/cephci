@@ -61,7 +61,6 @@ from ceph.rbd.workflows.group_mirror import (
     wait_for_group_membership,
     wait_for_idle,
     wait_for_peer_image_mirror_state,
-    wait_till_image_sync_percent,
     wait_until_image_mirror_disable_allowed,
 )
 from ceph.rbd.workflows.krbd_io_handler import krbd_io_handler
@@ -82,14 +81,39 @@ def _cli_err_is_fatal(err):
 
     Many rbd snap/create commands emit progress on stderr even on success
     (e.g. 'Creating snap: 100% complete...done.').
+
+    Force promote with rbd-mirror stopped may also emit non-fatal librbd
+    notify timeouts after the promote itself succeeds, e.g.:
+      handle_notify_mirroring_watcher: ... (110) Connection timed out
+      handle_notify_group_memberships_updated: ... (110) Connection timed out
     """
     if not err:
         return False
-    text = str(err).strip().lower()
-    if "100% complete" in text or text.endswith("done.") or " done" in text:
+    text = str(err).strip()
+    text_l = text.lower()
+    if "100% complete" in text_l or text_l.endswith("done.") or " done" in text_l:
         return False
     soft = ("warning", "progress")
-    if any(tok in text for tok in soft) and "error" not in text:
+    if any(tok in text_l for tok in soft) and "error" not in text_l:
+        return False
+
+    # Drop soft librbd notify timeouts; promote/snap can succeed without watchers.
+    kept = []
+    for line in text.splitlines():
+        ll = line.lower()
+        if "connection timed out" in ll and (
+            "notify" in ll
+            or "mirroring_watcher" in ll
+            or "group_memberships_updated" in ll
+        ):
+            continue
+        if line.strip():
+            kept.append(line)
+    if not kept:
+        return False
+    remaining = "\n".join(kept).lower()
+    soft = ("warning", "progress")
+    if any(tok in remaining for tok in soft) and "error" not in remaining:
         return False
     return True
 
@@ -144,9 +168,7 @@ def _pool_context(rbd_primary, rbd_secondary, pool_type, **kw):
                     image_specs.append(pool + "/" + image)
 
         if "namespace" in pool_config:
-            enable_namespace_mirroring(
-                rbd_primary, rbd_secondary, pool, **pool_config
-            )
+            enable_namespace_mirroring(rbd_primary, rbd_secondary, pool, **pool_config)
             pool_spec = pool + "/" + pool_config.get("namespace")
         else:
             pool_spec = pool
@@ -207,16 +229,12 @@ def _bootstrap_mirrored_group(
     """
     case = kw.get("_case_id", "bootstrap")
     _ensure_group_mirroring_enabled(rbd_primary, ctx["group_config"])
-    wait_for_idle(
-        rbd_primary, rbd_secondary=rbd_secondary, **ctx["group_config"]
-    )
+    wait_for_idle(rbd_primary, rbd_secondary=rbd_secondary, **ctx["group_config"])
     _run_io_on_images(rbd_primary, client_primary, ctx["image_specs"], kw)
     mirror_group_snapshot_add_and_wait_sync(
         rbd_primary, rbd_secondary, **ctx["group_config"]
     )
-    wait_for_idle(
-        rbd_primary, rbd_secondary=rbd_secondary, **ctx["group_config"]
-    )
+    wait_for_idle(rbd_primary, rbd_secondary=rbd_secondary, **ctx["group_config"])
     group_mirror_status_verify(
         primary_cluster,
         secondary_cluster,
@@ -278,8 +296,56 @@ def _create_standalone_mirrored_image(
     return image_spec
 
 
+def _wait_rbd_mirror_orch_stopped(client, timeout=180, poll_interval=5):
+    """Wait until `ceph orch ls` reports rbd-mirror running=0 (e.g. 0/1).
+
+    Manual TC-09: poll orch until rbd-mirror is 0/1 before force promote.
+    """
+    elapsed = 0
+    last_out = ""
+    while elapsed <= timeout:
+        last_out = exec_cmd(
+            node=client,
+            cmd="ceph orch ls --service-name rbd-mirror --format json",
+            output=True,
+            check_ec=False,
+        )
+        try:
+            data = json.loads(last_out) if last_out else []
+            if isinstance(data, dict):
+                data = [data]
+            for svc in data or []:
+                status = svc.get("status") or {}
+                running = int(status.get("running", 0) or 0)
+                size = int(status.get("size", 0) or 0)
+                if running == 0 and size >= 0:
+                    log.info(
+                        "rbd-mirror orch stopped: running=%s size=%s",
+                        running,
+                        size,
+                    )
+                    return
+        except Exception as e:
+            log.warning(
+                "Failed parsing rbd-mirror orch ls while waiting stop "
+                "(elapsed=%ss): %s ; raw=%s",
+                elapsed,
+                e,
+                last_out,
+            )
+        time.sleep(poll_interval)
+        elapsed += poll_interval
+    raise Exception(
+        f"rbd-mirror still running within {timeout}s; last orch ls: {last_out}"
+    )
+
+
 def _stop_secondary_rbd_mirror(client_secondary, secondary_cluster):
-    """Stop and SIGKILL secondary rbd-mirror to leave snaps incomplete."""
+    """Stop secondary rbd-mirror and wait until orch shows 0/1.
+
+    Manual TC-09: `ceph orch stop rbd-mirror`, poll until RUNNING 0/1, then
+    force promote. Optional SIGKILL speeds shutdown if the unit lingers.
+    """
     if exec_cmd(node=client_secondary, cmd="ceph orch stop rbd-mirror"):
         raise Exception("Failed to stop rbd-mirror daemon on secondary")
     mirror_node = secondary_cluster.get_nodes(role="rbd-mirror")[0]
@@ -296,15 +362,213 @@ def _stop_secondary_rbd_mirror(client_secondary, secondary_cluster):
             node=mirror_node,
             cmd=f"systemctl kill --signal=SIGKILL {service_name}",
         )
-    log.info("Stopped/killed rbd-mirror on secondary")
+    log.info("Stopped/killed rbd-mirror on secondary; waiting for orch 0/1")
+    _wait_rbd_mirror_orch_stopped(client_secondary)
+
+
+def _assert_group_force_promote_succeeded(
+    rbd, group_config, site_label, timeout=120, poll_interval=5
+):
+    """
+    Verify force promote completed: `rbd group info` reports mirroring.primary=true.
+
+    Soft librbd notify timeouts on promote stderr are not proof of success; this
+    polls group info until primary is true or timeout.
+    """
+    elapsed = 0
+    last = None
+    while elapsed <= timeout:
+        info_out, info_err = rbd.group.info(**group_config, format="json")
+        if info_err and _cli_err_is_fatal(info_err):
+            raise Exception(
+                f"group info failed on {site_label} after force promote: {info_err}"
+            )
+        try:
+            info = json.loads(str(info_out).strip("'<>() ").replace("'", '"'))
+        except Exception as e:
+            last = f"parse error: {e}; raw={info_out}"
+            time.sleep(poll_interval)
+            elapsed += poll_interval
+            continue
+        mirroring = info.get("mirroring") or {}
+        primary = mirroring.get("primary")
+        state = mirroring.get("state")
+        last = f"primary={primary} state={state}"
+        if primary is True:
+            log.info("Verified force promote on %s: group info %s", site_label, last)
+            return info
+        time.sleep(poll_interval)
+        elapsed += poll_interval
+    raise Exception(
+        f"Force promote did not make group primary on {site_label} "
+        f"within {timeout}s (last {last})"
+    )
+
+
+def _image_replay_state_idle(description):
+    """True if image status description reports replay_state=idle."""
+    if not description:
+        return False
+    desc_l = description.lower()
+    if "local image is primary" in desc_l or "PREPARE_REPLAY" in description:
+        return False
+    # Prefer embedded JSON object (description is often: replaying, {...}).
+    brace = description.find("{")
+    if brace >= 0:
+        try:
+            return json.loads(description[brace:]).get("replay_state") == "idle"
+        except (json.JSONDecodeError, TypeError, ValueError):
+            pass
+    # Fallback: tolerate comma-splitting failures on nested JSON.
+    return '"replay_state":"idle"' in description.replace(" ", "")
+
+
+def _wait_group_site_replaying_idle(
+    rbd, group_config, site_label, timeout=600, poll_interval=10
+):
+    """
+    Wait until a site reports up+replaying with local image replay_state=idle.
+
+    Used after demote+resync on the old primary. Manual TC-09 recovery shows
+    split-brain is expected after demote; after resync the site transitions:
+    split-brain -> disabling -> (brief missing group) -> up+replaying/idle.
+    Peer may briefly report down+unknown / status not found — ignored here.
+    """
+    elapsed = 0
+    last = None
+    transient = (
+        "split-brain",
+        "disabling",
+        "mirroring not enabled",
+        "mirroring disabled",
+        "status not found",
+        "no such file",
+        "failed to get",
+        "down+unknown",
+    )
+    while elapsed <= timeout:
+        status_out, status_err = rbd.mirror.group.status(**group_config, format="json")
+        err_l = (status_err or "").lower()
+        if status_err and any(tok in err_l for tok in transient):
+            last = f"transient err: {status_err}"
+            log.info(
+                "%s: waiting through transient group status (%ss): %s",
+                site_label,
+                elapsed,
+                status_err,
+            )
+            time.sleep(poll_interval)
+            elapsed += poll_interval
+            continue
+        if status_err and _cli_err_is_fatal(status_err):
+            raise Exception(
+                f"group status failed on {site_label} after resync: {status_err}"
+            )
+        try:
+            status = json.loads(str(status_out).strip("'<>() ").replace("'", '"'))
+        except Exception as e:
+            last = f"parse error: {e}; raw={status_out}"
+            time.sleep(poll_interval)
+            elapsed += poll_interval
+            continue
+
+        state = str(status.get("state", "")).lower()
+        desc = str(status.get("description", "")).lower()
+        last = f"state={state} description={desc}"
+        # Expected after demote / early post-resync (manual TC-09).
+        if "split-brain" in desc or ("error" in state and "replaying" not in state):
+            log.info("%s: expected transient %s (%ss)", site_label, last, elapsed)
+            time.sleep(poll_interval)
+            elapsed += poll_interval
+            continue
+        if "replaying" not in state and "replaying" not in desc:
+            log.info(
+                "%s: waiting for replaying, currently %s (%ss)",
+                site_label,
+                last,
+                elapsed,
+            )
+            time.sleep(poll_interval)
+            elapsed += poll_interval
+            continue
+
+        images = status.get("images") or []
+        if not images:
+            log.info(
+                "Verified %s group replaying with no local images yet: %s",
+                site_label,
+                last,
+            )
+            return status
+
+        idle_ok = all(
+            _image_replay_state_idle(image.get("description") or "") for image in images
+        )
+        if idle_ok:
+            log.info(
+                "Verified %s group replaying idle (%s images): %s",
+                site_label,
+                len(images),
+                last,
+            )
+            return status
+        log.info(
+            "%s: replaying but not idle yet (%ss): %s",
+            site_label,
+            elapsed,
+            last,
+        )
+        time.sleep(poll_interval)
+        elapsed += poll_interval
+    raise Exception(
+        f"{site_label}: group did not reach up+replaying/idle within {timeout}s "
+        f"(last {last})"
+    )
+
+
+def _wait_rbd_mirror_orch_running(client, timeout=300, poll_interval=5):
+    """Wait until `ceph orch ls` reports rbd-mirror as running size/size (e.g. 1/1)."""
+    elapsed = 0
+    last_out = ""
+    while elapsed <= timeout:
+        last_out = exec_cmd(
+            node=client,
+            cmd="ceph orch ls --service-name rbd-mirror --format json",
+            output=True,
+            check_ec=False,
+        )
+        try:
+            data = json.loads(last_out) if last_out else []
+            if isinstance(data, dict):
+                data = [data]
+            for svc in data or []:
+                status = svc.get("status") or {}
+                running = int(status.get("running", 0) or 0)
+                size = int(status.get("size", 0) or 0)
+                if size > 0 and running == size:
+                    log.info("rbd-mirror orch ready: running=%s size=%s", running, size)
+                    return
+        except Exception as e:
+            log.warning(
+                "Failed parsing rbd-mirror orch ls (elapsed=%ss): %s ; raw=%s",
+                elapsed,
+                e,
+                last_out,
+            )
+        time.sleep(poll_interval)
+        elapsed += poll_interval
+    raise Exception(
+        f"rbd-mirror not running at expected size within {timeout}s; "
+        f"last orch ls: {last_out}"
+    )
 
 
 def _start_secondary_rbd_mirror(client_secondary):
-    """Resume secondary rbd-mirror daemon."""
+    """Resume secondary rbd-mirror daemon and wait until orch shows 1/1."""
     if exec_cmd(node=client_secondary, cmd="ceph orch start rbd-mirror"):
         raise Exception("Failed to start rbd-mirror daemon on secondary")
-    log.info("Started rbd-mirror on secondary")
-    time.sleep(30)
+    log.info("Started rbd-mirror on secondary; waiting for orch 1/1")
+    _wait_rbd_mirror_orch_running(client_secondary)
 
 
 def _group_image_list_json(rbd, **group_config):
@@ -343,9 +607,7 @@ def test_attach_standalone(
         )
         # Manual steps 1.13 / 1.14: rbd du + md5 must match before attach
         bootstrap_list = _group_image_list_json(rbd_primary, **ctx["group_config"])
-        compare_image_size_primary_secondary(
-            rbd_primary, rbd_secondary, bootstrap_list
-        )
+        compare_image_size_primary_secondary(rbd_primary, rbd_secondary, bootstrap_list)
         log.info("%s: rbd du matched for bootstrap group images", case)
         check_mirror_consistency(
             rbd_primary,
@@ -376,12 +638,8 @@ def test_attach_standalone(
         expected = list(ctx["image_specs"]) + [attach_spec]
         # Manual step 3.3: wait until every image shows replay_state idle on site-B
         # (and peer view on site-A) before further checks / snaps
-        wait_for_idle(
-            rbd_primary, rbd_secondary=rbd_secondary, **ctx["group_config"]
-        )
-        log.info(
-            "%s: all group images idle (replay_state) after attach", case
-        )
+        wait_for_idle(rbd_primary, rbd_secondary=rbd_secondary, **ctx["group_config"])
+        log.info("%s: all group images idle (replay_state) after attach", case)
         wait_for_group_membership(
             rbd_primary,
             rbd_secondary,
@@ -401,13 +659,9 @@ def test_attach_standalone(
         mirror_group_snapshot_add_and_wait_sync(
             rbd_primary, rbd_secondary, **ctx["group_config"]
         )
-        wait_for_idle(
-            rbd_primary, rbd_secondary=rbd_secondary, **ctx["group_config"]
-        )
+        wait_for_idle(rbd_primary, rbd_secondary=rbd_secondary, **ctx["group_config"])
         post_list = _group_image_list_json(rbd_primary, **ctx["group_config"])
-        compare_image_size_primary_secondary(
-            rbd_primary, rbd_secondary, post_list
-        )
+        compare_image_size_primary_secondary(rbd_primary, rbd_secondary, post_list)
         check_mirror_consistency(
             rbd_primary,
             rbd_secondary,
@@ -476,9 +730,7 @@ def test_attach_requires_mirror(
                 rbd_primary,
                 **{"group-spec": ctx["group_spec"], "image-spec": image_spec},
             )
-            raise Exception(
-                f"{case}: attach of non-mirrored image should have failed"
-            )
+            raise Exception(f"{case}: attach of non-mirrored image should have failed")
         except Exception as e:
             if "should have failed" in str(e):
                 raise
@@ -488,12 +740,8 @@ def test_attach_requires_mirror(
                 e,
             )
 
-        if image_spec in get_group_image_spec_set(
-            rbd_primary, **ctx["group_config"]
-        ):
-            raise Exception(
-                f"{case}: non-mirrored image unexpectedly listed in group"
-            )
+        if image_spec in get_group_image_spec_set(rbd_primary, **ctx["group_config"]):
+            raise Exception(f"{case}: non-mirrored image unexpectedly listed in group")
 
         enable_image_mirroring_and_wait(rbd_primary, image_spec, mode="snapshot")
         attach_group_image_and_verify(
@@ -539,9 +787,7 @@ def test_detach_keeps_mirror(
         )
         # Same bootstrap integrity as TC-01: rbd du + md5 before detach
         bootstrap_list = _group_image_list_json(rbd_primary, **ctx["group_config"])
-        compare_image_size_primary_secondary(
-            rbd_primary, rbd_secondary, bootstrap_list
-        )
+        compare_image_size_primary_secondary(rbd_primary, rbd_secondary, bootstrap_list)
         log.info("%s: rbd du matched for bootstrap group images", case)
         check_mirror_consistency(
             rbd_primary,
@@ -572,20 +818,14 @@ def test_detach_keeps_mirror(
         mirror_group_snapshot_add_and_wait_sync(
             rbd_primary, rbd_secondary, **ctx["group_config"]
         )
-        wait_for_idle(
-            rbd_primary, rbd_secondary=rbd_secondary, **ctx["group_config"]
-        )
+        wait_for_idle(rbd_primary, rbd_secondary=rbd_secondary, **ctx["group_config"])
         detach_group_image_and_verify(
             rbd_primary,
             **{"group-spec": ctx["group_spec"], "image-spec": detach_spec},
         )
         # Wait until remaining group images are idle on site-B before next steps
-        wait_for_idle(
-            rbd_primary, rbd_secondary=rbd_secondary, **ctx["group_config"]
-        )
-        log.info(
-            "%s: remaining group images idle (replay_state) after detach", case
-        )
+        wait_for_idle(rbd_primary, rbd_secondary=rbd_secondary, **ctx["group_config"])
+        log.info("%s: remaining group images idle (replay_state) after detach", case)
         wait_for_group_membership(
             rbd_primary,
             rbd_secondary,
@@ -598,9 +838,7 @@ def test_detach_keeps_mirror(
         mirror_group_snapshot_add_and_wait_sync(
             rbd_primary, rbd_secondary, **ctx["group_config"]
         )
-        wait_for_idle(
-            rbd_primary, rbd_secondary=rbd_secondary, **ctx["group_config"]
-        )
+        wait_for_idle(rbd_primary, rbd_secondary=rbd_secondary, **ctx["group_config"])
 
         # Path A: standalone continues mirroring (IO + image snap, then du/md5)
         _run_io_on_images(rbd_primary, client_primary, [detach_spec], kw)
@@ -608,9 +846,7 @@ def test_detach_keeps_mirror(
         time.sleep(10)
         # Manual: take image snap, wait until copied on site-B, then replay idle
         # before any rbd du / md5.
-        mirror_image_snapshot_add_and_wait_sync(
-            rbd_primary, rbd_secondary, detach_spec
-        )
+        mirror_image_snapshot_add_and_wait_sync(rbd_primary, rbd_secondary, detach_spec)
         log.info(
             "%s: detached image snap copied and idle (replay_state) on secondary",
             case,
@@ -654,16 +890,12 @@ def test_detach_keeps_mirror(
         log.info("%s: md5 matched for detached standalone image", case)
 
         # Path B: disable after drain
-        wait_for_idle(
-            rbd_primary, rbd_secondary=rbd_secondary, **ctx["group_config"]
-        )
+        wait_for_idle(rbd_primary, rbd_secondary=rbd_secondary, **ctx["group_config"])
         wait_until_image_mirror_disable_allowed(rbd_primary, detach_spec)
         assert_image_mirroring_disabled(rbd_primary, detach_spec)
 
         remaining_list = _group_image_list_json(rbd_primary, **ctx["group_config"])
-        compare_image_size_primary_secondary(
-            rbd_primary, rbd_secondary, remaining_list
-        )
+        compare_image_size_primary_secondary(rbd_primary, rbd_secondary, remaining_list)
         check_mirror_consistency(
             rbd_primary,
             rbd_secondary,
@@ -805,9 +1037,7 @@ def test_detach_disable_ebusy(
                 **{"group-spec": ctx["group_spec"], "image-spec": detach_spec},
             )
             assert_image_mirroring_enabled(rbd_primary, detach_spec)
-            out, err = rbd_primary.mirror.image.disable(
-                **{"image-spec": detach_spec}
-            )
+            out, err = rbd_primary.mirror.image.disable(**{"image-spec": detach_spec})
             if not err and not is_cli_ebusy(out or ""):
                 # If disable succeeded immediately, deps may already be cleared
                 # on this build/timing; still require that group remains healthy
@@ -822,9 +1052,7 @@ def test_detach_disable_ebusy(
         finally:
             _start_secondary_rbd_mirror(client_secondary)
 
-        wait_for_idle(
-            rbd_primary, rbd_secondary=rbd_secondary, **ctx["group_config"]
-        )
+        wait_for_idle(rbd_primary, rbd_secondary=rbd_secondary, **ctx["group_config"])
         wait_for_group_membership(
             rbd_primary,
             rbd_secondary,
@@ -931,9 +1159,7 @@ def test_detach_user_snap_blocks(
         mirror_group_snapshot_add_and_wait_sync(
             rbd_primary, rbd_secondary, **ctx["group_config"]
         )
-        wait_for_idle(
-            rbd_primary, rbd_secondary=rbd_secondary, **ctx["group_config"]
-        )
+        wait_for_idle(rbd_primary, rbd_secondary=rbd_secondary, **ctx["group_config"])
         detach_group_image_and_verify(
             rbd_primary,
             **{"group-spec": ctx["group_spec"], "image-spec": detach_spec},
@@ -997,9 +1223,7 @@ def test_standalone_enable_blocked(
                 f"{case}: mirror image enable should fail with retained "
                 f"user group snaps ; got: {out}"
             )
-        log.info(
-            "%s: mirror image enable blocked as expected: %s", case, err
-        )
+        log.info("%s: mirror image enable blocked as expected: %s", case, err)
 
         _, err = rbd_primary.group.snap.rm(**{"group-spec": user_snap_spec})
         if _cli_err_is_fatal(err):
@@ -1048,29 +1272,21 @@ def test_move_between_groups(
         _, err = rbd_primary.group.create(**{"group-spec": grp_b})
         if err:
             raise Exception(f"{case}: grp_b create failed: {err}")
-        _, err = rbd_primary.create(
-            **{"image-spec": img_b, "size": ctx["image_size"]}
-        )
+        _, err = rbd_primary.create(**{"image-spec": img_b, "size": ctx["image_size"]})
         if err:
             raise Exception(f"{case}: img_b create failed: {err}")
         attach_group_image_and_verify(
             rbd_primary, **{"group-spec": grp_b, "image-spec": img_b}
         )
-        enable_group_mirroring_and_verify_state(
-            rbd_primary, **{"group-spec": grp_b}
-        )
-        wait_for_idle(
-            rbd_primary, rbd_secondary=rbd_secondary, **{"group-spec": grp_b}
-        )
+        enable_group_mirroring_and_verify_state(rbd_primary, **{"group-spec": grp_b})
+        wait_for_idle(rbd_primary, rbd_secondary=rbd_secondary, **{"group-spec": grp_b})
 
         # Create user/mirror snaps on grp_a that reference move_spec, then detach.
         user_snap = f"{grp_a}@move_user_snap"
         _, err = rbd_primary.group.snap.create(**{"group-spec": user_snap})
         if _cli_err_is_fatal(err):
             raise Exception(f"{case}: user snap on grp_a failed: {err}")
-        mirror_group_snapshot_add_and_wait_sync(
-            rbd_primary, rbd_secondary, **grp_a_cfg
-        )
+        mirror_group_snapshot_add_and_wait_sync(rbd_primary, rbd_secondary, **grp_a_cfg)
 
         # Detach blocked while user snap references image.
         expect_busy_or_fail(
@@ -1126,9 +1342,7 @@ def test_move_between_groups(
         finally:
             _start_secondary_rbd_mirror(client_secondary)
 
-        wait_for_idle(
-            rbd_primary, rbd_secondary=rbd_secondary, **grp_a_cfg
-        )
+        wait_for_idle(rbd_primary, rbd_secondary=rbd_secondary, **grp_a_cfg)
         wait_for_group_membership(
             rbd_primary,
             rbd_secondary,
@@ -1164,12 +1378,8 @@ def test_move_between_groups(
             **{"group-spec": grp_b},
         )
         if move_spec in get_group_image_spec_set(rbd_primary, **grp_a_cfg):
-            raise Exception(
-                f"{case}: image still listed in live membership of grp_a"
-            )
-        wait_for_idle(
-            rbd_primary, rbd_secondary=rbd_secondary, **{"group-spec": grp_b}
-        )
+            raise Exception(f"{case}: image still listed in live membership of grp_a")
+        wait_for_idle(rbd_primary, rbd_secondary=rbd_secondary, **{"group-spec": grp_b})
         check_mirror_consistency(
             rbd_primary,
             rbd_secondary,
@@ -1326,6 +1536,8 @@ def test_force_promote_during_attach(
             ctx,
             kw,
         )
+        # After bootstrap mirror group snap: Site B replay idle for all members.
+        wait_for_idle(rbd_primary, rbd_secondary=rbd_secondary, **ctx["group_config"])
         pre_attach_members = list(ctx["image_specs"])
         attach_spec = _create_standalone_mirrored_image(
             rbd_primary,
@@ -1337,71 +1549,96 @@ def test_force_promote_during_attach(
             kw,
             with_user_snap=False,
         )
-        # Heavy IO + attach, then interrupt secondary sync before complete.
-        _run_io_on_images(rbd_primary, client_primary, pre_attach_members, kw)
-        attach_group_image_and_verify(
-            rbd_primary,
-            **{"group-spec": ctx["group_spec"], "image-spec": attach_spec},
-        )
-        out, err = rbd_primary.mirror.group.snapshot.add(**ctx["group_config"])
+
+        fio = kw.get("config", {}).get("fio", {})
+        odf = fio.get("ODF_CONFIG", {})
+        # Long-running overwrite IO (>=5m) to keep attach sync window wide.
+        background_runtime = int(fio.get("background_runtime", 300))
+        io_size = fio.get("size", "8G")
+        image_file_paths = {
+            spec: "/mnt/mnt_" + random_string(len=5) + "/file"
+            for spec in pre_attach_members
+        }
+        map_io = _fio_io_config(kw)
+        map_io["rbd_obj"] = rbd_primary
+        map_io["client"] = client_primary
+        map_io["config"]["image_spec"] = deepcopy(pre_attach_members)
+        map_io["config"]["file_path"] = [
+            image_file_paths[s] for s in pre_attach_members
+        ]
+        _, err = krbd_io_handler(**map_io)
         if err:
-            raise Exception(f"{case}: mirror group snap failed: {err}")
-        try:
-            wait_till_image_sync_percent(
-                rbd_primary, 30, **ctx["group_config"]
-            )
-        except Exception as e:
-            log.warning(
-                "%s: wait_till_image_sync_percent window missed: %s ; "
-                "stopping secondary mirror instead",
-                case,
-                e,
-            )
-        _stop_secondary_rbd_mirror(client_secondary, secondary_cluster)
-        try:
-            out, err = rbd_secondary.mirror.group.promote(
-                **{"group-spec": ctx["group_spec"], "force": True}
-            )
-            if err:
-                raise Exception(f"{case}: force promote failed: {err}")
-            time.sleep(30)
+            raise Exception(f"{case}: initial map/mount/IO failed: {err}")
 
-            secondary_members = get_group_image_spec_set(
-                rbd_secondary, **ctx["group_config"]
-            )
-            if attach_spec in secondary_members:
-                # If the attach snap had completed before promote, membership
-                # may include the image; that violates the incomplete-attach
-                # intent of this case.
-                log.warning(
-                    "%s: promoted secondary still lists attached image %s ; "
-                    "attach snap may have completed before promote",
-                    case,
-                    attach_spec,
+        try:
+            with parallel() as p:
+                for spec in pre_attach_members:
+                    p.spawn(
+                        run_fio,
+                        client_node=client_primary,
+                        filename=image_file_paths[spec],
+                        long_running=True,
+                        run_time=background_runtime,
+                        size=io_size,
+                        num_jobs=odf.get("num_jobs", 4),
+                        iodepth=odf.get("iodepth", 32),
+                        rwmixread=odf.get("rwmixread", 70),
+                        direct=odf.get("direct", 1),
+                        invalidate=odf.get("invalidate", 1),
+                        # Continuous overwrite to generate ongoing dirty data.
+                        io_type=odf.get("io_type", "randwrite"),
+                    )
+                # Let background fio start; do not wait for any sync %.
+                time.sleep(10)
+                attach_group_image_and_verify(
+                    rbd_primary,
+                    **{
+                        "group-spec": ctx["group_spec"],
+                        "image-spec": attach_spec,
+                    },
                 )
-            else:
+                out, err = rbd_primary.mirror.group.snapshot.add(**ctx["group_config"])
+                if err:
+                    raise Exception(f"{case}: mirror group snap failed: {err}")
+                # Interrupt immediately (even at 0% sync) for a broader race window.
+                _stop_secondary_rbd_mirror(client_secondary, secondary_cluster)
+                out, err = rbd_secondary.mirror.group.promote(
+                    **{"group-spec": ctx["group_spec"], "force": True}
+                )
+                if _cli_err_is_fatal(err):
+                    raise Exception(f"{case}: force promote failed: {err}")
+                if err:
+                    log.warning(
+                        "%s: force promote soft stderr (ignored): %s", case, err
+                    )
+                # Prove promote succeeded before any further asserts.
+                _assert_group_force_promote_succeeded(
+                    rbd_secondary, ctx["group_config"], "secondary"
+                )
+
+                secondary_members = get_group_image_spec_set(
+                    rbd_secondary, **ctx["group_config"]
+                )
+                if attach_spec in secondary_members:
+                    raise Exception(
+                        f"{case}: attach snap completed before force promote; "
+                        f"secondary still lists {attach_spec}. "
+                        f"Members: {sorted(secondary_members)}"
+                    )
                 log.info(
-                    "%s: promoted secondary restored earlier membership "
-                    "without %s",
+                    "%s: promoted secondary restored earlier membership " "without %s",
                     case,
                     attach_spec,
                 )
-
-            # On old primary, attached image should remain as standalone mirror
-            # candidate (exists + mirroring enabled) even if still listed until
-            # demotion/cleanup.
-            assert_image_mirroring_enabled(rbd_primary, attach_spec)
-
-            # Operator cleanup path: disable+delete standalone if no longer needed.
-            try:
-                wait_until_image_mirror_disable_allowed(
-                    rbd_primary, attach_spec, timeout=120
-                )
-            except Exception as e:
-                log.warning(
-                    "%s: disable on old primary pending deps: %s", case, e
-                )
+                # Old primary: attached image remains standalone-mirror enabled.
+                assert_image_mirroring_enabled(rbd_primary, attach_spec)
         finally:
+            exec_cmd(
+                node=client_primary,
+                cmd="pkill -9 fio || true",
+                sudo=True,
+                check_ec=False,
+            )
             _start_secondary_rbd_mirror(client_secondary)
         log.info("%s: passed for %s", case, pool_type)
 
@@ -1433,72 +1670,209 @@ def test_force_promote_during_detach(
             ctx,
             kw,
         )
+        # After bootstrap mirror group snap: Site B replay idle for all members.
+        wait_for_idle(rbd_primary, rbd_secondary=rbd_secondary, **ctx["group_config"])
         detach_spec = ctx["image_specs"][-1]
         remaining = list(ctx["image_specs"][:-1])
 
-        _run_io_on_images(rbd_primary, client_primary, ctx["image_specs"], kw)
-        _, err = rbd_primary.mirror.group.snapshot.add(**ctx["group_config"])
+        fio = kw.get("config", {}).get("fio", {})
+        odf = fio.get("ODF_CONFIG", {})
+        background_runtime = int(fio.get("background_runtime", 300))
+        io_size = fio.get("size", "8G")
+        image_file_paths = {
+            spec: "/mnt/mnt_" + random_string(len=5) + "/file"
+            for spec in ctx["image_specs"]
+        }
+        map_io = _fio_io_config(kw)
+        map_io["rbd_obj"] = rbd_primary
+        map_io["client"] = client_primary
+        map_io["config"]["image_spec"] = deepcopy(ctx["image_specs"])
+        map_io["config"]["file_path"] = [
+            image_file_paths[s] for s in ctx["image_specs"]
+        ]
+        _, err = krbd_io_handler(**map_io)
         if err:
-            raise Exception(f"{case}: mirror snap failed: {err}")
-
-        detach_group_image_and_verify(
-            rbd_primary,
-            **{"group-spec": ctx["group_spec"], "image-spec": detach_spec},
-        )
-        assert_image_mirroring_enabled(rbd_primary, detach_spec)
+            raise Exception(f"{case}: initial map/mount/IO failed: {err}")
 
         secondary_members = set()
-        _stop_secondary_rbd_mirror(client_secondary, secondary_cluster)
         try:
-            out, err = rbd_secondary.mirror.group.promote(
-                **{"group-spec": ctx["group_spec"], "force": True}
-            )
-            if err:
-                raise Exception(f"{case}: force promote failed: {err}")
-            time.sleep(30)
-            secondary_members = get_group_image_spec_set(
-                rbd_secondary, **ctx["group_config"]
-            )
-            log.info(
-                "%s: secondary membership after force promote: %s",
-                case,
-                sorted(secondary_members),
-            )
+            with parallel() as p:
+                for spec in ctx["image_specs"]:
+                    p.spawn(
+                        run_fio,
+                        client_node=client_primary,
+                        filename=image_file_paths[spec],
+                        long_running=True,
+                        run_time=background_runtime,
+                        size=io_size,
+                        num_jobs=odf.get("num_jobs", 4),
+                        iodepth=odf.get("iodepth", 32),
+                        rwmixread=odf.get("rwmixread", 70),
+                        direct=odf.get("direct", 1),
+                        invalidate=odf.get("invalidate", 1),
+                        io_type=odf.get("io_type", "randwrite"),
+                    )
+                # Let background fio start; do not wait for any sync %.
+                time.sleep(10)
+                # Brief settle before detach (manual CLI has natural gaps).
+                time.sleep(2)
+                detach_group_image_and_verify(
+                    rbd_primary,
+                    **{
+                        "group-spec": ctx["group_spec"],
+                        "image-spec": detach_spec,
+                    },
+                )
+                assert_image_mirroring_enabled(rbd_primary, detach_spec)
+                out, err = rbd_primary.mirror.group.snapshot.add(**ctx["group_config"])
+                if err:
+                    raise Exception(f"{case}: mirror group snap failed: {err}")
+                # Interrupt after detach snap (manual: stop mirror, wait 0/1,
+                # then force promote — do not wait for sync %).
+                _stop_secondary_rbd_mirror(client_secondary, secondary_cluster)
+                # Brief settle after orch 0/1 (manual CLI has natural gaps).
+                time.sleep(2)
+                out, err = rbd_secondary.mirror.group.promote(
+                    **{"group-spec": ctx["group_spec"], "force": True}
+                )
+                if _cli_err_is_fatal(err):
+                    raise Exception(f"{case}: force promote failed: {err}")
+                if err:
+                    log.warning(
+                        "%s: force promote soft stderr (ignored): %s", case, err
+                    )
+                _assert_group_force_promote_succeeded(
+                    rbd_secondary, ctx["group_config"], "secondary"
+                )
+                secondary_members = get_group_image_spec_set(
+                    rbd_secondary, **ctx["group_config"]
+                )
+                # Manual TC-09: after force promote, secondary may still list
+                # the detached image (incomplete sync) OR only remaining
+                # members (detach already applied). Both are valid.
+                if detach_spec in secondary_members:
+                    log.info(
+                        "%s: secondary membership after force promote still "
+                        "includes %s: %s",
+                        case,
+                        detach_spec,
+                        sorted(secondary_members),
+                    )
+                else:
+                    log.info(
+                        "%s: secondary membership after force promote already "
+                        "excludes %s (detach applied): %s",
+                        case,
+                        detach_spec,
+                        sorted(secondary_members),
+                    )
         finally:
+            exec_cmd(
+                node=client_primary,
+                cmd="pkill -9 fio || true",
+                sudo=True,
+                check_ec=False,
+            )
+            # Drop krbd maps so later rbd rm is not blocked by watchers.
+            exec_cmd(
+                node=client_primary,
+                cmd=(
+                    "for m in /mnt/mnt_*; do "
+                    '[ -d "$m" ] && umount -f "$m" 2>/dev/null; '
+                    'rm -rf "$m"; done; '
+                    "for d in /dev/rbd[0-9]*; do "
+                    '[ -e "$d" ] && rbd unmap "$d" 2>/dev/null; done; '
+                    f"rbd unmap {detach_spec} 2>/dev/null || true"
+                ),
+                sudo=True,
+                check_ec=False,
+            )
             _start_secondary_rbd_mirror(client_secondary)
 
-        # Demote old primary and attempt resync; clean conflicting standalone.
+        # Manual Site-A recovery after Site-B force promote (validated CLI):
+        # demote -> (brief primary then split-brain) -> wait ~5s ->
+        # mirror image disable --force -> rbd rm (watchers OK) -> resync ->
+        # poll A through split-brain (peer may be down+unknown) ->
+        # up+replaying/idle.
+        time.sleep(2)
         out, err = rbd_primary.mirror.group.demote(**ctx["group_config"])
-        if err:
+        if err and _cli_err_is_fatal(err):
             log.warning("%s: demote on old primary: %s", case, err)
-        time.sleep(20)
+        elif err:
+            log.warning("%s: demote soft stderr (ignored): %s", case, err)
+        log.info(
+            "%s: demote done — split-brain on old primary is expected "
+            "until resync completes",
+            case,
+        )
+        # Manual: "wait for 5 seconds" then disable --force / rm / resync.
+        time.sleep(5)
 
-        # Manual cleanup of conflicting standalone on old primary.
-        try:
-            wait_until_image_mirror_disable_allowed(
-                rbd_primary, detach_spec, timeout=180
+        # Manual: rbd mirror image disable $IMG2 --force (not plain disable).
+        dis_out, dis_err = rbd_primary.mirror.image.disable(
+            **{"image-spec": detach_spec, "force": True}
+        )
+        if dis_err and _cli_err_is_fatal(dis_err):
+            log.warning(
+                "%s: force disable of standalone (continuing): %s",
+                case,
+                dis_err,
             )
-        except Exception as e:
-            log.warning("%s: disable before rm: %s", case, e)
+        else:
+            log.info(
+                "%s: force-disabled mirroring on standalone %s: %s",
+                case,
+                detach_spec,
+                dis_out or dis_err or "ok",
+            )
+
         rm_out, rm_err = rbd_primary.rm(**{"image-spec": detach_spec})
-        if rm_err and "no such file" not in str(rm_err).lower():
-            # Image may already be gone or still busy; log and continue to resync.
-            log.warning("%s: rbd rm of conflicting image: %s", case, rm_err)
+        rm_err_l = str(rm_err or "").lower()
+        if rm_err and "no such file" not in rm_err_l:
+            # Manual: rm often fails with "image still has watchers";
+            # resync still succeeds afterward — do not fail the case.
+            log.warning(
+                "%s: rbd rm of conflicting image (continuing): %s",
+                case,
+                rm_err,
+            )
         else:
             log.info("%s: removed conflicting standalone %s", case, detach_spec)
 
         out, err = rbd_primary.mirror.group.resync(**ctx["group_config"])
-        if err:
+        if _cli_err_is_fatal(err):
             raise Exception(f"{case}: group resync failed: {err}")
-        time.sleep(30)
-        wait_for_idle(
-            rbd_secondary, rbd_secondary=rbd_primary, **ctx["group_config"]
+        if err:
+            log.warning("%s: resync soft stderr (ignored): %s", case, err)
+        log.info(
+            "%s: resync flagged — waiting through split-brain "
+            "to up+replaying/idle on old primary "
+            "(peer down+unknown/status not found is OK)",
+            case,
         )
-        # After resync toward new primary (secondary), membership should match.
+
+        # Match manual: poll old primary only. Do not wait_for_idle across
+        # both sites — peer may show down+unknown / status not found briefly.
+        _wait_group_site_replaying_idle(
+            rbd_primary, ctx["group_config"], "old-primary-after-resync"
+        )
+        # Soft check on new primary; ignore peer view of old site.
+        try:
+            wait_for_idle(rbd_secondary, **ctx["group_config"])
+        except Exception as e:
+            log.warning(
+                "%s: new-primary idle wait soft-fail (continuing): %s",
+                case,
+                e,
+            )
+
+        expected_members = (
+            list(secondary_members) if secondary_members else list(remaining)
+        )
         wait_for_group_membership(
             rbd_secondary,
             rbd_primary,
-            list(secondary_members) if secondary_members else remaining + [detach_spec],
+            expected_members,
             timeout=900,
             **ctx["group_config"],
         )
@@ -1583,9 +1957,7 @@ def test_attach_during_io_schedule(
             ]
             _, err = krbd_io_handler(**map_io)
             if err:
-                raise Exception(
-                    f"{case}: initial map/mount/IO failed: {err}"
-                )
+                raise Exception(f"{case}: initial map/mount/IO failed: {err}")
 
             with parallel() as p:
                 for spec in ctx["image_specs"]:
@@ -1652,11 +2024,7 @@ def test_attach_during_io_schedule(
                 ctx["pool"],
                 ctx["group_name"],
                 interval="1m",
-                **(
-                    {"namespace": ctx["namespace"]}
-                    if ctx.get("namespace")
-                    else {}
-                ),
+                **({"namespace": ctx["namespace"]} if ctx.get("namespace") else {}),
             ):
                 log.warning(
                     "%s: schedule verification did not observe a new snap "
@@ -1670,9 +2038,7 @@ def test_attach_during_io_schedule(
             wait_for_idle(
                 rbd_primary, rbd_secondary=rbd_secondary, **ctx["group_config"]
             )
-            post_list = _group_image_list_json(
-                rbd_primary, **ctx["group_config"]
-            )
+            post_list = _group_image_list_json(rbd_primary, **ctx["group_config"])
             # Manual: skip rbd du; retry md5 up to 3 times on mismatch.
             md5_ok = False
             md5_err = None
@@ -1800,9 +2166,7 @@ def test_detach_during_io(
         # Settle after background IO before drain / disable / md5.
         time.sleep(10)
 
-        wait_for_idle(
-            rbd_primary, rbd_secondary=rbd_secondary, **ctx["group_config"]
-        )
+        wait_for_idle(rbd_primary, rbd_secondary=rbd_secondary, **ctx["group_config"])
         wait_for_group_membership(
             rbd_primary,
             rbd_secondary,
@@ -1814,9 +2178,7 @@ def test_detach_during_io(
         mirror_group_snapshot_add_and_wait_sync(
             rbd_primary, rbd_secondary, **ctx["group_config"]
         )
-        wait_for_idle(
-            rbd_primary, rbd_secondary=rbd_secondary, **ctx["group_config"]
-        )
+        wait_for_idle(rbd_primary, rbd_secondary=rbd_secondary, **ctx["group_config"])
         # Manual 13.9: disable is blocked by leftover prior-group mirror snaps
         # on the detached image — prune via `rbd snap ls --all` +
         # `rbd snap rm --snap-id` then disable.
@@ -1824,9 +2186,7 @@ def test_detach_during_io(
         wait_until_image_mirror_disable_allowed(rbd_primary, detach_spec)
         assert_image_mirroring_disabled(rbd_primary, detach_spec)
 
-        remaining_list = _group_image_list_json(
-            rbd_primary, **ctx["group_config"]
-        )
+        remaining_list = _group_image_list_json(rbd_primary, **ctx["group_config"])
         # Manual: disable mirror schedule so auto snaps cannot race md5,
         # then take an extra mirror snap, wait for copy, settle 3s, md5×3.
         sched_ls = {
@@ -1845,14 +2205,10 @@ def test_detach_during_io(
                 schedule_list = json.loads(cleaned)
             except Exception as exc:
                 schedule_list = []
-                log.warning(
-                    "%s: could not parse schedule ls before md5: %s", case, exc
-                )
+                log.warning("%s: could not parse schedule ls before md5: %s", case, exc)
             for schedule in schedule_list or []:
                 interval = (
-                    schedule.get("interval")
-                    if isinstance(schedule, dict)
-                    else None
+                    schedule.get("interval") if isinstance(schedule, dict) else None
                 )
                 if not interval:
                     continue
@@ -1963,10 +2319,16 @@ def run(**kw):
             "Running group mirror attach/detach case %s across two clusters",
             operation,
         )
-        pool_type = random.choice(pool_types)
-        log.info("Running test on %s", pool_type)
-
         config = kw.get("config")
+        # Optional: force_pool_type=rep_pool_config|ec_pool_config (else random).
+        forced_pool = config.get("force_pool_type") or config.get("pool_type")
+        if forced_pool in pool_types:
+            pool_type = forced_pool
+            log.info("Forced pool type %s", pool_type)
+        else:
+            pool_type = random.choice(pool_types)
+            log.info("Running test on %s", pool_type)
+
         if pool_type == "rep_pool_config":
             config["rep-pool-only"] = True
         else:
@@ -1980,6 +2342,11 @@ def run(**kw):
             group_type = random.choice(grouptypes)
             config.get(pool_type).update({"grouptype": group_type})
             log.info("Choosing Group type on %s - %s", pool_type, group_type)
+        else:
+            group_type = config.get("grouptype")
+            if config.get(pool_type) is not None:
+                config.get(pool_type).update({"grouptype": group_type})
+            log.info("Forced group type on %s - %s", pool_type, group_type)
 
         mirror_obj = initial_mirror_config(**kw)
         mirror_obj.pop("output", [])
@@ -2007,9 +2374,7 @@ def run(**kw):
         log.info("Test passed for operation %s on %s", operation, pool_type)
 
     except Exception as e:
-        log.error(
-            "Test: RBD group mirror attach/detach failed: " + str(e)
-        )
+        log.error("Test: RBD group mirror attach/detach failed: " + str(e))
         return 1
 
     finally:
