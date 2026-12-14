@@ -48,7 +48,36 @@ class TestDocopt:
         assert "--release <version>" in deploy.doc
         assert "--product <name>" in deploy.doc
         assert "generated cluster-conf YAML" in deploy.doc
-        assert "run.py --cloud baremetal" in deploy.doc
+        assert "--cloud baremetal" in deploy.doc
+
+    def test_doc_is_parsable_by_docopt(self, deploy):
+        from docopt import docopt
+
+        parsed = docopt(
+            deploy.doc,
+            argv=[
+                "--cluster-conf",
+                "c.yaml",
+                "--store-file",
+                "s.yaml",
+                "--cloud",
+                "ocpvirt",
+                "--inventory",
+                "i.yaml",
+                "--instances-name",
+                "name",
+                "--ceph-conf",
+                "ceph.yaml",
+                "--release",
+                "9.2",
+                "--product",
+                "redhat",
+            ],
+        )
+        assert parsed["--cluster-conf"] == "c.yaml"
+        assert parsed["--ceph-conf"] == "ceph.yaml"
+        assert parsed["--release"] == "9.2"
+        assert parsed["--product"] == "redhat"
 
 
 class TestValidateInputs:

@@ -79,8 +79,8 @@ Options:
   -h --help                         show this screen
   --cluster-conf <file>             cluster configuration file
   --store-file <path>               file to which the generated cluster-conf YAML
-                                    is written, usable with run.py --cloud baremetal
-                                    --cluster-conf <file>
+                                    is written, usable as the cluster conf of
+                                    run.py with --cloud baremetal
   --cloud <type>                    cloud type (ibmc|aws|onecloud|ocpvirt)
   --inventory <file>                hosts inventory file
   --instances-name <name>           Name that will be used for instances creation
