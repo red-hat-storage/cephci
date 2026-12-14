@@ -81,7 +81,7 @@ tests:
                     label: osd
                   spec:
                     data_devices:
-                      all: "true"                         # boolean as string
+                      all: "true" # boolean as string
           - config:
               command: shell
               args: # display OSD tree
@@ -135,7 +135,7 @@ tests:
       polarion-id:
       config:
         command: add
-        id: client.1                      # client Id (<type>.<Id>)
+        id: client.1 # client Id (<type>.<Id>)
         nodes:
           - node7
           - node15
@@ -144,7 +144,7 @@ tests:
         install_packages:
           - ceph-common
           - ceph-base
-        copy_admin_keyring: true          # Copy admin keyring to node
+        copy_admin_keyring: true # Copy admin keyring to node
         caps: # authorize client capabilities
           mon: "allow *"
           osd: "allow *"
@@ -159,8 +159,8 @@ tests:
         log_to_file: true
       desc: Change config options to enable logging to file
 
-# RHOS-d run duration: 18 min
-# env: VM + BM
+  # RHOS-d run duration: 18 min
+  # env: VM + BM
   - test:
       name: Mon election strategies
       polarion-id: CEPH-83573627
@@ -210,55 +210,6 @@ tests:
           - 23
           - 107
       polarion-id: CEPH-83571710
-
-  - test:
-      name: test stretch Cluster site down - Data site
-      module: test_stretch_site_down.py
-      polarion-id: CEPH-83574975
-      config:
-        pool_name: test_stretch_pool6
-        shutdown_site: DC1
-        tiebreaker_mon_site_name: tiebreaker
-        delete_pool: true
-      desc: Test the cluster when we have only 1 of 2 DC's surviving
-      abort-on-fail: true
-
-  - test:
-      name: test stretch Cluster site down with delay - Data site
-      module: test_stretch_site_down.py
-      polarion-id: CEPH-83571705
-      config:
-        pool_name: test_stretch_pool9
-        shutdown_site: DC1
-        tiebreaker_mon_site_name: tiebreaker
-        delete_pool: true
-        add_network_delay: true
-      desc: Test the cluster when we have only 1 of 2 DC's surviving with network delay
-      abort-on-fail: true
-
-  - test:
-      name: test stretch Cluster site down - tiebreaker site
-      module: test_stretch_site_down.py
-      polarion-id: CEPH-83574974
-      config:
-        pool_name: test_stretch_pool5
-        shutdown_site: tiebreaker
-        tiebreaker_mon_site_name: tiebreaker
-        delete_pool: true
-      desc: Test the cluster when the tiebreaker site is shut down
-      abort-on-fail: true
-
-  - test:
-      name: test stretch Cluster maintenance mode - tiebreaker site
-      module: test_stretch_site_maintenance_modes.py
-      polarion-id: CEPH-83574976
-      config:
-        pool_name: test_stretch_pool2
-        affected_site: tiebreaker
-        tiebreaker_mon_site_name: tiebreaker
-        delete_pool: true
-      desc: Test the cluster when the tiebreaker site is moved to maintenance mode
-      abort-on-fail: true
 
   - test:
       name: test stretch Cluster site reboot - Data site
@@ -403,3 +354,52 @@ tests:
         scenarios_to_run:
           - scenario-7
       desc: Test stretch Cluster Host replacement
+
+  - test:
+      name: test stretch Cluster site down - Data site
+      module: test_stretch_site_down.py
+      polarion-id: CEPH-83574975
+      config:
+        pool_name: test_stretch_pool6
+        shutdown_site: DC1
+        tiebreaker_mon_site_name: tiebreaker
+        delete_pool: true
+      desc: Test the cluster when we have only 1 of 2 DC's surviving
+      abort-on-fail: true
+
+  - test:
+      name: test stretch Cluster site down with delay - Data site
+      module: test_stretch_site_down.py
+      polarion-id: CEPH-83571705
+      config:
+        pool_name: test_stretch_pool9
+        shutdown_site: DC1
+        tiebreaker_mon_site_name: tiebreaker
+        delete_pool: true
+        add_network_delay: true
+      desc: Test the cluster when we have only 1 of 2 DC's surviving with network delay
+      abort-on-fail: true
+
+  - test:
+      name: test stretch Cluster site down - tiebreaker site
+      module: test_stretch_site_down.py
+      polarion-id: CEPH-83574974
+      config:
+        pool_name: test_stretch_pool5
+        shutdown_site: tiebreaker
+        tiebreaker_mon_site_name: tiebreaker
+        delete_pool: true
+      desc: Test the cluster when the tiebreaker site is shut down
+      abort-on-fail: true
+
+  - test:
+      name: test stretch Cluster maintenance mode - tiebreaker site
+      module: test_stretch_site_maintenance_modes.py
+      polarion-id: CEPH-83574976
+      config:
+        pool_name: test_stretch_pool2
+        affected_site: tiebreaker
+        tiebreaker_mon_site_name: tiebreaker
+        delete_pool: true
+      desc: Test the cluster when the tiebreaker site is moved to maintenance mode
+      abort-on-fail: true
