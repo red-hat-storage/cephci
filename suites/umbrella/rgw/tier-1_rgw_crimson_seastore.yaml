@@ -1,16 +1,31 @@
-# Crimson OSD (SeaStore) + RGW deployment suite (Umbrella)
+# Crimson OSD (SeaStore + LVM) + RGW deployment suite (Umbrella)
 #
-# Backend: osd_type=crimson, objectstore=seastore (native Seastar backend)
-# Doc: https://docs.ceph.com/en/umbrella/crimson/crimson/
-# Note: SeaStore cephadm support is early-stage; prefer NVMe. Use lvm method (default).
+# Backend: SeaStore + LVM
+# Doc: https://docs.ceph.com/en/latest/crimson/crimson/#deploying-crimson-osds
+# Note: SeaStore cephadm support is early-stage; prefer NVMe. Use lvm method.
+#
+# Spec syntax (upstream / RHCS 10.x):
+#   osd_type: crimson
+#   objectstore: seastore
+#   method: lvm
+# Spec uses osd_type=crimson + objectstore=seastore (not objectstore=crimson).
+# SeaStore + raw is unsupported — do not set method: raw here.
+#
+# Deploy flow (after bootstrap + hosts):
+#   1) Crimson required flags + crimson_cpu_num
+#   2) apply OSD spec (osd_type=crimson, objectstore=seastore, method=lvm)
+#   3) Verify OSD up/in, seastore metadata, LVM backing
+#   4) RGW deploy + sanity I/O
 #
 # conf : conf/umbrella/rgw/tier-1_rgw_crimson.yaml
-#   - 1 OSD volume per OSD host (disk-size 40G)
-#   - (OSDs_per_host * crimson_seastar_num_threads) < nproc
+#   - 1 OSD volume per OSD host
+#   - (OSDs_per_host * crimson_cpu_num) < nproc
 #
 # Runtime: --custom-config crimson=true
 #
-# Related: tier-1_rgw_crimson_bluestore.yaml (BlueStore / alien backend)
+# Related:
+#   - tier-1_rgw_crimson_bluestore.yaml (BlueStore + LVM)
+#   - tier-1_rgw_crimson_bluestore_raw.yaml (BlueStore + raw)
 
 tests:
 
@@ -63,15 +78,16 @@ tests:
 
   - test:
       name: Setup Crimson pre-requisites
-      desc: Enable Crimson experimental features and default crimson pools before OSD deploy
+      desc: Enable Crimson flags and set crimson_cpu_num before OSD deploy
       module: rados_prep.py
       abort-on-fail: true
       config:
         setup-crimson-pre-req: true
+        crimson_cpu_num: 1
 
   - test:
-      name: Deploy Crimson OSDs with SeaStore
-      desc: apply_spec osd_type=crimson objectstore=seastore (1 disk/host, lvm method)
+      name: Deploy Crimson OSDs with SeaStore LVM
+      desc: osd_type=crimson objectstore=seastore method=lvm
       module: test_cephadm.py
       polarion-id: CEPH-83573746
       abort-on-fail: true
@@ -91,7 +107,7 @@ tests:
               validate-spec-services: true
               specs:
                 - service_type: osd
-                  service_id: crimson_seastore
+                  service_id: crimson_seastore_lvm
                   placement:
                     label: osd
                   spec:
@@ -99,6 +115,31 @@ tests:
                       all: "true"
                     osd_type: crimson
                     objectstore: seastore
+                    method: lvm
+          - config:
+              command: shell
+              args:
+                - ceph
+                - orch
+                - ps
+          - config:
+              command: shell
+              args:
+                - ceph
+                - osd
+                - stat
+          - config:
+              command: shell
+              args:
+                - ceph
+                - osd
+                - tree
+          - config:
+              command: shell
+              args:
+                - ceph-volume
+                - lvm
+                - list
 
   - test:
       name: RGW Service deployment
@@ -138,6 +179,17 @@ tests:
         git_clone: true
         git_node_role: rgw
 
+  # verify-crimson-osds uses client_exec (ceph CLI on client node)
+  - test:
+      name: Verify Crimson OSD metadata
+      desc: Assert all OSDs report osd_type=crimson and osd_objectstore=seastore
+      module: rados_prep.py
+      abort-on-fail: true
+      config:
+        verify-crimson-osds: true
+        expected_osd_type: crimson
+        expected_objectstore: seastore
+
   - test:
       name: Configure HAproxy
       desc: Configure HAproxy on the client node
@@ -153,7 +205,7 @@ tests:
 
   - test:
       name: Test M buckets with N objects
-      desc: Basic RGW sanity on Crimson SeaStore OSDs
+      desc: Basic RGW sanity I/O on Crimson SeaStore LVM OSDs
       module: sanity_rgw.py
       polarion-id: CEPH-9789
       config:
@@ -162,7 +214,7 @@ tests:
 
   - test:
       name: Test multipart upload of M buckets with N objects
-      desc: Basic RGW multipart sanity on Crimson SeaStore OSDs
+      desc: Basic RGW multipart sanity on Crimson SeaStore LVM OSDs
       module: sanity_rgw.py
       polarion-id: CEPH-9801
       config:
