@@ -34,6 +34,7 @@ DEFAULT_OCPVIRT_PROFILE = "o1.large"
 DEFAULT_OCPVIRT_ROOT_DISK_SIZE = "80Gi"
 OCPVIRT_RESOURCE_CPU_BUMP = 1
 OCPVIRT_RESOURCE_MEMORY_BUMP_GI = 2
+OCPVIRT_VIRT_LAUNCHER_INIT_MEMORY = "60Mi"
 DEFAULT_OCPVIRT_SECURE_BOOT = True
 
 VM_POLL_INTERVAL = 10
@@ -107,11 +108,11 @@ def _cpu_to_millicores(value) -> int:
     return int(float(text) * 1000)
 
 
-def _limitrange_item_max(item) -> Dict[str, str]:
-    """Return cpu/memory max entries from a LimitRange item (object or dict)."""
-    raw = getattr(item, "max", None)
+def _limitrange_quantity_map(item, field: str) -> Dict[str, str]:
+    """Return cpu/memory entries from a LimitRange item field (object or dict)."""
+    raw = getattr(item, field, None)
     if raw is None and isinstance(item, dict):
-        raw = item.get("max")
+        raw = item.get(field)
     if not raw:
         return {}
     if isinstance(raw, dict):
@@ -126,12 +127,13 @@ def _limitrange_item_max(item) -> Dict[str, str]:
     return out
 
 
-def get_namespace_resource_max(core_api, namespace: str) -> Dict[str, str]:
-    """
-    Return the tightest Container/Pod cpu and memory max from LimitRanges.
+def _limitrange_item_max(item) -> Dict[str, str]:
+    """Return cpu/memory max entries from a LimitRange item (object or dict)."""
+    return _limitrange_quantity_map(item, "max")
 
-    Empty dict when the namespace has no usable max (validation is skipped).
-    """
+
+def _iter_limitrange_items(core_api, namespace: str):
+    """Yield LimitRange limit entries for ``namespace``."""
     try:
         response = core_api.list_namespaced_limit_range(namespace)
     except Exception as exc:
@@ -140,24 +142,34 @@ def get_namespace_resource_max(core_api, namespace: str) -> Dict[str, str]:
         ) from exc
 
     items = getattr(response, "items", None) or []
-    container_max: Dict[str, str] = {}
-    pod_max: Dict[str, str] = {}
     for lr in items:
         spec = getattr(lr, "spec", None) or {}
         limits = getattr(spec, "limits", None)
         if limits is None and isinstance(spec, dict):
             limits = spec.get("limits")
         for lim in limits or []:
-            lim_type = getattr(lim, "type", None)
-            if lim_type is None and isinstance(lim, dict):
-                lim_type = lim.get("type")
-            mx = _limitrange_item_max(lim)
-            if not mx:
-                continue
-            if lim_type == "Container":
-                container_max.update(mx)
-            elif lim_type == "Pod":
-                pod_max.update(mx)
+            yield lim
+
+
+def get_namespace_resource_max(core_api, namespace: str) -> Dict[str, str]:
+    """
+    Return the tightest Container/Pod cpu and memory max from LimitRanges.
+
+    Empty dict when the namespace has no usable max (validation is skipped).
+    """
+    container_max: Dict[str, str] = {}
+    pod_max: Dict[str, str] = {}
+    for lim in _iter_limitrange_items(core_api, namespace):
+        lim_type = getattr(lim, "type", None)
+        if lim_type is None and isinstance(lim, dict):
+            lim_type = lim.get("type")
+        mx = _limitrange_item_max(lim)
+        if not mx:
+            continue
+        if lim_type == "Container":
+            container_max.update(mx)
+        elif lim_type == "Pod":
+            pod_max.update(mx)
 
     # Use the lower of Container and Pod max when both are present.
     result: Dict[str, str] = {}
@@ -173,6 +185,32 @@ def get_namespace_resource_max(core_api, namespace: str) -> Dict[str, str]:
         else:
             result[key] = min(candidates, key=_memory_gib)
     return result
+
+
+def get_namespace_container_default_memory(core_api, namespace: str) -> Optional[str]:
+    """
+    Return Container LimitRange default memory, if any.
+
+    Overcommitted instance types often omit compute memory limits; the
+    namespace LimitRange default is then applied and charged against
+    ``limits.memory`` quota (e.g. 16Gi on RDU3 tenants).
+    """
+    default_memory: Optional[str] = None
+    for lim in _iter_limitrange_items(core_api, namespace):
+        lim_type = getattr(lim, "type", None)
+        if lim_type is None and isinstance(lim, dict):
+            lim_type = lim.get("type")
+        if lim_type != "Container":
+            continue
+        defaults = _limitrange_quantity_map(lim, "default")
+        memory = defaults.get("memory")
+        if not memory:
+            continue
+        if default_memory is None or _quantity_to_bytes(memory) > _quantity_to_bytes(
+            default_memory
+        ):
+            default_memory = memory
+    return default_memory
 
 
 def validate_ocpvirt_resources_against_limitrange(
@@ -586,6 +624,35 @@ def get_cluster_instancetype(custom_api, profile_name: str) -> dict:
         ) from exc
 
 
+def _estimate_instancetype_memory_bytes(
+    guest_mem: Any,
+    *,
+    limitrange_default_memory: Optional[str] = None,
+) -> int:
+    """
+    Estimate virt-launcher ``limits.memory`` bytes for one profile VM.
+
+    Overcommitted instance types often omit compute memory limits, so the
+    Container LimitRange default (when present) is what ResourceQuota charges.
+    Larger guests set an explicit limit ≈ guest + launcher overhead. Always
+    include the guest-console-log init-container limit.
+    """
+    guest_bytes = _quantity_to_bytes(guest_mem)
+    bump_bytes = _quantity_to_bytes(f"{OCPVIRT_RESOURCE_MEMORY_BUMP_GI}Gi")
+    init_bytes = _quantity_to_bytes(OCPVIRT_VIRT_LAUNCHER_INIT_MEMORY)
+    default_bytes = (
+        _quantity_to_bytes(limitrange_default_memory)
+        if limitrange_default_memory
+        else 0
+    )
+
+    if default_bytes and guest_bytes < default_bytes:
+        compute_limit = default_bytes
+    else:
+        compute_limit = guest_bytes + bump_bytes
+    return compute_limit + init_bytes
+
+
 def estimate_compute_requirement(
     ceph_cluster: dict,
     *,
@@ -594,14 +661,18 @@ def estimate_compute_requirement(
     instancetype_name: Optional[str] = None,
     ocp_cred: Optional[dict] = None,
     custom_api=None,
+    core_api=None,
 ) -> Dict[str, int]:
     """
     Estimate virt-launcher CPU (millicores) and memory (bytes) for all nodes.
 
     Custom sizing charges guest + launcher bump (same as
     ``_ocpvirt_domain_resources`` / ``domain.resources``): CPU +1, memory +2Gi.
-    Instance types charge guest only: ``build_virtualmachine_cr`` does not set
-    ``domain.resources`` for ``ocpvirt_profile`` VMs.
+
+    Instance types charge the memory ResourceQuota actually sees on the
+    virt-launcher pod: ``max(guest + bump, LimitRange Container default)``
+    plus init-container overhead. Guest-only estimates under-count when
+    overcommit omits limits and the namespace default (e.g. 16Gi) is applied.
     """
     n_nodes = count_cluster_nodes(ceph_cluster)
     if n_nodes <= 0:
@@ -613,8 +684,11 @@ def estimate_compute_requirement(
         per_mem = _quantity_to_bytes(requests["memory"])
     elif instancetype_name:
         api = custom_api
+        core = core_api
         if api is None:
-            api, _ = get_k8s_clients(ocp_cred)
+            api, core_from_cred = get_k8s_clients(ocp_cred)
+            if core is None:
+                core = core_from_cred
         inst = get_cluster_instancetype(api, instancetype_name)
         spec = inst.get("spec") or {}
         guest_cpu = (spec.get("cpu") or {}).get("guest")
@@ -625,9 +699,36 @@ def estimate_compute_requirement(
                 "missing spec.cpu.guest or spec.memory.guest; cannot estimate "
                 "CPU/memory quota"
             )
-        # No domain.resources bump on the profile path.
         per_cpu = _quantity_to_millicores(guest_cpu)
-        per_mem = _quantity_to_bytes(guest_mem)
+
+        default_memory = None
+        namespace = (ocp_cred or {}).get("namespace")
+        if namespace:
+            if core is None:
+                _, core = get_k8s_clients(ocp_cred)
+            try:
+                default_memory = get_namespace_container_default_memory(core, namespace)
+            except NodeError as exc:
+                LOG.warning(
+                    "Unable to read LimitRange defaults in %s for quota "
+                    "estimate: %s",
+                    namespace,
+                    exc,
+                )
+        per_mem = _estimate_instancetype_memory_bytes(
+            guest_mem, limitrange_default_memory=default_memory
+        )
+        if default_memory:
+            LOG.info(
+                "Instance-type memory quota estimate uses LimitRange "
+                "default=%s with guest=%s (+%sGi bump when guest is larger) "
+                "and %s init → %s per VM",
+                default_memory,
+                guest_mem,
+                OCPVIRT_RESOURCE_MEMORY_BUMP_GI,
+                OCPVIRT_VIRT_LAUNCHER_INIT_MEMORY,
+                _format_bytes_gib(per_mem),
+            )
     else:
         raise NodeError(
             "estimate_compute_requirement requires either cpu+memory or "
