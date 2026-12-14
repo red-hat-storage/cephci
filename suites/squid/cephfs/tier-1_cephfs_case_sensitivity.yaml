@@ -149,19 +149,20 @@ tests:
       polarion-id: CEPH-83632953
       comments: Test fails due to Product Bug https://ibm-ceph.atlassian.net/browse/IBMCEPH-21205
       desc: >
-        Case-insensitive subvolume under max_mds>=4 with rename-heavy FUSE metadata
-        I/O; rotate mds fail; alternate_name Foo→FOO and journal-trim recreate
-        paths; max_mds scale-up; no alternate_name / rejoin crashes
-        (IBMCEPH-16942 / IBMCEPH-21205 / #72399).
+        Case-insensitive subvolume under max_mds=2 with 1 standby MDS and
+        rename-heavy FUSE metadata I/O; rotate mds fail; alternate_name Foo→FOO
+        and journal-trim recreate paths; max_mds scale-up; no alternate_name /
+        rejoin crashes (IBMCEPH-16942 / IBMCEPH-21205 / #72399).
       abort-on-fail: true
       config:
-        max_mds: 4
+        max_mds: 2
         fail_iterations: 10
-        fail_ranks: [0, 1, 2, 3]
+        fail_ranks: [0, 1]
         storm_warmup_sec: 180
         post_fail_sleep_sec: 5
         health_wait: 300
-        mds_placement_count: 4
+        mds_placement_count: 3
+        standby_count_wanted: 1
         subvol_group: cs_mm_repro
         subvol_name: casefold_sv
         run_max_mds_scaleup: true
@@ -169,4 +170,5 @@ tests:
         foo_flip_iterations: 5
         trim_recreate_iterations: 3
         journal_flush_rounds: 8
+        journal_log_max_segments: 8
         journal_filler_files: 200

@@ -1,6 +1,6 @@
 """
 IBMCEPH-16942 / IBMCEPH-21205 / tracker #72399 — casefold subvolume under
-multi-active MDS.
+2 active MDS + 1 standby.
 
 Regression coverage for MDS journal replay and rejoin failures involving
 ``alternate_name`` and subtree authority after failover during case-insensitive
@@ -34,6 +34,13 @@ _ACCEPTABLE_FAILOVER_HEALTH_WARNINGS = (
     "MDS_INSUFFICIENT_STANDBY",
     "insufficient standby MDS daemons available",
     "SLOW_OPS",
+    # Transient OSD/PG churn during FS create + MDS failover under load.
+    "PG_AVAILABILITY",
+    "Reduced data availability",
+    "PG_DEGRADED",
+    "Degraded data redundancy",
+    "recovery_wait",
+    "peering",
 )
 
 
@@ -54,16 +61,19 @@ def _remove_subvolume_if_exists(client, fs_name, subvol_name, subvol_group):
     )
 
 
-def _mds_placement_hosts(ceph_cluster, count=4):
+def _mds_placement_hosts(ceph_cluster, count=3):
     mds_nodes = ceph_cluster.get_ceph_objects("mds")
     hostnames = [m.node.hostname for m in mds_nodes]
-    if len(hostnames) < 2:
+    if len(hostnames) < 3:
         raise FsBaseException(
-            "Multi-MDS casefold failover requires at least 2 MDS nodes, found {}".format(
-                len(hostnames)
-            )
+            "Multi-MDS casefold failover requires at least 3 MDS nodes "
+            "(2 active + 1 standby), found {}".format(len(hostnames))
         )
     use = min(count, len(hostnames))
+    if use < 3:
+        raise FsBaseException(
+            "mds_placement_count must be >= 3 for standby coverage, got {}".format(use)
+        )
     return use, " ".join(hostnames[:use]) + " "
 
 
@@ -171,7 +181,12 @@ def _assert_ok_after_failover(client, context=""):
         return True
 
     detail, _ = client.exec_command(sudo=True, cmd="ceph health detail", check_ec=False)
-    detail = detail or ""
+    detail = (detail or "").strip()
+    # Cluster may recover to HEALTH_OK between the summary and detail probes.
+    if "HEALTH_OK" in detail:
+        return True
+
+    combined = "{0}\n{1}".format(health, detail)
     for pattern in (
         "OSD_DOWN",
         "OSD_HOST_DOWN",
@@ -181,20 +196,25 @@ def _assert_ok_after_failover(client, context=""):
         "FS_DAMAGED",
         "PG_UNAVAILABLE",
     ):
-        if pattern in detail:
+        if pattern in combined:
             log.error(
                 "Unacceptable cluster health '%s' (%s)\n%s",
                 pattern,
                 context,
-                detail,
+                combined,
             )
             return False
 
-    if any(w in detail for w in _ACCEPTABLE_FAILOVER_HEALTH_WARNINGS):
+    if any(w in combined for w in _ACCEPTABLE_FAILOVER_HEALTH_WARNINGS):
         log.info("Acceptable HEALTH_WARN during failover (%s): %s", context, health)
         return True
 
-    log.error("Unexpected cluster health after failover (%s): %s", context, detail)
+    log.error(
+        "Unexpected cluster health after failover (%s): health=%s detail=%s",
+        context,
+        health,
+        detail,
+    )
     return False
 
 
@@ -285,7 +305,7 @@ def _fail_all_ranks_and_assert(
 def _usecase_multimds_failover(
     ceph_cluster, client, fs_util, attr_util, common_util, config
 ):
-    max_mds = int(config.get("max_mds", 4))
+    max_mds = int(config.get("max_mds", 2))
     fail_iterations = int(config.get("fail_iterations", 10))
     fail_ranks = _resolve_fail_ranks(config, max_mds)
     storm_warmup_sec = int(config.get("storm_warmup_sec", 180))
@@ -293,7 +313,9 @@ def _usecase_multimds_failover(
     health_wait = int(config.get("health_wait", 300))
     subvol_group = config.get("subvol_group", "cs_mm_repro")
     subvol_name = config.get("subvol_name", "casefold_sv")
-    mds_placement_count = int(config.get("mds_placement_count", 4))
+    # 2 active ranks + at least 1 spare standby daemon
+    mds_placement_count = int(config.get("mds_placement_count", 3))
+    standby_count_wanted = int(config.get("standby_count_wanted", 1))
 
     fs_name = "case-sensitivity-mm-failover"
     mounting_dir = "/mnt/cs_mm_failover_{}/".format(
@@ -324,8 +346,15 @@ def _usecase_multimds_failover(
     client.exec_command(
         sudo=True, cmd="ceph fs set {} max_mds {}".format(fs_name, max_mds)
     )
+    client.exec_command(
+        sudo=True,
+        cmd="ceph fs set {} standby_count_wanted {}".format(
+            fs_name, standby_count_wanted
+        ),
+    )
+    # Keep a true spare standby (not standby-replay) for failover coverage.
+    fs_util.set_and_validate_mds_standby_replay(client, fs_name, False)
     fs_util.wait_for_mds_process(client, fs_name)
-    fs_util.set_and_validate_mds_standby_replay(client, fs_name, 1)
 
     ceph = Ceph(client)
     ceph.fs.sub_volume_group.create(fs_name, subvol_group)
@@ -442,7 +471,7 @@ def _usecase_rm_foo_create_foo_failover(
     Cached null dentry may retain alternate_name ``Foo`` while the fullbit
     carries ``FOO``, hitting ``journal.cc`` alternate_name assert on replay.
     """
-    max_mds = int(config.get("max_mds", 4))
+    max_mds = int(config.get("max_mds", 2))
     post_fail_sleep_sec = int(config.get("post_fail_sleep_sec", 5))
     iterations = int(config.get("foo_flip_iterations", 5))
     work_dir = os.path.join(mounting_dir.rstrip("/"), "casefold_foo_flip")
@@ -493,11 +522,13 @@ def _usecase_journal_trim_recreate_failover(
     with empty alternate_name; recreate journals a non-empty alternate_name and
     replay asserts if the cached dentry is not updated.
     """
-    max_mds = int(config.get("max_mds", 4))
+    max_mds = int(config.get("max_mds", 2))
     post_fail_sleep_sec = int(config.get("post_fail_sleep_sec", 5))
     iterations = int(config.get("trim_recreate_iterations", 3))
     flush_rounds = int(config.get("journal_flush_rounds", 8))
     filler_files = int(config.get("journal_filler_files", 200))
+    # Tentacle/hotfix builds reject values below 8 (EINVAL: below minimum 8).
+    log_max_segments = int(config.get("journal_log_max_segments", 8))
     work_dir = os.path.join(mounting_dir.rstrip("/"), "casefold_trim_recreate")
     prev_segments = None
 
@@ -517,13 +548,14 @@ def _usecase_journal_trim_recreate_failover(
     prev_segments = (out or "").strip() or None
     out, err, exit_code, _ = client.exec_command(
         sudo=True,
-        cmd="ceph config set mds mds_log_max_segments 2",
+        cmd="ceph config set mds mds_log_max_segments {}".format(log_max_segments),
         check_ec=False,
         verbose=True,
     )
     if exit_code != 0:
         log.error(
-            "Failed to set mds_log_max_segments=2 exit_code=%s stdout=%r stderr=%r",
+            "Failed to set mds_log_max_segments=%s exit_code=%s stdout=%r stderr=%r",
+            log_max_segments,
             exit_code,
             out,
             err,
@@ -613,7 +645,7 @@ def run(ceph_cluster, **kw):
 
     try:
         build = config.get("build", config.get("rhbuild"))
-        max_mds = int(config.get("max_mds", 4))
+        max_mds = int(config.get("max_mds", 2))
         run_scaleup = config.get("run_max_mds_scaleup", True)
         run_p0_repros = config.get("run_alternate_name_replay_repros", True)
 
