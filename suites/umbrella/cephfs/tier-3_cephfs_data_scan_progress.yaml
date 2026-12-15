@@ -183,7 +183,7 @@ tests:
       module: cephfs_recovery.test_data_scan_progress_telemetry.py
       name: data-scan-progress-telemetry
       polarion-id: CEPH-83633205
-      comments: "product bug IBMCEPH-17981."
+      comments: "product bug IBMCEPH-23178."
       config:
         num_files: 4000
         file_size_kb: 64
@@ -197,6 +197,7 @@ tests:
       module: cephfs_recovery.test_data_scan_fault_injection.py
       name: data-scan-fault-injection
       polarion-id: CEPH-83633206
+      comments: "product bug IBMCEPH-23037."
       config:
         num_files: 5000
         file_size_kb: 64
