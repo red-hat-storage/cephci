@@ -29,6 +29,19 @@
 #   TC-SEC-003    | log_security              | Log security (no sensitive data)
 #   TC-KI-*       | defect_* tests            | Known issues validation
 #
+# PR366 backport coverage (pr366_review_test_scenarios.md §2.1, 2026-12):
+#   A3 spec ownership / undelete     | test_agent_spec.py
+#   A5 listener-cred enforcement     | test_agent_spec.py (validation subtests)
+#   A6 pacing formulas + adoption    | test_agent_pacing.py (fan-out gate in
+#                                      the host add/remove cycle)
+#   A7 persistence-skip counters     | test_agent_pacing.py
+#   A9 listener-exit contract        | test_agent_deployment.py
+#                                      (start-limit unit + exit-on-failure)
+#   A10 metadata compression         | test_agent_pacing.py (415/400 negatives)
+#   A12 MTU check default off        | test_agent_hostadd.py
+#   A13 failed-add hygiene           | test_agent_hostadd.py
+#   A14-lite cert-store key cleanup  | test_agent_hostadd.py (host cycle)
+#
 # Additional tests (beyond test plan scope):
 #   config_validation, counter_sync, data_path_isolation,
 #   keyring_runtime_deletion, corrupt_metadata_payload,
@@ -37,9 +50,15 @@
 #   defect_auth_response (disabled: IBMCEPH-16022), defect_silent_listener,
 #   defect_failover_resilience
 #
-# Not automated (need 300+ nodes or active upgrade):
-#   TC-SCALE-001 to 005, TC-UPG-002, TC-UPG-003,
-#   TC-PERF-002, TC-PERF-004, TC-KI-001 to 004
+# Not automated here (need 300+ nodes or an active upgrade):
+#   TC-SCALE-001 to 005 -> covered at scale by
+#     suites/umbrella/scale/agent/tier3-cephadm-agent-scale-{249,414}.yaml
+#     and suites/tentacle/cephadm/tier3-cephadm-agent-scale-regression{,-151}.yaml
+#   TC-UPG-002/003 -> still not automated on this branch; the
+#     scale/cephadm-agent branch carries the upgrade-then-expand suite
+#     (tier3-cephadm-agent-scale-upgrade-591.yaml) whose TC-U4b gates
+#     N/N agents post-upgrade
+#   TC-PERF-002, TC-PERF-004, TC-KI-001 to 004 -> still not automated
 #
 # Cluster Configuration:
 #   conf/tentacle/cephadm/1admin-4node-1client-cluster.yaml
@@ -410,6 +429,11 @@ tests:
 
   # Disabled: IBMCEPH-16022 — MGR returns HTTP 200 on auth failure,
   # agent cannot detect keyring rejection. Re-enable once bug is fixed.
+  # Verified still unfixed on release-10.umbrella (2026-12-15): the /data
+  # handler catches the wrong-keyring error and returns it as
+  # 'Bad metadata: Got wrong keyring...' inside a 200 response
+  # (mgr/cephadm/agent.py check_request_fields), and the agent only logs
+  # the reply text (cephadm.py run loop, 'Received mgr response').
   # - test:
   #     name: Agent Auth Response Code Test
   #     desc: Verify agent detects auth rejection from mgr (HTTP 200 on bad keyring)
@@ -433,3 +457,78 @@ tests:
       config:
         tests: defect_failover_resilience
       # TC-KI (additional): Missed config push during failover defect
+
+  # --- PR366 backport functional coverage -------------------------------
+  # (pr366_review_test_scenarios.md §2.1; implemented 2026-12)
+
+  - test:
+      name: Agent Spec Ownership Test
+      desc: >
+        use_agent owns the agent service: apply refused while off (with
+        hint), custom spec replaced by canonical + WARNING, unchanged
+        spec is a no-op, rm refused while on, re-enable cancels pending
+        removal; AgentSpec ssl/certificate_source defaults + validation.
+      module: cephadm_agent.test_agent_spec.py
+      config:
+        tests:
+          - spec_defaults_when_unset
+          - spec_normalization
+          - spec_validation_ssl_false
+          - spec_validation_cert_source
+          - spec_remove_refused
+          - spec_apply_refused
+          - spec_undelete_cancellation
+      # PR366 A3: spec ownership / undelete; A5: listener-cred enforcement
+
+  - test:
+      name: Agent Pacing And Stats Test
+      desc: >
+        `ceph orch agent show-config` matches the auto-pacing formulas
+        for N hosts and agents adopt refresh_period/jitter/report_timeout
+        into agent.json; persistence-skip counters advance on unchanged
+        report cycles; metadata compression on/off with 415/400 negatives.
+      module: cephadm_agent.test_agent_pacing.py
+      config:
+        tests:
+          - pacing_show_config
+          - persistence_skip
+          - compression_toggle
+      # PR366 A6: pacing formulas + no-redeploy-on-host-count (fan-out half
+      # in the host add/remove cycle below); A7: persistence skip; A10: compression
+
+  - test:
+      name: Agent Listener Exit Contract Test
+      desc: >
+        The agent exits when its listener can't start; the systemd unit
+        (StartLimitInterval=30min, StartLimitBurst=5) reaches FAILED
+        after the crash loop; reconfig + reset-failed recovers.
+      module: cephadm_agent.test_agent_deployment.py
+      config:
+        tests: listener_exit_contract
+      # PR366 A9 delta: exit-on-listener-failure + start-limit contract
+
+  - test:
+      name: Agent Host Add Hygiene Test
+      desc: >
+        check_mtu_on_host_add defaults to false; a failed host add
+        (unreachable addr, or existing host with a new addr) leaves no
+        inventory / offline_hosts residue and health stays clean.
+      module: cephadm_agent.test_agent_hostadd.py
+      config:
+        tests:
+          - mtu_check_default
+          - failed_add_hygiene
+      # PR366 A12: MTU default off; A13: failed-add hygiene (#71978)
+
+  - test:
+      name: Agent Host Add/Remove Cycle Test
+      desc: >
+        Adds the client node as a ceph host with the MTU check enabled
+        and removes it again: agents N/N incl. the new host, no
+        config-push fan-out to existing agents on the host-count change,
+        and the per-host agent/cert config-key entries cleaned on
+        removal. Mutates the host inventory — keep last.
+      module: cephadm_agent.test_agent_hostadd.py
+      config:
+        tests: host_add_remove_cycle
+      # PR366 A6 fan-out half + A14-lite (per-target cert-store cleanup)
