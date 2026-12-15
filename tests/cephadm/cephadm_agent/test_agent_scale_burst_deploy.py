@@ -19,7 +19,9 @@ from typing import Any, Dict, Optional
 from cephadm_agent.helpers import log
 from cephadm_agent.utils.scale_burst_ops import (
     TimingRecord,
+    assert_agent_versions_known,
     build_burst_host_spec,
+    check_somaxconn_preflight,
     mon_quorum_names,
     nodes_with_role,
     online_hostnames,
@@ -78,6 +80,9 @@ def execute_tc_b1(ceph_cluster, installer, scale, timings, monitor, orch, agent_
     log.info("=== TC-B1: single-burst deployment (use_agent={0}) ===".format(use_agent))
     if use_agent:
         ensure_use_agent(installer)
+        # listener pre-flight before the fleet comes up: the agent endpoint's
+        # cheroot backlog (512) is kernel-capped by somaxconn (PR366 §6.3)
+        check_somaxconn_preflight(ceph_cluster, installer, scale)
 
     expected_hosts = int(scale["expected_hosts"])
     expected_osds = int(scale["expected_osds"])
@@ -205,6 +210,10 @@ def execute_tc_b1(ceph_cluster, installer, scale, timings, monitor, orch, agent_
     timings.append(mgr_svc)
     mgr_rec.finish(t_mgr, mgr_hosts=mgr_hosts)
     timings.append(mgr_rec)
+    if use_agent:
+        # re-check on whichever mgr is active now that the per-zone pairs
+        # are up (the bootstrap check above saw only the initial mgr)
+        check_somaxconn_preflight(ceph_cluster, installer, scale)
 
     # ---- 3. OSDs (all available devices on osd-labelled hosts) --------
     osd_rec = TimingRecord(name="tcB1_osd_deploy", started_at=utc_now())
@@ -265,6 +274,12 @@ def execute_tc_b1(ceph_cluster, installer, scale, timings, monitor, orch, agent_
     if problems:
         raise AssertionError("TC-B1 deployment incomplete: {0}".format(problems))
 
+    # B8 gate (Run-5 `<unknown>` regression): every running agent must show
+    # a real version in orch ps
+    version_summary = None
+    if use_agent:
+        version_summary = assert_agent_versions_known(installer, orch, label="TC-B1")
+
     log.info(
         "PASS TC-B1: hosts={0} agents={1} osds={2} mons={3} "
         "burst={4}s mon={5}s mgr={6}s osd={7}s".format(
@@ -283,6 +298,7 @@ def execute_tc_b1(ceph_cluster, installer, scale, timings, monitor, orch, agent_
         "agents": len(agents),
         "osds": osds,
         "mons": len(quorum),
+        "agent_versions": version_summary,
         "burst_host_apply_sec": burst_rec.seconds,
         "mon_deploy_sec": mon_rec.seconds,
         "mgr_deploy_sec": mgr_rec.seconds,

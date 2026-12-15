@@ -1,13 +1,18 @@
 """
-TC-U4 — Enable the cephadm agent (upgrade-path suite), pre/post upgrade.
+TC-U4 / TC-U4b — Enable the cephadm agent (upgrade-path suite), pre/post upgrade.
 
 Used twice around the upgrade in the staged (upgrade-path) suite:
 
   * pre-upgrade  (agent_required: false) — best effort: the 9.2 baseline
     build may not know mgr/cephadm/use_agent; the case logs which path it
-    took instead of failing, so the upgrade always proceeds
+    took instead of failing, so the upgrade always proceeds. When the
+    baseline does bring agents up, the current cert_store state is written
+    to the installer as the pre-upgrade snapshot that TC-U4d gates the
+    legacy→per-target migration (PR366 A15) against.
   * post-upgrade (agent_required: true)  — the umbrella mgr must accept
-    the option and N/N agents must come up; agent-stats snapshot recorded
+    the option and N/N agents must come up; agent-stats snapshot recorded;
+    listener pre-flight (somaxconn) asserted; every running agent must
+    report a real version in orch ps (B8, the Run-5 `<unknown>` regression).
 
 Records `ceph versions` either way so the pre/post upgrade trains are
 visible in the timing artifacts.
@@ -20,11 +25,14 @@ import time
 from cephadm_agent.helpers import log
 from cephadm_agent.utils.scale_burst_ops import (
     TimingRecord,
+    assert_agent_versions_known,
+    check_somaxconn_preflight,
     run_burst_case,
     running_agent_hostnames,
     utc_now,
     wait_for_agents_running,
 )
+from cephadm_agent.utils.scale_cert_store import write_cert_store_snapshot
 from cephadm_agent.utils.scale_helpers import ensure_use_agent
 
 
@@ -63,6 +71,16 @@ def execute_enable_agent(
 
     agents = set()
     if enabled:
+        # listener pre-flight: gate on the target build, warn on the baseline
+        try:
+            check_somaxconn_preflight(ceph_cluster, installer, scale)
+        except AssertionError as exc:
+            if required:
+                raise
+            log.warning(
+                "somaxconn pre-flight failed on the baseline build "
+                "(gated post-upgrade): {0}".format(exc)
+            )
         try:
             a_run = wait_for_agents_running(
                 installer, expected_hosts, timeout=scale["agent_timeout"]
@@ -77,6 +95,22 @@ def execute_enable_agent(
                 "when the baseline lacks the agent): {0}".format(exc)
             )
             agents = running_agent_hostnames(installer)
+
+    # B8 gate (Run-5 `<unknown>` orch ps regression): every running agent
+    # must report a real version — gate the target build, warn on the baseline
+    version_summary = None
+    if enabled and agents:
+        try:
+            version_summary = assert_agent_versions_known(
+                installer, orch, label="TC-U4b" if required else "TC-U4"
+            )
+        except AssertionError as exc:
+            if required:
+                raise
+            log.warning(
+                "agent version gate failed on the baseline build (gated "
+                "post-upgrade): {0}".format(exc)
+            )
 
     rec.finish(
         t0,
@@ -102,6 +136,18 @@ def execute_enable_agent(
         except Exception as exc:
             log.warning("agent-stats snapshot after enable failed: {0}".format(exc))
 
+    # Pre-upgrade only: persist the cert_store state for TC-U4d's A15
+    # migration gate. Always write the file (even empty) so TC-U4d can tell
+    # "no pre-upgrade agent state" apart from "snapshot missing".
+    if not required:
+        try:
+            write_cert_store_snapshot(installer, orch)
+        except Exception as exc:
+            log.warning(
+                "cert_store pre-upgrade snapshot failed (TC-U4d will treat "
+                "the migration path as N/A): {0}".format(exc)
+            )
+
     log.info(
         "PASS TC-U4: use_agent={0} agents={1}/{2} (required={3})".format(
             enabled, len(agents), expected_hosts, required
@@ -112,6 +158,7 @@ def execute_enable_agent(
         "agents": len(agents),
         "expected_hosts": expected_hosts,
         "agent_required": required,
+        "agent_versions": version_summary,
     }
 
 
