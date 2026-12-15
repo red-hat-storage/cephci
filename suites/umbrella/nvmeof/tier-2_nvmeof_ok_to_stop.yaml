@@ -176,17 +176,15 @@ tests:
       module: test_ceph_nvmeof_ok_to_stop.py
       name: ok-to-stop max_down=0 backdoor (TC-04)
 
-  # Disabled pending investigation of redeploy wait after disable-if-ok
-  # (GW stays ADMIN_DISABLED; wait currently expects AVAILABLE+ENABLED).
-  # - test:
-  #     abort-on-fail: false
-  #     config:
-  #       <<: *ok_to_stop_base
-  #       test_case: TC-05
-  #     desc: TC-05 IBMCEPH-22816 non-AVAILABLE GW is always ok-to-stop + redeploy
-  #     destroy-cluster: false
-  #     module: test_ceph_nvmeof_ok_to_stop.py
-  #     name: ok-to-stop non-AVAILABLE GW (TC-05)
+  - test:
+      abort-on-fail: false
+      config:
+        <<: *ok_to_stop_base
+        test_case: TC-05
+      desc: TC-05 IBMCEPH-22816 non-AVAILABLE GW is always ok-to-stop + redeploy
+      destroy-cluster: false
+      module: test_ceph_nvmeof_ok_to_stop.py
+      name: ok-to-stop non-AVAILABLE GW (TC-05)
 
   - test:
       abort-on-fail: false

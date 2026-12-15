@@ -376,8 +376,9 @@ def wait_gw_redeployed(
     Pass when:
       - gateway_initialization_over is True
       - initialization_over_time advanced vs pre (when available), OR orch started advanced
-      - nvme-gw show Availability == AVAILABLE
-      - admin ENABLED unless expect_admin_enabled is False
+      - if expect_admin_enabled: nvme-gw show Availability == AVAILABLE and admin ENABLED
+      - if not expect_admin_enabled: admin DISABLED (Availability may stay CREATED /
+        UNAVAILABLE until an explicit enable; do not require AVAILABLE)
     """
     hostname = getattr(gw, "hostname", None) or gw.node.hostname
     deadline = time.time() + timeout
@@ -429,11 +430,14 @@ def wait_gw_redeployed(
                             st = gst
                             break
                 if st:
-                    show_ok = st.get("Availability") == "AVAILABLE"
                     admin = (st.get("admin_state") or "").upper()
                     if expect_admin_enabled:
+                        show_ok = st.get("Availability") == "AVAILABLE"
                         admin_ok = admin == "ENABLED"
                     else:
+                        # Admin-disabled GWs commonly remain CREATED/UNAVAILABLE
+                        # after redeploy until explicitly enabled (IBMCEPH-22816).
+                        show_ok = True
                         admin_ok = admin == "DISABLED"
             except Exception as exc:
                 LOG.debug("show check during wait_gw_redeployed: %s", exc)

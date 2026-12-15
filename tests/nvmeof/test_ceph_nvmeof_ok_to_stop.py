@@ -80,6 +80,11 @@ def _setup_service(ceph_cluster, config, rbd_obj):
             nvme_service.wait_for_gateways_ready(timeout=ready_timeout)
         except Exception as exc:
             LOG.warning("wait_for_gateways_ready: %s (continuing)", exc)
+    else:
+        # Reuse an already-deployed service (avoids orch deploy wait on stale
+        # host/daemon events while still binding gateway objects).
+        LOG.info("Skipping NVMe deploy (install=false); initializing gateways")
+        nvme_service.init_gateways()
 
     config["nvme_service"] = nvme_service
     if config.get("subsystems"):
@@ -390,7 +395,14 @@ def tc_04_max_down_zero_backdoor(ceph_cluster, config, rbd_obj):
 
 
 def tc_05_non_available_always_ok(ceph_cluster, config, rbd_obj):
-    """TC-05 / IBMCEPH-22816: non-AVAILABLE GW is always ok-to-stop."""
+    """TC-05 / IBMCEPH-22816: non-AVAILABLE GW is always ok-to-stop.
+
+    Manual contract (ceph#73824):
+      - UNAVAILABLE (or other non-AVAILABLE) named GW is ok-to-stop
+      - disable-if-ok=true admin-disables it
+      - redeploy/start does not auto-enable; Availability may stay CREATED
+        until an explicit ``nvme-gw enable``
+    """
     nvme_service, orch, nvme_gw, pool, group = _setup_service(
         ceph_cluster, config, rbd_obj
     )
@@ -417,6 +429,10 @@ def tc_05_non_available_always_ok(ceph_cluster, config, rbd_obj):
         assert_ok_to_stop(
             nvme_gw, pool, group, gw_id=gw_id, disable_if_ok=True, expect_success=True
         )
+        wait_gw_availability(
+            nvme_gw, pool, group, gw_id, admin_state="DISABLED", timeout=120
+        )
+
         schedule_redeploy_daemon(orch, gw.daemon_name)
         wait_gw_redeployed(
             gw,
@@ -426,7 +442,26 @@ def tc_05_non_available_always_ok(ceph_cluster, config, rbd_obj):
             group=group,
             orch=orch,
             timeout=int(config.get("gw_ready_timeout", DEFAULT_GW_READY_TIMEOUT)),
-            expect_admin_enabled=True,
+            expect_admin_enabled=False,
+        )
+
+        show = parse_nvme_gw_show(nvme_gw, pool, group)
+        st = show["gateways"].get(gw_id) or {}
+        if (st.get("admin_state") or "").upper() != "DISABLED":
+            report.hard_fail(
+                f"IBMCEPH-22816 path re-enabled GW after redeploy unexpectedly: {st}"
+            )
+
+        # Recover to serving state: enable is required after disable-if-ok.
+        nvme_gw.enable(gw_id, pool, group)
+        wait_gw_availability(
+            nvme_gw,
+            pool,
+            group,
+            gw_id,
+            availability="AVAILABLE",
+            admin_state="ENABLED",
+            timeout=int(config.get("gw_ready_timeout", DEFAULT_GW_READY_TIMEOUT)),
         )
         assert_no_io_disruption(orch, namespaces)
         report.finalize(initiator_nodes=[c.node for c in clients])
