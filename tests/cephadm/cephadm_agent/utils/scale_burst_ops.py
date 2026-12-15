@@ -1,5 +1,5 @@
 """
-Shared ops for the cephadm-agent single-burst scale suites (249/414 nodes).
+Shared ops for the cephadm-agent single-burst scale suites (249/591 nodes).
 
 Suite layout (see suites/<release>/scale/agent/tier3-cephadm-agent-scale-*.yaml
 and conf/<release>/scale/agent/<N>-node-agent-scale.yaml):
@@ -45,6 +45,7 @@ from cephadm_agent.utils.collate_scale_timings import (
 from cephadm_agent.utils.scale_helpers import (
     BackgroundMonitor,
     TimingRecord,
+    get_active_mgr_hostname,
     online_hostnames,
     osd_up_count,
     running_agent_hostnames,
@@ -342,6 +343,18 @@ def merge_burst_cfg(config: Dict[str, Any]) -> Dict[str, Any]:
         # `ceph cephadm agent-stats` gates (deltas over the case; 0 = report only)
         "agent_stats_max_bad_metadata": 0,
         "agent_stats_max_handler_errors": 0,
+        # listener pre-flight: net.core.somaxconn on the active mgr host
+        # must be >= min_somaxconn (the agent endpoint's cheroot backlog is
+        # 512, kernel-capped by somaxconn; the 128 default silently halves
+        # it). 0 disables the check.
+        "min_somaxconn": 512,
+        "fail_on_low_somaxconn": True,
+        # fleet agent restart storm (TC-B6 / TC-E2b)
+        "restart_storm_percent": 10.0,  # share of the running fleet
+        "restart_storm_min_hosts": 5,  # floor for tiny fleets
+        "restart_storm_max_hosts": 0,  # 0 = no cap
+        "restart_storm_batch": 32,  # parallel systemctl restarts
+        "restart_storm_converge_timeout": 1800,
         # fill + steady IO
         "fill_target_raw_percent": 20.0,  # 10% stored ~ 20% raw at EC 2+2
         "fill_timeout": 86400,
@@ -420,9 +433,19 @@ def clients(ceph_cluster) -> List:
     return sorted(ceph_cluster.get_nodes(role="client"), key=lambda n: n.hostname)
 
 
+#: conf roles that mark a node as a ceph cluster host (everything else —
+#: bare ``client``/``haproxy`` VMs — is never added to ceph orch)
+CLUSTER_ROLES = {"_admin", "installer", "mon", "mgr", "osd", "mds", "nfs", "rgw"}
+
+
 def cluster_nodes(ceph_cluster) -> List:
-    """All non-client nodes (bootstrap host included)."""
-    return [n for n in ceph_cluster.get_nodes() if set(node_roles(n)) != {"client"}]
+    """All nodes that belong to the ceph cluster (bootstrap host included).
+
+    Pure client and haproxy VMs carry no cluster role, so they are excluded
+    (adding them to orch, or counting them against expected_hosts, would
+    hang the deploy waits).
+    """
+    return [n for n in ceph_cluster.get_nodes() if set(node_roles(n)) & CLUSTER_ROLES]
 
 
 def host_labels_for(node) -> List[str]:
@@ -454,15 +477,22 @@ def build_burst_host_spec(nodes: List) -> str:
     return "\n".join(lines) + "\n"
 
 
-def retarget_sample_hosts(ceph_cluster, installer, scale: Dict[str, Any]) -> List[str]:
+def retarget_sample_hosts(
+    ceph_cluster, installer, scale: Dict[str, Any], limit: Optional[int] = None
+) -> List[str]:
     """
     Zone-spread sample of running agent hostnames for retarget checks.
 
-    At 249/414 hosts checking every agent.json is slow; the default sample
+    At 249/591 hosts checking every agent.json is slow; the default sample
     spreads retarget_sample_limit across the conf's zones (0 = all agents).
+    ``limit`` overrides the config knob (TC-B6 uses it for the restart-storm
+    sample size).
     """
     agents = sorted(running_agent_hostnames(installer))
-    limit = int(scale.get("retarget_sample_limit") or 0)
+    if limit is None:
+        limit = int(scale.get("retarget_sample_limit") or 0)
+    else:
+        limit = int(limit)
     zones = scale["zones"]
     if limit <= 0 or limit >= len(agents):
         return agents
@@ -762,6 +792,174 @@ class AgentStatsSampler:
                     )
                     warned = True
             self._stop.wait(self.interval)
+
+
+# ---------------------------------------------------------------------------
+# agent version gate (B8 — the Run-5 `<unknown>` orch ps regression)
+# ---------------------------------------------------------------------------
+
+#: orch ps daemon "version" values that mean "not a real version"
+UNKNOWN_VERSION_TOKENS = ("", "<unknown>", "unknown", "none", "null", "-")
+
+
+def agent_version_known(version: Any) -> bool:
+    """True when an orch ps daemon version string is a real version."""
+    v = str(version or "").strip().lower()
+    return bool(v) and v not in UNKNOWN_VERSION_TOKENS and any(c.isdigit() for c in v)
+
+
+def agent_version_report(installer, orch: OrchestrationTimer) -> Dict[str, Any]:
+    """Running-agent version census from one `ceph orch ps --daemon-type agent`."""
+    out, _ = orch.timed_orch(
+        "ceph orch ps --daemon-type agent -f json",
+        name="orch_ps_agent_version",
+        timeout=600,
+    )
+    daemons = json.loads(out) if out.strip() else []
+    running = [d for d in daemons if d.get("status_desc") == "running"]
+    unknown = [
+        {"hostname": d.get("hostname"), "version": d.get("version")}
+        for d in running
+        if not agent_version_known(d.get("version"))
+    ]
+    return {"running": len(running), "unknown_versions": unknown}
+
+
+def assert_agent_versions_known(
+    installer,
+    orch: OrchestrationTimer,
+    *,
+    attempts: int = 3,
+    interval: float = 30.0,
+    label: str = "",
+) -> Dict[str, Any]:
+    """
+    Gate B8 (PR366 §2.2, open Run-5 regression): every running agent must
+    show a real version in `ceph orch ps --daemon-type agent` — not
+    `<unknown>`/empty (the daemon-store batch-deploy path is the suspect).
+
+    Retries: the version populates from the deployer shortly after the
+    daemon comes up, so a fresh deploy may briefly report `<unknown>`.
+    """
+    prefix = "[{0}] ".format(label) if label else ""
+    last: Dict[str, Any] = {"running": 0, "unknown_versions": []}
+    for attempt in range(1, attempts + 1):
+        last = agent_version_report(installer, orch)
+        if not last["unknown_versions"]:
+            log.info(
+                "{0}agent version gate: all {1} running agent(s) report a "
+                "real version".format(prefix, last["running"])
+            )
+            return last
+        log.warning(
+            "{0}agent version gate: {1} running agent(s) show an unknown/"
+            "empty version (attempt {2}/{3}): {4}".format(
+                prefix,
+                len(last["unknown_versions"]),
+                attempt,
+                attempts,
+                last["unknown_versions"][:10],
+            )
+        )
+        if attempt < attempts:
+            time.sleep(interval)
+    raise AssertionError(
+        "{0}ceph orch ps --daemon-type agent still shows {1} running agent(s) "
+        "with version `<unknown>`/empty after {2} attempt(s) — the open Run-5 "
+        "regression (agent version unknown in orch ps). Offenders: {3}".format(
+            prefix,
+            len(last["unknown_versions"]),
+            attempts,
+            last["unknown_versions"][:20],
+        )
+    )
+
+
+# ---------------------------------------------------------------------------
+# listener pre-flight: net.core.somaxconn on the active mgr host
+# ---------------------------------------------------------------------------
+
+
+def restart_storm_sample_size(scale: Dict[str, Any], fleet: int) -> int:
+    """
+    Restart-storm host count from the percent/min/max knobs (pure).
+
+    ``restart_storm_percent`` of the fleet (0 disables the percent basis),
+    floored at ``restart_storm_min_hosts``, capped at
+    ``restart_storm_max_hosts`` (0 = no cap) and at the fleet itself.
+    """
+    if fleet <= 0:
+        return 0
+    pct = float(scale.get("restart_storm_percent") or 0)
+    count = int(fleet * pct / 100.0) if pct > 0 else 0
+    count = max(count, int(scale.get("restart_storm_min_hosts") or 0))
+    cap = int(scale.get("restart_storm_max_hosts") or 0)
+    if cap > 0:
+        count = min(count, cap)
+    return min(count, fleet)
+
+
+def check_somaxconn_preflight(
+    ceph_cluster, installer, scale: Dict[str, Any]
+) -> Dict[str, Any]:
+    """
+    Assert the active mgr host's net.core.somaxconn backs the agent listener.
+
+    The agent endpoint's cheroot request_queue_size is 512, but the kernel
+    caps the listen backlog at net.core.somaxconn — a stock 128 silently
+    shrinks it to 128, and at fleet scale the synchronized bursts (ack
+    fan-out, post-upgrade restarts) overflow the accept queue (PR366 §6.3).
+    Gate or warn per ``fail_on_low_somaxconn``; ``min_somaxconn: 0``
+    disables.
+    """
+    minimum = int(scale.get("min_somaxconn") or 0)
+    if minimum <= 0:
+        return {"checked": False, "reason": "min_somaxconn=0"}
+    hostname = get_active_mgr_hostname(installer)
+    if not hostname:
+        raise AssertionError(
+            "somaxconn pre-flight: could not resolve the active mgr host"
+        )
+    node = get_node_for_host(ceph_cluster, hostname)
+    if node is None:
+        raise AssertionError(
+            "somaxconn pre-flight: no conf node matches active mgr host "
+            "{0}".format(hostname)
+        )
+    out, _ = node.exec_command(
+        sudo=True, cmd="sysctl -n net.core.somaxconn", check_ec=False
+    )
+    try:
+        value = int((out or "").strip().splitlines()[0])
+    except (IndexError, ValueError):
+        raise AssertionError(
+            "somaxconn pre-flight: could not read net.core.somaxconn on "
+            "active mgr host {0} (output={1!r})".format(hostname, out)
+        )
+    info: Dict[str, Any] = {
+        "checked": True,
+        "active_mgr_host": hostname,
+        "somaxconn": value,
+        "min_somaxconn": minimum,
+    }
+    if value < minimum:
+        msg = (
+            "net.core.somaxconn={0} on active mgr host {1} is below the agent "
+            "listener backlog: cheroot's request_queue_size=512 is "
+            "kernel-capped to {0}, so synchronized fleet bursts (ack fan-out, "
+            "post-upgrade restarts) overflow the accept queue at scale. Fix "
+            "with `sysctl -w net.core.somaxconn=512` (persisted via "
+            "/etc/sysctl.d/) on the mgr hosts.".format(value, hostname)
+        )
+        if scale.get("fail_on_low_somaxconn", True):
+            raise AssertionError(msg)
+        log.warning(msg)
+    else:
+        log.info(
+            "somaxconn pre-flight: active mgr host {0} has somaxconn={1} "
+            "(>= {2})".format(hostname, value, minimum)
+        )
+    return info
 
 
 # ---------------------------------------------------------------------------
@@ -1079,6 +1277,9 @@ def allocate_clients(ceph_cluster, scale: Dict[str, Any]) -> List[Dict[str, Any]
     RGW transport, the second half NFS. NFS clients are round-robin assigned
     to the NFS clusters of their zone (falling back to all clusters when the
     zone hosts none). Deterministic on the conf alone.
+
+    nfs_clusters == 0 (RGW-only layout): every client runs the rgw
+    transport — there is no zone_nfs_clusters list to round-robin over.
     """
     zones = scale["zones"]
     nfs_count = int(scale["nfs_clusters"])
@@ -1089,6 +1290,11 @@ def allocate_clients(ceph_cluster, scale: Dict[str, Any]) -> List[Dict[str, Any]
     assignments: List[Dict[str, Any]] = []
     for zone in sorted(by_zone):
         nodes = by_zone[zone]
+        if nfs_count <= 0:
+            assignments.extend(
+                {"node": node, "transport": "rgw", "zone": zone} for node in nodes
+            )
+            continue
         half = len(nodes) // 2
         zone_nfs_clusters = [
             i for i in range(nfs_count) if nfs_cluster_zone(scale, i) == zone
@@ -1117,7 +1323,16 @@ def allocate_clients(ceph_cluster, scale: Dict[str, Any]) -> List[Dict[str, Any]
 def rgw_endpoint_for_zone(
     ceph_cluster, installer, orch: OrchestrationTimer, zone: str, scale: Dict[str, Any]
 ) -> Optional[str]:
-    """An http://ip:port endpoint of a running rgw daemon in the zone."""
+    """An http://ip:port S3 endpoint for the zone's clients.
+
+    When the cluster conf carries haproxy nodes (role ``haproxy``), the
+    zone's haproxy VM fronts its rgw daemons, so clients point at the
+    load balancer; without haproxy nodes this falls back to a single
+    running rgw daemon in the zone (previous behavior).
+    """
+    for node in nodes_with_role(ceph_cluster, "haproxy"):
+        if (zone_of(node) or "") == zone:
+            return "http://{0}:{1}".format(node.ip_address, scale["rgw_port"])
     daemons = running_daemons(installer, "rgw", orch)
 
     def _zone_of_daemon(daemon):
@@ -1130,6 +1345,136 @@ def rgw_endpoint_for_zone(
         if node is not None:
             return "http://{0}:{1}".format(node.ip_address, scale["rgw_port"])
     return None
+
+
+def haproxy_cfg(backends: List[str], port: int) -> str:
+    """haproxy.cfg fronting the zone's rgw daemons (round-robin backend)."""
+    servers = "".join(
+        "  server rgw{0} {1}:{2} check inter 2s fall 3 rise 2\n".format(
+            i, backend, port
+        )
+        for i, backend in enumerate(backends)
+    )
+    return (
+        "global\n"
+        "    maxconn 20000\n"
+        "defaults\n"
+        "    mode http\n"
+        "    timeout connect 5s\n"
+        "    timeout client 60s\n"
+        "    timeout server 60s\n"
+        "frontend rgw_front\n"
+        "    bind *:{0}\n"
+        "    default_backend rgw_back\n"
+        "backend rgw_back\n"
+        "    balance roundrobin\n"
+        "{1}"
+    ).format(port, servers)
+
+
+def deploy_haproxy(
+    ceph_cluster, installer, scale: Dict[str, Any], timings: List, orch
+) -> List[Dict[str, Any]]:
+    """Plain haproxy per zone (role ``haproxy`` nodes), fronting that zone's
+    rgw daemons on the rgw port; TCP serving-gated before TC-B3 uses it.
+
+    Deliberately NOT cephadm's ingress service: its keepalived VIP relies on
+    VRRP/gARP, which does not work between IBM VPC instances. Clients point
+    at the haproxy node directly (see rgw_endpoint_for_zone). Returns []
+    when the conf carries no haproxy nodes (direct-daemon endpoints).
+
+    Idempotent and re-runnable: TC-E3 (rgw expansion) calls it again so the
+    backends pick up the newly added rgw daemons.
+    """
+    lb_nodes = nodes_with_role(ceph_cluster, "haproxy")
+    if not lb_nodes:
+        return []
+    port = int(scale["rgw_port"])
+    rgw_by_zone: Dict[str, List[str]] = {}
+    for daemon in running_daemons(installer, "rgw", orch):
+        node = get_node_for_host(ceph_cluster, daemon.get("hostname", ""))
+        if node is not None:
+            rgw_by_zone.setdefault(zone_of(node) or "", []).append(node.ip_address)
+
+    deployed = []
+    rec = TimingRecord(name="tc_haproxy_deploy", started_at=utc_now())
+    t0 = time.time()
+    for lb in sorted(lb_nodes, key=lambda n: n.hostname):
+        zone = zone_of(lb) or ""
+        backends = rgw_by_zone.get(zone) or sorted(
+            ip for ips in rgw_by_zone.values() for ip in ips
+        )
+        if not backends:
+            raise AssertionError(
+                "no running rgw daemons to front for haproxy {0} (zone {1})".format(
+                    lb.hostname, zone
+                )
+            )
+        lb.exec_command(
+            sudo=True,
+            cmd="dnf install -y haproxy >/dev/null 2>&1 || true",
+            timeout=900,
+            check_ec=False,
+        )
+        write_remote_file(lb, "/etc/haproxy/haproxy.cfg", haproxy_cfg(backends, port))
+        lb.exec_command(
+            sudo=True,
+            cmd="systemctl restart haproxy && systemctl enable haproxy",
+            timeout=300,
+        )
+        deployed.append(
+            {
+                "host": lb.hostname,
+                "zone": zone,
+                "endpoint": "http://{0}:{1}".format(lb.ip_address, port),
+                "backends": backends,
+            }
+        )
+    rec.finish(t0, balancers=len(deployed))
+
+    # gate: every frontend must accept connections before TC-B3 points
+    # clients at it (same TCP-probe helper the NFS serving gate uses).
+    gate_rec = TimingRecord(name="tc_haproxy_serving_gate", started_at=utc_now())
+    t_gate = time.time()
+    probes = [(lb, "127.0.0.1", port) for lb in lb_nodes]
+    elapsed = wait_for_nfs_serving(
+        probes, timeout=int(scale["service_timeout"]), poll=15
+    )
+    gate_rec.finish(t_gate, elapsed_sec=round(elapsed, 1), balancers=len(probes))
+    timings.append(rec)
+    timings.append(gate_rec)
+    return deployed
+
+
+def staged_initial_nodes(ceph_cluster, scale: Dict[str, Any]) -> List:
+    """Initial-deploy subset for the staged (upgrade-path) suites.
+
+    Every mon/mgr node plus, per zone, the first ``initial_osd_hosts_per_zone``
+    osd nodes and ``initial_rgw_hosts_per_zone`` rgw nodes in conf order.
+    Returns all cluster nodes when the knobs are absent (full single burst).
+    """
+    n_osd = scale.get("initial_osd_hosts_per_zone")
+    n_rgw = scale.get("initial_rgw_hosts_per_zone")
+    if n_osd is None and n_rgw is None:
+        return cluster_nodes(ceph_cluster)
+
+    selected: List = [
+        n for n in cluster_nodes(ceph_cluster) if set(node_roles(n)) & {"mon", "mgr"}
+    ]
+    osd_taken: Dict[str, int] = {}
+    rgw_taken: Dict[str, int] = {}
+    for node in cluster_nodes(ceph_cluster):
+        roles = set(node_roles(node))
+        zone = zone_of(node) or "zone-?"
+        if "osd" in roles and "mon" not in roles and "mgr" not in roles:
+            if n_osd is None or osd_taken.get(zone, 0) < int(n_osd):
+                osd_taken[zone] = osd_taken.get(zone, 0) + 1
+                selected.append(node)
+        elif "rgw" in roles:
+            if n_rgw is None or rgw_taken.get(zone, 0) < int(n_rgw):
+                rgw_taken[zone] = rgw_taken.get(zone, 0) + 1
+                selected.append(node)
+    return selected
 
 
 def nfs_mount_for_cluster(
@@ -1412,8 +1757,13 @@ __all__ = [
     "TimingRecord",
     "OrchestrationTimer",
     "summarize_agent_stats",
+    "agent_version_known",
+    "agent_version_report",
     "allocate_clients",
+    "assert_agent_versions_known",
     "build_burst_host_spec",
+    "check_somaxconn_preflight",
+    "restart_storm_sample_size",
     "clients",
     "cluster_nodes",
     "host_labels_for",

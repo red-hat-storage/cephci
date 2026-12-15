@@ -21,6 +21,10 @@
 #        running, zone-spread retarget sample, AGENT_DOWN clears) plus
 #        timed `cephadm check-host` on the new active mgr host + one osd
 #        host per zone.
+# TC-B6  Fleet agent restart storm: `systemctl restart` the agent on ~10%
+#        of the fleet (zone-spread) under the IO; gates: N/N agents
+#        running again, AGENT_DOWN clears, storm sample still targeted at
+#        the active mgr, orch ps agent versions known (B8).
 # TC-B4  Steady soak under that IO with the mgr-RSS monitor thread and the
 #        orchestration-op timing thread; final gates (no AGENT_DOWN, MDS
 #        18+18, read-ratio within tolerance), stop IO, report.
@@ -143,6 +147,17 @@ tests:
           pyspy_record_duration: 60
           agent_stats_max_bad_metadata: 0    # 0 = report only
           agent_stats_max_handler_errors: 0  # 0 = report only
+          # listener pre-flight (TC-B1): net.core.somaxconn on the active
+          # mgr host must back the cheroot backlog (512) — a stock 128
+          # silently caps the accept queue at fleet scale
+          min_somaxconn: 512
+          fail_on_low_somaxconn: true
+          # TC-B6 fleet agent restart storm
+          restart_storm_percent: 10.0   # ~10% of the running fleet
+          restart_storm_min_hosts: 5
+          restart_storm_max_hosts: 0    # 0 = no cap
+          restart_storm_batch: 32       # parallel systemctl restarts
+          restart_storm_converge_timeout: 1800
           # fill + steady IO
           fill_target_raw_percent: 20.0  # ~10% stored at EC 2+2
           fill_timeout: 86400
@@ -206,6 +221,20 @@ tests:
         active mgr host + one osd host per zone.
       module: cephadm_agent.test_agent_scale_burst_mgr_failover.py
       abort-on-fail: true
+      destroy-cluster: false
+      config:
+        scale: *agent_burst_scale_249
+
+  - test:
+      name: Cephadm agent burst scale TC-B6 fleet agent restart storm
+      desc: >
+        TC-B6: restart the agent systemd service on ~10% of the running
+        fleet (zone-spread, restart_storm_percent) while the clients run
+        70/30 IO. Gates: N/N agents running again, CEPHADM_AGENT_DOWN
+        clears, every restarted agent still targets the active mgr, orch
+        ps agent versions known. agent-stats first/last deltas over the
+        case are reported (retarget/ack-fanout evidence).
+      module: cephadm_agent.test_agent_scale_burst_restart_storm.py
       destroy-cluster: false
       config:
         scale: *agent_burst_scale_249

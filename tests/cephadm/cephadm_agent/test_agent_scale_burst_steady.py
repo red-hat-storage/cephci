@@ -64,7 +64,12 @@ def _steady_checks(ceph_cluster, installer, scale, orch) -> Dict[str, Any]:
     agents = len(running_agent_hostnames(installer))
     hosts = len(online_hostnames(installer))
     osds = osd_up_count(installer)
-    states = mds_states(installer, scale["fs_name"], orch)
+    # RGW-only layouts (mds_count 0) have no fs to inspect — the MDS gates
+    # below are inert at 0 either way
+    if int(scale.get("mds_count", 0)) > 0:
+        states = mds_states(installer, scale["fs_name"], orch)
+    else:
+        states = []
     snapshot.update(
         hosts=hosts,
         agents=agents,
@@ -190,6 +195,7 @@ def execute_tc_b4(ceph_cluster, installer, scale, timings, monitor, orch, agent_
 
     total_read = sum(int(s.get("steady_ops_read", 0)) for s in per_client.values())
     total_write = sum(int(s.get("steady_ops_write", 0)) for s in per_client.values())
+    total_delete = sum(int(s.get("steady_ops_delete", 0)) for s in per_client.values())
     total_errors = sum(int(s.get("errors", 0)) for s in per_client.values())
     bytes_read = sum(int(s.get("steady_bytes_read", 0)) for s in per_client.values())
     bytes_written = sum(
@@ -197,11 +203,15 @@ def execute_tc_b4(ceph_cluster, installer, scale, timings, monitor, orch, agent_
     )
     ops = total_read + total_write
     read_ratio = (total_read / ops) if ops else 0.0
+    # deletes per read/write iteration (the worker deletes after its
+    # read/write op with probability delete_ratio)
+    delete_ratio = (total_delete / ops) if ops else 0.0
     stop_rec.finish(
         t_stop,
         clients=len(per_client),
         steady_ops_read=total_read,
         steady_ops_write=total_write,
+        steady_ops_delete=total_delete,
     )
     timings.append(stop_rec)
 
@@ -256,12 +266,22 @@ def execute_tc_b4(ceph_cluster, installer, scale, timings, monitor, orch, agent_
 
     tolerance = float(scale["read_ratio_tolerance"])
     target_ratio = float(scale["read_ratio"])
+    target_delete = float(scale.get("steady_delete_ratio", 0.0) or 0.0)
     if ops == 0:
         problems.append("no steady IO ops recorded")
     elif abs(read_ratio - target_ratio) > tolerance:
         problems.append(
             "observed read ratio {0:.2f} outside {1:.2f}+/-{2:.2f}".format(
                 read_ratio, target_ratio, tolerance
+            )
+        )
+    # the delete gate only applies when the suite actually enabled the
+    # delete stream (upgrade-path expansion phase); 0-target runs of the
+    # older suites keep passing unchanged
+    if target_delete and abs(delete_ratio - target_delete) > tolerance:
+        problems.append(
+            "observed delete ratio {0:.2f} outside {1:.2f}+/-{2:.2f}".format(
+                delete_ratio, target_delete, tolerance
             )
         )
     max_errors = int(scale["client_max_errors"])
@@ -278,12 +298,15 @@ def execute_tc_b4(ceph_cluster, installer, scale, timings, monitor, orch, agent_
     final = _steady_checks(ceph_cluster, installer, scale, orch)
     log.info(
         "PASS TC-B4: soak {0:.0f}s, {1} clients, steady ops read={2} write={3} "
-        "(read ratio {4:.2f}), errors={5}, final state={6}".format(
+        "delete={4} (read ratio {5:.2f}, delete ratio {6:.2f}), errors={7}, "
+        "final state={8}".format(
             duration,
             expected["clients"],
             total_read,
             total_write,
+            total_delete,
             read_ratio,
+            delete_ratio,
             total_errors,
             final,
         )

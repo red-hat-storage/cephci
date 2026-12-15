@@ -1,5 +1,5 @@
 """
-TC-B2 — Protocol services on the burst-deployed cluster (249/414 nodes).
+TC-B2 — Protocol services on the burst-deployed cluster (249/591 nodes).
 
 Deploys and validates the required services on top of TC-B1:
 
@@ -26,6 +26,7 @@ from typing import Any, Dict, List
 from cephadm_agent.helpers import get_node_for_host, log
 from cephadm_agent.utils.scale_burst_ops import (
     TimingRecord,
+    deploy_haproxy,
     nfs_cluster_zone,
     nodes_with_role,
     run_burst_case,
@@ -68,8 +69,11 @@ def _apply_spec(installer, orch, remote: str, content: str, name: str) -> None:
 
 
 def _deploy_cephfs_mds(ceph_cluster, installer, scale, timings, orch) -> None:
-    fs_name = scale["fs_name"]
     mds_count = int(scale["mds_count"])
+    if mds_count <= 0:
+        log.info("mds_count == 0: skipping CephFS/MDS deployment (RGW-only layout)")
+        return
+    fs_name = scale["fs_name"]
     max_active = int(scale["mds_max_active"])
 
     rec = TimingRecord(name="tcB2_mds_deploy", started_at=utc_now())
@@ -347,8 +351,15 @@ def _deploy_rgw_fastec(ceph_cluster, installer, scale, timings, orch) -> None:
 def _deploy_nfs_clusters(
     ceph_cluster, installer, scale, timings, orch
 ) -> List[Dict[str, Any]]:
-    """5 NFS clusters, each daemon pinned to one zone (round-robin)."""
+    """NFS clusters, each daemon pinned to one zone (round-robin).
+
+    Returns [] without touching the cluster when nfs_clusters == 0
+    (RGW-only layouts carry no mds/nfs tier at all).
+    """
     nfs_count = int(scale["nfs_clusters"])
+    if nfs_count <= 0:
+        log.info("nfs_clusters == 0: skipping NFS deployment (RGW-only layout)")
+        return []
     fs_name = scale["fs_name"]
     group = scale["nfs_subvol_group"]
     base_port = int(scale["nfs_base_port"])
@@ -541,9 +552,10 @@ def _deploy_nfs_clusters(
 
 
 def execute_tc_b2(ceph_cluster, installer, scale, timings, monitor, orch, agent_stats):
-    log.info("=== TC-B2: protocol services (mds/rgw/nfs) on burst cluster ===")
+    log.info("=== TC-B2: protocol services on burst cluster ===")
     _deploy_cephfs_mds(ceph_cluster, installer, scale, timings, orch)
     _deploy_rgw_fastec(ceph_cluster, installer, scale, timings, orch)
+    haproxy = deploy_haproxy(ceph_cluster, installer, scale, timings, orch)
     nfs_clusters = _deploy_nfs_clusters(ceph_cluster, installer, scale, timings, orch)
 
     # agent-stats after the service wave: daemon config delivery must have
@@ -563,11 +575,13 @@ def execute_tc_b2(ceph_cluster, installer, scale, timings, monitor, orch, agent_
     except Exception as exc:
         log.warning("agent-stats snapshot after services failed: {0}".format(exc))
     log.info(
-        "PASS TC-B2: mds={0} (max_mds={1}) rgw={2} nfs_clusters={3}".format(
+        "PASS TC-B2: mds={0} (max_mds={1}) rgw={2} nfs_clusters={3} "
+        "haproxy={4}".format(
             scale["mds_count"],
             scale["mds_max_active"],
             scale["rgw_count"],
             len(nfs_clusters),
+            len(haproxy),
         )
     )
     return {
@@ -576,6 +590,7 @@ def execute_tc_b2(ceph_cluster, installer, scale, timings, monitor, orch, agent_
         "rgw_count": int(scale["rgw_count"]),
         "rgw_data_pool": scale["rgw_data_pool"],
         "nfs_clusters": nfs_clusters,
+        "haproxy": haproxy,
     }
 
 

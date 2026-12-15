@@ -35,11 +35,13 @@ after each failover — TC2 on the new active mgr host plus a sample of agent
 hosts (`check_host_sample`, default 3), TC5 on the new active mgr host per
 round — via `time_check_host_on_nodes()` in `scale_helpers.py`.
 
-## Single-burst scale suites (249 / 414 nodes)
+## Single-burst scale suites (249 / 591 nodes)
 
-`suites/<release>/scale/agent/tier3-cephadm-agent-scale-{249,414}.yaml` with
-`conf/<release>/scale/agent/{249,414}-node-agent-scale.yaml` (3 zones; see the
-conf headers for the per-zone shape). One scenario, two sizes:
+`suites/<release>/scale/agent/tier3-cephadm-agent-scale-{249,591}.yaml` with
+`conf/<release>/scale/agent/{249,591}-node-agent-scale.yaml` (3 zones; see the
+conf headers for the per-zone shape). One scenario, two sizes — the 591
+layout is RGW-only (`mds_count`/`nfs_clusters` are 0, so TC-B2 skips the
+MDS/NFS deployments, and per-zone haproxy fronts the RGW daemons):
 
 - **TC-B1** `test_agent_scale_burst_deploy.py` — ALL non-client hosts added
   with ONE `ceph orch apply -i` host spec (single burst, labels derived from
@@ -67,6 +69,17 @@ conf headers for the per-zone shape). One scenario, two sizes:
   `cephadm check-host`** on the new active mgr host plus one osd host per
   zone (`check_host_per_zone`) — the host-management path cost after the
   failover. Runs between TC-B3 and TC-B4 so the failover happens under IO.
+- **TC-B6** `test_agent_scale_burst_restart_storm.py` — fleet agent restart
+  storm (PR366 coverage-gap to-do 16): `systemctl restart` of the agent on
+  a zone-spread ~`restart_storm_percent` (default 10%) of the fleet in
+  parallel batches (`restart_storm_batch`) while the IO runs. Gates: N/N
+  agents running again within `restart_storm_converge_timeout`,
+  CEPHADM_AGENT_DOWN (raised by the storm, recorded by the monitor — the
+  case itself runs with the suite's agent-down gate off) clears within
+  `agent_down_clear_timeout`, every restarted agent still targets the
+  active mgr in agent.json (retarget must survive a restart), and the
+  B8 orch-ps version gate passes post-storm. agent-stats first/last
+  deltas (reports resumed, ack-fanout) are reported as evidence.
 - **TC-B4** `test_agent_scale_burst_steady.py` — soaks under that IO with
   the three suite-wide monitor threads (active mgr RSS via
   `BackgroundMonitor`; every orchestration op timed via
@@ -126,11 +139,71 @@ state machine) is in `unittests/ceph/test_agent_scale_burst.py`.
 
 Topology numbers come from the cluster conf (roles + `location` zone
 labels); `scale.*` in the suite yaml only carries counts/knobs for
-verification and timeouts, so the 249 and 414 suites differ only in those
-numbers. Timing artifacts use the same collate helper as the regression
+verification and timeouts, so the 249 and 591 suites differ only in those
+numbers (plus the 591 RGW-only shape noted above). Timing artifacts use the
+same collate helper as the regression
 suite (`agent_scale_timings*.json` / `.html`), including per-orch-op
 durations and mgr RSS summaries.
 
+
+## Upgrade-then-expand path suite (591 nodes)
+
+`suites/<release>/scale/agent/tier3-cephadm-agent-scale-upgrade-591.yaml`
+uses the SAME conf as the single-burst 591 suite
+(`conf/<release>/scale/agent/591-node-agent-scale.yaml`) but deploys in
+stages on the 9.2 baseline and upgrades to umbrella under IO:
+
+- Initial footprint: 1 mon-mgr + 30 osd hosts (720 OSDs) + 5 rgw per zone =
+  108 ceph hosts, agent OFF (`use_agent: false` in TC-U1/TC-U2; the burst
+  deploy module skips the agent waits, and `cluster_nodes()` excludes the
+  bare client/haproxy VMs from the host-add spec).
+- TC-U3 fills to 10% raw through the haproxy endpoints; TC-U4 enables the
+  agent best-effort on 9.2 (`agent_required: false` — a build without
+  `mgr/cephadm/use_agent` logs the miss and passes; TC-U4b re-runs
+  post-upgrade with `agent_required: true` and gates on N/N agents). TC-U4
+  also writes the current cert_store state to the installer as the
+  pre-upgrade snapshot (`utils/scale_cert_store.py`) that TC-U4d's A15
+  migration gate compares against.
+- TC-U4b additionally gates the somaxconn listener pre-flight
+  (`net.core.somaxconn` on the active mgr host >= `min_somaxconn`, default
+  512 — cheroot's backlog is kernel-capped, PR366 §6.3) and the B8
+  orch-ps agent-version gate (every running agent reports a real version,
+  not `<unknown>` — the open Run-5 regression). Both are warn-only on the
+  TC-U4 baseline path.
+- TC-U4c wires the previously orphaned `test_agent_upgrade.py`: every
+  agent daemon running post-upgrade and no CEPHADM_AGENT_DOWN survives.
+- TC-U4d `test_agent_scale_burst_cert_store.py` — PR366 A14/A15 gates:
+  every running-agent host has its own `cert_store.target.*` cert+key
+  entry and no agent per-name entry still carries targets (A14); when the
+  pre-upgrade snapshot carried legacy per-name targets, they must have
+  been moved to per-target entries on the first umbrella mgr load (A15 —
+  "TLSObjectStore: Moved N target(s)" mgr-log line as best-effort
+  evidence; without pre-upgrade agent state the migration is N/A and only
+  the layout is gated). `cert_store ls` CLI probe and per-name entry
+  sizes are reported. The "remove host -> entry gone" cleanup criterion
+  stays with the scale-N host-removal cycle (to-do 15).
+- TC-U5 is the shared `test_cephadm_upgrade.py` module (repo/ceph-common
+  update with `upgrade_client`, registry login, `ceph orch upgrade`
+  monitored to completion) run while the client IO continues in the
+  background. The upgrade target comes from TC-U5 `args.rhcs-version`
+  resolved with `release: released` — customers upgrade GA → GA and never
+  see private composes; run the job with `--rhbuild <latest-9.2>` for the
+  deploy version.
+- TC-U6 bumps the RUNNING workers' fill limits in place via the mode-file
+  directive `fill +<bytes>` (no restart — the object index and steady
+  stats survive) to reach 15% raw, then flips to `steady delete=0.3`
+  (70% read / 30% write with a per-iteration 30% delete stream; the
+  delete mix is gated in TC-E4 via `steady_delete_ratio`).
+- TC-E1/TC-E3 (`test_agent_scale_burst_expand.py`) add the remaining osd
+  (420) / rgw (15) hosts with ONE orch apply each while the IO runs; the
+  label-based service specs reconcile the new daemons onto them, and
+  TC-E3 re-runs `deploy_haproxy` so the balancers front all 30 daemons.
+  TC-E2 is the burst mgr-failover case at 528 hosts; TC-E2b re-runs the
+  TC-B6 restart-storm module on the 528-agent fleet under IO.
+- Every phase TC merges the shared `agent-upgrade-scale-591` base scale
+  (YAML merge key at the top level; the suite loader reads only `tests:`)
+  and overrides the counts in play, so `expected_hosts` grows
+  108 → 528 → 543 across the suite.
 
 ## Guest image
 

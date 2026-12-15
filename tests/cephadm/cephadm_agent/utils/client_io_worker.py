@@ -2,13 +2,25 @@
 """Client IO worker for the cephadm agent single-burst scale suites.
 
 Runs on each client node under nohup; controlled by the controller through a
-mode file (plain text, one of ``fill`` / ``steady`` / ``stop``):
+mode file (plain text):
 
-    fill    - write objects/files until ``fill_bytes_limit`` logical bytes are
-              written by this worker, then idle awaiting a mode change
-    steady  - mixed IO: ``read_ratio`` (default 0.7) reads of previously
-              written objects, the rest new writes
-    stop    - exit cleanly after writing final stats
+    fill            - write objects/files until ``fill_bytes_limit`` logical
+                      bytes are written by this worker, then idle awaiting a
+                      mode change
+    fill +<bytes>   - same, after bumping this worker's fill limit by
+                      <bytes> (delta fill without a worker restart: the
+                      accumulated ``fill_bytes_written`` carries over)
+    steady          - mixed IO: ``read_ratio`` (default 0.7) reads of
+                      previously written objects, the rest new writes
+    steady read=<r> delete=<d>
+                    - same, applying the read/write mix and/or the delete
+                      ratio (per steady iteration, after the read/write op,
+                      a previously written object is deleted with
+                      probability <d>) until the next directive line
+    stop            - exit cleanly after writing final stats
+
+Bare mode words keep the previous knob values; a line is applied once (when
+the file content changes), so ``fill +<bytes>`` never double-adds.
 
 Transports (selected by the controller via the config JSON):
 
@@ -17,8 +29,8 @@ Transports (selected by the controller via the config JSON):
     rados   - rados CLI fallback against the RGW EC data pool
 
 The worker keeps a rolling stats JSON so the controller can watch progress
-and verify the read/write mix. Only the Python standard library is required,
-except boto3 for the s3 transport.
+and verify the read/write/delete mix. Only the Python standard library is
+required, except boto3 for the s3 transport.
 """
 
 from __future__ import annotations
@@ -52,13 +64,78 @@ def atomic_json(path, data):
     os.replace(tmp, path)
 
 
-def read_mode(path, current):
+def parse_mode_line(value):
+    """Parse one mode-file line -> (mode, overrides) (None, {} when invalid).
+
+    Grammar (all knobs optional, order-free after the mode word):
+
+        fill [ +<bytes> ]
+        steady [ read=<ratio> ] [ delete=<ratio> ]
+        stop
+
+    Override keys: fill_delta (bytes added to this worker's fill limit),
+    read_ratio, delete_ratio. A bare mode word carries no overrides, so the
+    worker keeps its current knob values.
+    """
+    parts = value.split()
+    if not parts or parts[0] not in ("fill", "steady", "stop"):
+        return None, {}
+    mode = parts[0]
+    overrides = {}
+    i = 1
+    while i < len(parts):
+        token = parts[i]
+        if mode == "fill":
+            # "fill +<bytes>" (single token, what set_worker_mode writes)
+            # and "fill + <bytes>" are both accepted
+            if token.startswith("+") and len(token) > 1:
+                try:
+                    overrides["fill_delta"] = int(token[1:])
+                except ValueError:
+                    pass
+                i += 1
+                continue
+            if token == "+" and i + 1 < len(parts):
+                try:
+                    overrides["fill_delta"] = int(parts[i + 1])
+                except ValueError:
+                    pass
+                i += 2
+                continue
+        if mode == "steady" and "=" in token:
+            key, _, raw = token.partition("=")
+            try:
+                if key == "read":
+                    overrides["read_ratio"] = float(raw)
+                elif key == "delete":
+                    overrides["delete_ratio"] = float(raw)
+            except ValueError:
+                pass
+        i += 1
+    return mode, overrides
+
+
+def read_directives(path, current_mode):
+    """(raw_line, mode, overrides); raw_line None keeps the previous mode.
+
+    The raw line is returned so the caller can apply the overrides exactly
+    once per distinct line (fill_delta must not double-add on re-reads).
+    """
     try:
         with open(path, "r", encoding="utf-8") as fh:
             value = fh.read().strip()
-        return value if value in ("fill", "steady", "stop") else current
     except OSError:
-        return current
+        return None, current_mode, {}
+    mode, overrides = parse_mode_line(value)
+    if mode is None:
+        return None, current_mode, {}
+    return value, mode, overrides
+
+
+def read_mode(path, current):
+    """Bare mode word (backward-compatible view of the mode file)."""
+    _, mode, _ = read_directives(path, current)
+    return mode
 
 
 class NfsStore(object):
@@ -84,6 +161,9 @@ class NfsStore(object):
     def read(self, name):
         with open(os.path.join(self.dir, name), "rb") as fh:
             return fh.read()
+
+    def delete(self, name):
+        os.unlink(os.path.join(self.dir, name))
 
     def list_names(self, cap):
         try:
@@ -130,6 +210,9 @@ class S3Store(object):
     def read(self, name):
         resp = self.client.get_object(Bucket=self.bucket, Key=name)
         return resp["Body"].read()
+
+    def delete(self, name):
+        self.client.delete_object(Bucket=self.bucket, Key=name)
 
     def list_names(self, cap):
         names = []
@@ -185,6 +268,9 @@ class RadosStore(object):
         finally:
             os.unlink(path)
 
+    def delete(self, name):
+        self._rados(["rm", name])
+
     def list_names(self, cap):
         try:
             out = subprocess.run(
@@ -230,6 +316,7 @@ def main():
     stats_file = cfg["stats_file"]
     mode = cfg.get("mode", "fill")
     read_ratio = float(cfg.get("read_ratio", 0.7))
+    delete_ratio = float(cfg.get("delete_ratio", 0.0))
     object_size = int(cfg.get("object_size", 4 * 1024 * 1024))
     # optional [min, max] byte range: every write picks a random size within
     # it (varied-size fills); ignored when absent, so existing configs that
@@ -254,10 +341,13 @@ def main():
         "mode": mode,
         "started_at": time.time(),
         "updated_at": time.time(),
+        "read_ratio": read_ratio,
+        "delete_ratio": delete_ratio,
         "fill_ops_write": 0,
         "fill_bytes_written": 0,
         "steady_ops_read": 0,
         "steady_ops_write": 0,
+        "steady_ops_delete": 0,
         "steady_bytes_read": 0,
         "steady_bytes_written": 0,
         "errors": 0,
@@ -304,9 +394,24 @@ def main():
     # Stagger worker starts so 15-30 clients do not act in lockstep.
     time.sleep(random.uniform(0, float(cfg.get("start_jitter_max", 10))))
     last_stats = 0.0
+    last_raw = None
 
     while True:
-        mode = read_mode(mode_file, mode)
+        raw, new_mode, overrides = read_directives(mode_file, mode)
+        # apply a directive line exactly once: the fill bump must not
+        # double-add while the same line sits in the mode file
+        if raw is not None and raw != last_raw:
+            last_raw = raw
+            mode = new_mode
+            if "fill_delta" in overrides:
+                fill_limit += overrides["fill_delta"]
+                stats["last_fill_bump_bytes"] = overrides["fill_delta"]
+            if "read_ratio" in overrides:
+                read_ratio = overrides["read_ratio"]
+                stats["read_ratio"] = read_ratio
+            if "delete_ratio" in overrides:
+                delete_ratio = overrides["delete_ratio"]
+                stats["delete_ratio"] = delete_ratio
         stats["mode"] = mode
         if mode == "stop":
             break
@@ -324,7 +429,7 @@ def main():
                         names.append(name)
                         # cap the index in fill mode too: names are only
                         # needed for the steady-mode read mix, and a long
-                        # fill (414-node suite: ~460k objects) would grow
+                        # fill (fleet-scale suite: ~460k objects) would grow
                         # the list without bound
                         if len(names) > index_cap:
                             names.pop(0)
@@ -344,6 +449,15 @@ def main():
                         if len(names) > index_cap:
                             names.pop(0)
                         stats["objects"] = len(names)
+                # delete stream: after the read/write op, with probability
+                # delete_ratio retire one previously written object (the
+                # read mix only ever targets live objects this way)
+                if delete_ratio and names and random.random() < delete_ratio:
+                    victim = random.choice(names)
+                    store.delete(victim)
+                    names.remove(victim)
+                    stats["steady_ops_delete"] += 1
+                    stats["objects"] = len(names)
         except Exception as exc:
             stats["errors"] += 1
             stats["last_error"] = str(exc)

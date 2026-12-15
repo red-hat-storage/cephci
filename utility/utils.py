@@ -1521,6 +1521,47 @@ def generate_unique_id(length):
     return "".join(random.choices(ascii_uppercase + digits, k=length))
 
 
+def raise_open_file_limit():
+    """
+    Raise the process soft fd limit to the hard limit.
+
+    Every CephNode keeps two persistent paramiko SSH connections (root and
+    user) open for the entire run, so a fleet-scale cluster holds ~2 sockets
+    per node — 591 nodes is ~1200 fds — on top of exec channels, SFTP
+    sessions and log files. The default soft limit on most runners is 1024,
+    which fails every SSH connect past ~500 nodes with
+    "[Errno 24] Too many open files".
+
+    Raising soft to hard is allowed without privileges; if the hard limit is
+    itself small the run cannot be fixed from inside the process, so warn
+    loudly (raise LimitNOFILE under systemd, or `ulimit -n` in the job).
+    Returns the (soft, hard) limits after the attempt, or None when the
+    resource module is unavailable (non-POSIX runner).
+    """
+    try:
+        import resource
+    except ImportError:
+        log.warning("resource module unavailable: cannot raise fd limit")
+        return None
+
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    if soft < hard:
+        try:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (hard, hard))
+            soft = hard
+        except (ValueError, OSError) as exc:
+            log.warning("could not raise fd limit to {0}: {1}".format(hard, exc))
+    log.info("fd limit: soft={0} hard={1}".format(soft, hard))
+    if hard != resource.RLIM_INFINITY and hard <= 4096:
+        log.warning(
+            "hard fd limit is only {0}; fleet-scale runs hold ~2 SSH fds per "
+            "node for the whole run. Raise the runner's fd limit "
+            "(LimitNOFILE under systemd, or `ulimit -n` in the job) before "
+            "run.py starts.".format(hard)
+        )
+    return soft, hard
+
+
 def generate_node_name(cluster_name, instance_name, run_id, node, role):
     """
     Return node name using provided parameters

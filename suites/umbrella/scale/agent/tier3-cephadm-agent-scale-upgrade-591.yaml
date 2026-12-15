@@ -1,0 +1,434 @@
+---
+# ==================================================================================
+# Tier-level: 3
+# Test-Suite: tier3-cephadm-agent-scale-upgrade-591.yaml
+#
+# Cephadm agent upgrade-then-expand path on the 591-node layout
+# (conf/umbrella/scale/agent/591-node-agent-scale.yaml — same conf as the
+# single-burst suite tier3-cephadm-agent-scale-591.yaml).
+#
+# Cluster shape (3 zones x [1 mon-mgr + 170 osd + 10 rgw + 15 client
+# + 1 haproxy]); RGW-only (no MDS/NFS tier):
+#   initial footprint   3 mon-mgr + 90 osd hosts (720 OSDs) + 15 rgw
+#   after expansion     510 osd hosts (4080 OSDs) + 30 rgw = 543 ceph hosts
+#   45 client VMs and 3 haproxy VMs are never added to ceph orch.
+#
+# Flow (run with --rhbuild <latest-9.2> so the deploy is on 9.2 GA; the
+# upgrade target comes from TC-U5 args.rhcs-version, resolved as a
+# RELEASED (GA) umbrella build — customers upgrade GA -> GA and never see
+# private composes):
+#
+#   TC-U1  staged deploy of the initial footprint on 9.2, agent OFF
+#          (use_agent: false — plain SSH cephadm baseline)
+#   TC-U2  RGW fastEC 2+2 (15 daemons) + per-zone haproxy (serving-gated)
+#   TC-U3  fill to 10% raw via the haproxy endpoints, flip to 70/30
+#   TC-U4  enable cephadm agent (best effort on 9.2: agent_required false);
+#          when the baseline does bring agents up, its cert_store state is
+#          written to the installer as the pre-upgrade snapshot for TC-U4d
+#   TC-U5  upgrade to the umbrella GA build under the running IO —
+#          the upgrade module updates the repos/ceph-common RPMs
+#          (upgrade_client covers the clients), logs into the upgrade
+#          registry and monitors `ceph orch upgrade` to completion
+#   TC-U4b re-run post-upgrade with agent_required: true — the umbrella
+#          mgr must accept mgr/cephadm/use_agent and bring 108 agents up;
+#          somaxconn listener pre-flight asserted; orch ps agent versions
+#          gated (B8, the Run-5 `<unknown>` regression)
+#   TC-U4c agent health after upgrade: every agent daemon running, no
+#          CEPHADM_AGENT_DOWN survives the upgrade (test_agent_upgrade.py)
+#   TC-U4d cert_store gates: per-target layout (A14 — every agent host has
+#          its own cert_store.target.* cert+key entry, per-name entries
+#          drained) and the legacy->per-target migration (A15) when the
+#          pre-upgrade snapshot carried per-name targets
+#   TC-U6  additionally fill to 15% raw (in-place "fill +<bytes>" bump on
+#          the RUNNING workers — no restart, object index survives), then
+#          flip to 70/30 with a 30% delete stream
+#   TC-E1  OSD expansion under IO: add the remaining 420 osd hosts (one
+#          orch apply), drivegroup re-apply -> 4080 OSDs
+#   TC-E2  ceph mgr fail under IO: agent status post-failover on 528 hosts
+#   TC-E2b fleet agent restart storm under IO: ~10% of the 528-agent fleet
+#          restarted simultaneously (zone-spread); gates: N/N agents
+#          running again, AGENT_DOWN clears, storm sample retargeted,
+#          orch ps agent versions known
+#   TC-E3  add the remaining 15 rgw hosts -> 30 rgw daemons; haproxy
+#          backends refreshed to front every daemon
+#   TC-E4  steady soak under the 70/30 + 30% delete IO; final gates (no
+#          CEPHADM_AGENT_DOWN, read/delete ratios in tolerance, MDS gates
+#          inert at mds_count 0), stop IO, report
+#
+# Expansion, mgr fail and the final rgw add all happen with the client IO
+# running in the background (70% read / 30% write, with a 30% delete
+# between iterations from TC-U6 on).
+#
+# Monitors (every burst case): active mgr RSS every 30s (32 GiB bxf-8x32
+#   mon-mgr nodes); every orch op timed (OrchestrationTimer) + `ceph orch
+#   status` poll; `ceph cephadm agent-stats` sampled every 60s;
+#   CEPHADM_AGENT_DOWN watch (enforced from TC-U6 on).
+#
+# Run against an ibmc VPC with zone_aliases/subnet_catalog for zone-1/2/3:
+#   --cluster-conf conf/umbrella/scale/agent/591-node-agent-scale.yaml
+#   --custom-config ibmc_vpc=vpc-scale-tokyo
+#   --rhbuild <latest-9.2>            # deploy version (9.2 GA latest)
+# Node-setup / bootstrap pacing:
+#   --custom-config parallel_spawn_interval=2
+#   --custom-config parallel_max_worker=50
+# Guest image from --inventory (conf/inventory/ibm-rhel-9.8.yaml or
+# ibm-rhel-10.2.yaml). See tests/cephadm/cephadm_agent/CONTEXT.md.
+# ==================================================================================
+
+# Common scale knobs shared by every phase TC (the suite loader reads only
+# `tests:`, so this key is inert; each TC merges it with `<<:` and
+# overrides the counts in play for its phase).
+agent-upgrade-scale-591: &agent_upgrade_scale_591_base
+  zones: [zone-1, zone-2, zone-3]
+  mon_count: 3
+  mgr_count: 3
+  mds_count: 0            # RGW-only layout: CephFS/MDS skipped
+  mds_max_active: 0       # steady-state MDS gates inert at 0
+  nfs_clusters: 0         # no NFS tier
+  # services
+  osd_service_id: burst-all-devices
+  rgw_service_id: burst
+  rgw_realm: burst
+  rgw_zonegroup: burst
+  rgw_zone: burst
+  rgw_port: 8080
+  rgw_user_id: burst-scale
+  rgw_transport: s3
+  ec_profile: fastec-2-2
+  ec_k: 2
+  ec_m: 2
+  rgw_data_pool: burst-rgw-data
+  rgw_index_pool: burst-rgw-index
+  rgw_non_ec_pool: burst-rgw-non-ec
+  # TC-E2 mgr failover / agent status
+  mgr_failover_timeout: 300
+  agent_status_timeout: 900
+  retarget_timeout: 3600
+  retarget_sample_limit: 12
+  agent_down_clear_timeout: 1800
+  check_host_per_zone: 1
+  # timeouts (seconds); the big expansion phases override
+  host_timeout: 7200
+  agent_timeout: 7200
+  osd_timeout: 21600
+  service_timeout: 7200
+  orch_cmd_timeout: 14400
+  cmd_timeout: 1800
+  # monitors
+  health_poll_sec: 30
+  mgr_rss_poll_sec: 30
+  orch_status_poll_sec: 30
+  agent_stats_poll_sec: 60
+  fail_on_agent_down: true
+  max_mgr_rss_growth_kb: 0
+  mgr_rss_spike_threshold_pct: 20.0
+  mgr_rss_spike_min_samples: 5
+  mgr_rss_spike_cooldown_sec: 900
+  mgr_rss_spike_max_captures: 3
+  pyspy_record_duration: 60
+  agent_stats_max_bad_metadata: 0
+  agent_stats_max_handler_errors: 0
+  # listener pre-flight (TC-B1/TC-U4b): net.core.somaxconn on the active
+  # mgr host must back the cheroot backlog (512)
+  min_somaxconn: 512
+  fail_on_low_somaxconn: true
+  # TC-E2b fleet agent restart storm
+  restart_storm_percent: 10.0
+  restart_storm_min_hosts: 5
+  restart_storm_max_hosts: 0     # 0 = no cap
+  restart_storm_batch: 32
+  restart_storm_converge_timeout: 1800
+  # fill + steady IO
+  fill_target_raw_percent: 10.0
+  fill_timeout: 86400
+  fill_poll_sec: 60
+  object_size: 4194304
+  read_ratio: 0.7
+  read_ratio_tolerance: 0.10
+  steady_delete_ratio: 0.3   # enabled from TC-U6 on
+  soak_duration: 3600
+  soak_check_interval: 300
+  client_max_errors: 100
+  orch_probe_under_io: true
+  timing_share: ""
+
+tests:
+  - test:
+      name: Install ceph pre-requisites
+      desc: Installation of ceph pre-requisites (9.2 latest via --rhbuild)
+      module: install_prereq.py
+      abort-on-fail: true
+      destroy-cluster: false
+
+  - test:
+      name: Cephadm Bootstrap (1 host, 9.2 baseline, no agent)
+      desc: Bootstrap single-host cluster on 9.2 WITHOUT use_agent
+      module: test_bootstrap.py
+      config:
+        command: bootstrap
+        base_cmd_args:
+          verbose: true
+        args:
+          rhcs-version: 9.2
+          release: released
+          mon-ip: "node1"
+          orphan-initial-daemons: true
+          # monitoring stack enabled (prometheus/grafana/alertmanager/node-exporter)
+          # NOTE: no mgr/cephadm/use_agent here — the agent is enabled by
+          # TC-U4 after the fill, per the upgrade-path flow
+      destroy-cluster: false
+      abort-on-fail: true
+
+  - test:
+      name: TC-U1 staged initial deploy (agent off)
+      desc: >
+        TC-U1: add the initial footprint — 1 mon-mgr + first 30 osd hosts +
+        first 5 rgw hosts per zone (108 ceph hosts, 720 OSDs) with ONE
+        orch apply; mon/mgr one pair per zone; OSD drivegroup; monitoring.
+        Agent waits are skipped (use_agent: false).
+      module: cephadm_agent.test_agent_scale_burst_deploy.py
+      abort-on-fail: true
+      destroy-cluster: false
+      config:
+        scale:
+          <<: *agent_upgrade_scale_591_base
+          use_agent: false
+          initial_osd_hosts_per_zone: 30
+          initial_rgw_hosts_per_zone: 5
+          expected_hosts: 108
+          expected_osds: 720
+
+  - test:
+      name: TC-U2 protocol services (RGW + haproxy)
+      desc: >
+        TC-U2: RGW with fastEC 2+2 data pool (15 daemons, 5 per zone) plus
+        one plain haproxy VM per zone fronting its zone's daemons
+        (serving-gated before TC-U3). MDS/NFS skipped at count 0.
+      module: cephadm_agent.test_agent_scale_burst_services.py
+      abort-on-fail: true
+      destroy-cluster: false
+      config:
+        scale:
+          <<: *agent_upgrade_scale_591_base
+          use_agent: false
+          rgw_count: 15
+          expected_hosts: 108
+          expected_osds: 720
+
+  - test:
+      name: TC-U3 client fill to 10% + steady 70/30 IO
+      desc: >
+        TC-U3: all 45 clients (via the zone haproxy endpoints) fill through
+        RGW (fastEC pool) until ~10% raw, then run 70/30 for the rest of
+        the suite. Agent still off — this is the 9.2 baseline fill.
+      module: cephadm_agent.test_agent_scale_burst_fill.py
+      abort-on-fail: true
+      destroy-cluster: false
+      config:
+        scale:
+          <<: *agent_upgrade_scale_591_base
+          use_agent: false
+          steady_delete_ratio: 0.0   # deletes join at TC-U6
+          fill_target_raw_percent: 10.0
+          expected_hosts: 108
+          expected_osds: 720
+
+  - test:
+      name: TC-U4 enable cephadm agent (pre-upgrade, best effort)
+      desc: >
+        TC-U4: set mgr/cephadm/use_agent=true on the 9.2 baseline and wait
+        for agents on the 108 hosts. Best effort (agent_required: false):
+        a 9.2 build without the option logs the miss and passes — the
+        post-upgrade re-run (TC-U4b) then requires it. Either way the
+        current cert_store state is written to the installer as the
+        pre-upgrade snapshot TC-U4d gates the A15 migration against.
+      module: cephadm_agent.test_agent_scale_burst_enable_agent.py
+      destroy-cluster: false
+      config:
+        scale:
+          <<: *agent_upgrade_scale_591_base
+          use_agent: false
+          agent_required: false
+          expected_hosts: 108
+          expected_osds: 720
+
+  - test:
+      name: TC-U5 upgrade to umbrella GA under IO
+      desc: >
+        TC-U5: upgrade the cluster to the umbrella GA build while the
+        clients run 70/30 through haproxy. The module removes the old
+        repos, sets the umbrella tool repo, updates the cephadm/ceph-common
+        RPMs (upgrade_client covers the clients too), logs into the upgrade
+        registry and monitors `ceph orch upgrade` until completion, then
+        verifies cluster health.
+      module: test_cephadm_upgrade.py
+      abort-on-fail: true
+      destroy-cluster: false
+      config:
+        command: start
+        service: upgrade
+        verify_cluster_health: true
+        upgrade_client: true
+
+  - test:
+      name: TC-U4b enable cephadm agent (post-upgrade, required)
+      desc: >
+        TC-U4b: the umbrella mgr must accept mgr/cephadm/use_agent and
+        N/N (108) agents must be running; agent-stats snapshot recorded.
+        Gates: the active mgr host's net.core.somaxconn backs the agent
+        listener backlog (cheroot 512, kernel-capped), and every running
+        agent reports a real version in orch ps (B8 — the Run-5 `<unknown>`
+        regression).
+      module: cephadm_agent.test_agent_scale_burst_enable_agent.py
+      abort-on-fail: true
+      destroy-cluster: false
+      config:
+        scale:
+          <<: *agent_upgrade_scale_591_base
+          use_agent: true
+          agent_required: true
+          expected_hosts: 108
+          expected_osds: 720
+
+  - test:
+      name: TC-U4c agent health after upgrade
+      desc: >
+        TC-U4c: every agent daemon must be running post-upgrade and no
+        CEPHADM_AGENT_DOWN health warning survives the upgrade (the module
+        was previously orphaned — wired here after TC-U4b per the
+        coverage-gap to-do 9).
+      module: cephadm_agent.test_agent_upgrade.py
+      destroy-cluster: false
+      config:
+        tests: all
+
+  - test:
+      name: TC-U4d cert_store layout + migration gates
+      desc: >
+        TC-U4d: PR366 cert_store gates. A14 layout — every running-agent
+        host has its own cert_store.target.* cert+key entry and no agent
+        per-name entry still carries targets. A15 migration — when the
+        TC-U4 pre-upgrade snapshot recorded legacy per-name targets, they
+        must have been moved to per-target entries on the first umbrella
+        mgr load (mgr log "Moved N target(s)" as best-effort evidence).
+        Without pre-upgrade agent state the migration is N/A and only the
+        layout is gated. cert_store ls CLI probe + per-name entry sizes
+        reported.
+      module: cephadm_agent.test_agent_scale_burst_cert_store.py
+      destroy-cluster: false
+      config:
+        scale:
+          <<: *agent_upgrade_scale_591_base
+          use_agent: true
+          expected_hosts: 108
+          expected_osds: 720
+
+  - test:
+      name: TC-U6 additional fill to 15% + enable delete stream
+      desc: >
+        TC-U6: bump the RUNNING workers' fill limits in place ("fill
+        +<bytes>" mode-file directive — no restart, the object index and
+        steady stats survive) until ~15% raw, then flip to 70/30 with a
+        30% delete stream for the expansion phase.
+      module: cephadm_agent.test_agent_scale_burst_fill.py
+      abort-on-fail: true
+      destroy-cluster: false
+      config:
+        scale:
+          <<: *agent_upgrade_scale_591_base
+          use_agent: true
+          resume: true
+          fill_target_raw_percent: 15.0
+          steady_delete_ratio: 0.3
+          expected_hosts: 108
+          expected_osds: 720
+
+  - test:
+      name: TC-E1 OSD expansion under IO (add all osd hosts)
+      desc: >
+        TC-E1: add the remaining 420 osd hosts (140 per zone) with ONE
+        orch apply while the clients run 70/30 + 30% delete; drivegroup
+        re-apply grows the cluster to 4080 OSDs; hosts/agents gated at 528.
+      module: cephadm_agent.test_agent_scale_burst_expand.py
+      abort-on-fail: true
+      destroy-cluster: false
+      config:
+        scale:
+          <<: *agent_upgrade_scale_591_base
+          use_agent: true
+          expand_role: osd
+          expected_hosts: 528
+          expected_osds: 4080
+          host_timeout: 14400
+          agent_timeout: 14400
+          osd_timeout: 43200
+          orch_cmd_timeout: 28800
+
+  - test:
+      name: TC-E2 ceph mgr fail under IO
+      desc: >
+        TC-E2: `ceph mgr fail` while the clients run 70/30 + delete; agent
+        status post-failover (N/N running on 528 hosts, zone-spread
+        retarget sample, CEPHADM_AGENT_DOWN clears) and timed `cephadm
+        check-host` on the new active mgr host + one osd host per zone.
+      module: cephadm_agent.test_agent_scale_burst_mgr_failover.py
+      destroy-cluster: false
+      config:
+        scale:
+          <<: *agent_upgrade_scale_591_base
+          use_agent: true
+          expected_hosts: 528
+          expected_osds: 4080
+
+  - test:
+      name: TC-E2b fleet agent restart storm under IO
+      desc: >
+        TC-E2b: restart the agent systemd service on ~10% of the 528-agent
+        fleet simultaneously (zone-spread, restart_storm_percent) while the
+        clients run 70/30 + delete. Gates: N/N agents running again,
+        CEPHADM_AGENT_DOWN clears, every restarted agent still targets the
+        active mgr, orch ps agent versions known (B8). agent-stats
+        first/last deltas reported (retarget/ack-fanout evidence).
+      module: cephadm_agent.test_agent_scale_burst_restart_storm.py
+      destroy-cluster: false
+      config:
+        scale:
+          <<: *agent_upgrade_scale_591_base
+          use_agent: true
+          expected_hosts: 528
+          expected_osds: 4080
+
+  - test:
+      name: TC-E3 add the rest of the systems (rgw) under IO
+      desc: >
+        TC-E3: add the remaining 15 rgw hosts; the label:rgw service spec
+        reconciles daemons onto them (30 total), and the per-zone haproxy
+        backends are refreshed so every daemon is fronted; hosts/agents
+        gated at 543.
+      module: cephadm_agent.test_agent_scale_burst_expand.py
+      abort-on-fail: true
+      destroy-cluster: false
+      config:
+        scale:
+          <<: *agent_upgrade_scale_591_base
+          use_agent: true
+          expand_role: rgw
+          rgw_count: 30
+          expected_hosts: 543
+          expected_osds: 4080
+
+  - test:
+      name: TC-E4 steady soak + final report
+      desc: >
+        TC-E4: soak under the 70/30 + 30% delete client IO with mgr-RSS and
+        orch-op timing monitors; final gates (no CEPHADM_AGENT_DOWN, read
+        and delete ratios within tolerance, MDS gates inert at 0); stop IO
+        and aggregate client stats.
+      module: cephadm_agent.test_agent_scale_burst_steady.py
+      destroy-cluster: false
+      config:
+        scale:
+          <<: *agent_upgrade_scale_591_base
+          use_agent: true
+          expected_hosts: 543
+          expected_osds: 4080
