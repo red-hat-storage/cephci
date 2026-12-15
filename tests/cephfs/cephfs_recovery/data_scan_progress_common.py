@@ -118,22 +118,22 @@ def cleanup_fs(fs_util, client, fs_name, mount_dir=None):
     if not fs_name:
         return
     if mount_dir:
-        client.exec_command(sudo=True, cmd=f"umount {mount_dir}", check_ec=False)
-        client.exec_command(sudo=True, cmd=f"rm -rf {mount_dir}", check_ec=False)
+        client.exec_command(sudo=True, cmd=f"umount '{mount_dir}'", check_ec=False)
+        client.exec_command(sudo=True, cmd=f"rm -rf -- '{mount_dir}'", check_ec=False)
     try:
         set_joinable(client, fs_name, True)
-    except Exception:
-        pass
+    except Exception as ex:
+        log.warning("set_joinable(%s) during cleanup failed: %s", fs_name, ex)
     try:
         # Best-effort even if fault paths already deleted the volume.
         fs_util.remove_fs(client, fs_name, validate=False, check_ec=False)
-        log.info(f"removed disposable FS {fs_name}")
+        log.info("removed disposable FS %s", fs_name)
     except Exception as ex:
-        log.warning(f"remove_fs {fs_name} failed: {ex}")
+        log.warning("remove_fs %s failed: %s", fs_name, ex)
     try:
         client.exec_command(
             sudo=True, cmd=f"ceph orch rm mds.{fs_name}", check_ec=False
         )
-        log.info(f"removed orch service mds.{fs_name}")
+        log.info("removed orch service mds.%s", fs_name)
     except Exception as ex:
-        log.warning(f"orch rm mds.{fs_name} failed: {ex}")
+        log.warning("orch rm mds.%s failed: %s", fs_name, ex)

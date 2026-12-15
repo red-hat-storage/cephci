@@ -16,6 +16,14 @@ from utility.log import Log
 
 log = Log(__name__)
 
+# Poll / wait defaults used by recovery progress harness (CI-bounded).
+DEFAULT_EVENT_POLL_INTERVAL = 2
+DEFAULT_PID_POLL_INTERVAL = 5
+DEFAULT_SCAN_LOG_TAIL = 200
+ETA_OR_RATE_RE = re.compile(
+    r"(eta|remaining|objs?/s|objects?/s|per second|%|progress)", re.I
+)
+
 
 def clear_progress_events(client):
     """Clear all mgr progress events via cli_api."""
@@ -73,14 +81,35 @@ def find_events(client, name_substr, event_type="all"):
     return matches
 
 
-def wait_for_event(client, name_substr, timeout=120, interval=2, event_type="all"):
+def wait_for_event(
+    client,
+    name_substr,
+    timeout=120,
+    interval=DEFAULT_EVENT_POLL_INTERVAL,
+    event_type="all",
+):
     """Poll until at least one matching event appears; return first match or None."""
     end = time.time() + timeout
+    elapsed = 0
     while time.time() < end:
         matches = find_events(client, name_substr, event_type=event_type)
         if matches:
+            log.info(
+                "progress event matched name=%s after %ss: %s",
+                name_substr,
+                elapsed,
+                matches[0].get("message", ""),
+            )
             return matches[0]
+        log.info(
+            "[wait_for_event %ss/%ss] waiting for %s",
+            elapsed,
+            timeout,
+            name_substr,
+        )
         time.sleep(interval)
+        elapsed += interval
+    log.warning("progress event %s not seen within %ss", name_substr, timeout)
     return None
 
 
@@ -91,8 +120,10 @@ def poll_progress(client, name_substr, duration, interval=1):
     """
     samples = []
     end = time.time() + duration
+    elapsed = 0
     while time.time() < end:
-        for event in find_events(client, name_substr, event_type="progress"):
+        batch = find_events(client, name_substr, event_type="progress")
+        for event in batch:
             samples.append(
                 {
                     "ts": time.time(),
@@ -101,7 +132,17 @@ def poll_progress(client, name_substr, duration, interval=1):
                     "id": event.get("id", ""),
                 }
             )
+        if batch:
+            log.info(
+                "[poll_progress %ss/%ss] %s samples+=%s last=%s",
+                elapsed,
+                duration,
+                name_substr,
+                len(batch),
+                batch[-1].get("message", ""),
+            )
         time.sleep(interval)
+        elapsed += interval
     return samples
 
 
@@ -130,12 +171,21 @@ def assert_monotonic(samples, max_back_pct=5.0):
 def event_has_eta_or_rate(event):
     """True if message mentions ETA or rate-like telemetry."""
     msg = (event or {}).get("message", "") or ""
-    return bool(re.search(r"(eta|remaining|objs?/s|objects?/s|per second)", msg, re.I))
+    return bool(ETA_OR_RATE_RE.search(msg))
 
 
-def wait_pid_exit(client, pid, timeout=3600, interval=5):
+def text_has_eta_or_rate(text):
+    """True if console/log text mentions ETA, rate, or percent progress."""
+    return bool(ETA_OR_RATE_RE.search(text or ""))
+
+
+def wait_pid_exit(client, pid, timeout=3600, interval=DEFAULT_PID_POLL_INTERVAL):
     """Wait until PID is gone on client. Returns True if exited, False on timeout."""
+    if not pid:
+        log.warning("wait_pid_exit called with empty pid")
+        return False
     end = time.time() + timeout
+    elapsed = 0
     while time.time() < end:
         out, _ = client.exec_command(
             sudo=True,
@@ -143,14 +193,48 @@ def wait_pid_exit(client, pid, timeout=3600, interval=5):
             check_ec=False,
         )
         if out.strip().splitlines()[-1].strip() != "0":
+            log.info("pid %s exited after %ss", pid, elapsed)
             return True
+        if elapsed == 0 or elapsed % 60 == 0:
+            log.info(
+                "[wait_pid_exit %ss/%ss] pid=%s still running",
+                elapsed,
+                timeout,
+                pid,
+            )
         time.sleep(interval)
+        elapsed += interval
+    log.error("pid %s still running after %ss", pid, timeout)
     return False
 
 
-def read_scan_log(client, log_path, tail=80):
+def read_scan_log(client, log_path, tail=DEFAULT_SCAN_LOG_TAIL):
     """Return last lines of a background scan log."""
+    if not log_path:
+        return ""
     out, _ = client.exec_command(
-        sudo=True, cmd=f"tail -n {tail} {log_path} 2>/dev/null || true", check_ec=False
+        sudo=True,
+        cmd=f"tail -n {int(tail)} '{log_path}' 2>/dev/null || true",
+        check_ec=False,
     )
     return out or ""
+
+
+def log_scan_console(label, console):
+    """
+    Emit the full data-scan console capture so ETA/progress lines are reviewable.
+    """
+    text = console or ""
+    log.info(
+        "%s: scan console bytes=%s eta_or_rate=%s",
+        label,
+        len(text),
+        text_has_eta_or_rate(text),
+    )
+    if not text.strip():
+        log.warning("%s: scan console empty", label)
+        return
+    log.info("%s: ----- begin data-scan console -----", label)
+    for line in text.splitlines():
+        log.info("%s: %s", label, line)
+    log.info("%s: ----- end data-scan console -----", label)

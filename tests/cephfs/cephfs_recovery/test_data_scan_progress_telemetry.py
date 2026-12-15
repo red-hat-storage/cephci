@@ -25,11 +25,19 @@ from utility.log import Log
 
 log = Log(__name__)
 
+# Bounded waits for CI (seconds).
+SCAN_PID_TIMEOUT = 3600
+EVENT_WAIT_TIMEOUT = 120
+SCRUB_WAIT_TIMEOUT = 300
+SCRUB_POLL_INTERVAL = 5
+MDS_ACTIVE_POLL_INTERVAL = 5
+MAX_PROGRESS_BACK_PCT = 5.0
+
 
 def _run_phase_with_progress(client, recovery, fs_name, ops, poll_secs=60):
     progress_utils.clear_progress_events(client)
     handle = recovery.data_scan(
-        client, fs_name=fs_name, ops=ops, background=True, timeout=3600
+        client, fs_name=fs_name, ops=ops, background=True, timeout=SCAN_PID_TIMEOUT
     )
     if not handle:
         raise RuntimeError(f"failed to start background scan op={ops}")
@@ -38,11 +46,15 @@ def _run_phase_with_progress(client, recovery, fs_name, ops, poll_secs=60):
         "inodes": "scan_inodes",
         "links": "scan_links",
     }[ops]
-    event = progress_utils.wait_for_event(client, name, timeout=120, event_type="all")
+    event = progress_utils.wait_for_event(
+        client, name, timeout=EVENT_WAIT_TIMEOUT, event_type="all"
+    )
     samples = progress_utils.poll_progress(
         client, name, duration=min(poll_secs, 60), interval=2
     )
-    progress_utils.wait_pid_exit(client, handle["pid"], timeout=3600)
+    exited = progress_utils.wait_pid_exit(
+        client, handle["pid"], timeout=SCAN_PID_TIMEOUT
+    )
     console = progress_utils.read_scan_log(client, handle["log"])
     completed = progress_utils.find_events(client, name, event_type="completed")
     return {
@@ -51,6 +63,8 @@ def _run_phase_with_progress(client, recovery, fs_name, ops, poll_secs=60):
         "samples": samples,
         "console": console,
         "completed": completed,
+        "exited": exited,
+        "scan_log": handle.get("log"),
     }
 
 
@@ -59,9 +73,13 @@ def _check_single_worker_phases(client, recovery, fs_name):
     for ops in ("extents", "inodes", "links"):
         res = _run_phase_with_progress(client, recovery, fs_name, ops)
         name = res["name"]
+        if not res.get("exited"):
+            errors.append(f"{name}: scan pid did not exit within timeout")
         if res["event"] is None and not res["completed"]:
             errors.append(f"progress event missing for {name}")
-        ok, detail = progress_utils.assert_monotonic(res["samples"], max_back_pct=5.0)
+        ok, detail = progress_utils.assert_monotonic(
+            res["samples"], max_back_pct=MAX_PROGRESS_BACK_PCT
+        )
         if res["samples"] and not ok:
             errors.append(f"{name} monotonic: {detail}")
         final = res["completed"][0] if res["completed"] else res["event"]
@@ -73,12 +91,20 @@ def _check_single_worker_phases(client, recovery, fs_name):
             errors.append(f"empty console log for {name}")
         msg = (final or {}).get("message", "") if final else ""
         log.info(
-            f"{name}: event={bool(final)} samples={len(res['samples'])} "
-            f"eta_or_rate={progress_utils.event_has_eta_or_rate(final) if final else False}"
+            "%s: event=%s samples=%s mgr_eta_or_rate=%s console_eta_or_rate=%s "
+            "log=%s",
+            name,
+            bool(final),
+            len(res["samples"]),
+            (progress_utils.event_has_eta_or_rate(final) if final else False),
+            progress_utils.text_has_eta_or_rate(res["console"]),
+            res.get("scan_log"),
         )
-        log.info(f"{name}: full progress event message={msg!r}")
+        log.info("%s: full mgr progress event message=%r", name, msg)
         if final:
-            log.info(f"{name}: full progress event={final}")
+            log.info("%s: full mgr progress event=%s", name, final)
+        # Full data-scan command/console output for ETA + progress verification.
+        progress_utils.log_scan_console(name, res["console"])
     return errors
 
 
@@ -162,29 +188,46 @@ def _check_alternate_pool(client, recovery, fs_name, data_pool):
 
 def _wait_active_mds(client, fs_name, timeout=300):
     end = time.time() + timeout
+    elapsed = 0
     while time.time() < end:
         out, _ = client.exec_command(
             sudo=True, cmd=f"ceph fs status {fs_name} -f json", check_ec=False
         )
         try:
             data = json.loads(out)
-        except Exception:
-            time.sleep(5)
+        except Exception as ex:
+            log.warning(
+                "[wait_active_mds %ss/%ss] fs status json parse failed: %s",
+                elapsed,
+                timeout,
+                ex,
+            )
+            time.sleep(MDS_ACTIVE_POLL_INTERVAL)
+            elapsed += MDS_ACTIVE_POLL_INTERVAL
             continue
         active = [m for m in data.get("mdsmap", []) if m.get("state") == "active"]
         if active:
+            log.info("active MDS for %s after %ss: %s", fs_name, elapsed, active)
             return active
-        time.sleep(5)
+        log.info(
+            "[wait_active_mds %ss/%ss] no active MDS yet for %s",
+            elapsed,
+            timeout,
+            fs_name,
+        )
+        time.sleep(MDS_ACTIVE_POLL_INTERVAL)
+        elapsed += MDS_ACTIVE_POLL_INTERVAL
+    log.error("no active MDS for %s within %ss", fs_name, timeout)
     return []
 
 
 def _check_joinable_and_scrub(client, recovery, fs_name):
     # ensure scan path complete then bring FS online
-    recovery.data_scan(client, fs_name=fs_name, ops="extents", timeout=3600)
-    recovery.data_scan(client, fs_name=fs_name, ops="inodes", timeout=3600)
-    recovery.data_scan(client, fs_name=fs_name, ops="links", timeout=3600)
+    recovery.data_scan(client, fs_name=fs_name, ops="extents", timeout=SCAN_PID_TIMEOUT)
+    recovery.data_scan(client, fs_name=fs_name, ops="inodes", timeout=SCAN_PID_TIMEOUT)
+    recovery.data_scan(client, fs_name=fs_name, ops="links", timeout=SCAN_PID_TIMEOUT)
     set_joinable(client, fs_name, True)
-    active = _wait_active_mds(client, fs_name, timeout=300)
+    active = _wait_active_mds(client, fs_name, timeout=SCRUB_WAIT_TIMEOUT)
     if not active:
         return "no active MDS after joinable true"
     # Prefer MDS whose name matches the FS (mds.<fs_name>); fall back to fs:rank.
@@ -203,14 +246,31 @@ def _check_joinable_and_scrub(client, recovery, fs_name):
         sudo=True,
         cmd=f"ceph tell mds.{mds_target} scrub start / recursive,repair,force",
     )
-    end = time.time() + 300
+    end = time.time() + SCRUB_WAIT_TIMEOUT
+    elapsed = 0
+    scrub_done = False
     while time.time() < end:
         out, _ = client.exec_command(
             sudo=True, cmd=f"ceph tell mds.{mds_target} scrub status", check_ec=False
         )
-        if "no active scrubs" in (out or "").lower() or "idle" in (out or "").lower():
+        status = (out or "").lower()
+        log.info(
+            "[scrub_wait %ss/%ss] mds.%s status=%s",
+            elapsed,
+            SCRUB_WAIT_TIMEOUT,
+            mds_target,
+            (out or "").strip()[:200],
+        )
+        if "no active scrubs" in status or "idle" in status:
+            scrub_done = True
             break
-        time.sleep(5)
+        time.sleep(SCRUB_POLL_INTERVAL)
+        elapsed += SCRUB_POLL_INTERVAL
+    if not scrub_done:
+        return (
+            f"scrub did not become idle within {SCRUB_WAIT_TIMEOUT}s "
+            f"on mds.{mds_target}"
+        )
     dmg_out, _ = client.exec_command(
         sudo=True, cmd=f"ceph tell mds.{mds_target} damage ls", check_ec=False
     )
@@ -219,9 +279,11 @@ def _check_joinable_and_scrub(client, recovery, fs_name):
         try:
             if json.loads(dmg_out):
                 return f"damage entries present: {dmg_out}"
-        except Exception:
+        except Exception as ex:
+            log.warning("damage ls json parse failed: %s raw=%s", ex, dmg_out)
             if "damage" in dmg_out.lower() and "0" not in dmg_out:
                 return f"unexpected damage output: {dmg_out}"
+    log.info("joinable+scrub checks OK for %s", fs_name)
     return None
 
 

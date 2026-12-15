@@ -73,12 +73,15 @@ def _tc_mgr_fail(client, recovery, common, fs_name):
     progress_utils.clear_progress_events(client)
     common.enable_mgr_module(client, "cli_api", conf_enabled="mgr/cli_api/enabled")
     handle = recovery.data_scan(client, fs_name=fs_name, ops="inodes", background=True)
+    if not handle:
+        return "failed to start background scan for mgr-fail case"
     progress_utils.wait_for_event(client, "scan_inodes", timeout=90)
     client.exec_command(sudo=True, cmd="ceph mgr fail", check_ec=False)
     time.sleep(8)
     common.enable_mgr_module(client, "cli_api", conf_enabled="mgr/cli_api/enabled")
     exited = progress_utils.wait_pid_exit(client, handle["pid"], timeout=3600)
     console = progress_utils.read_scan_log(client, handle["log"])
+    progress_utils.log_scan_console("mgr_fail", console)
     if not exited:
         return "scan did not finish after mgr fail"
     if "Traceback" in console and "abort" in console.lower():
@@ -115,6 +118,8 @@ def _tc_pool_unavailable_no_false_100(client, recovery, common, fs_name, data_po
         scan_log="/tmp/ds_fault_pool.log",
         pid_file="/tmp/ds_fault_pool.pid",
     )
+    if not handle:
+        return "failed to start background scan for pool-unavailable case"
     progress_utils.wait_for_event(
         client, "scan_extents", timeout=120, event_type="progress"
     )
@@ -132,10 +137,11 @@ def _tc_pool_unavailable_no_false_100(client, recovery, common, fs_name, data_po
     )
     progress_utils.wait_pid_exit(client, handle["pid"], timeout=600)
     console = progress_utils.read_scan_log(client, handle["log"])
+    progress_utils.log_scan_console("pool_unavailable", console)
     completed = progress_utils.find_events(
         client, "scan_extents", event_type="completed"
     )
-    _ = progress_utils.sample_progress_events(client)
+    progress_utils.sample_progress_events(client)
     false_100 = [
         e
         for e in completed
