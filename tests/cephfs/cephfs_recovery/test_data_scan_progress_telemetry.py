@@ -108,47 +108,82 @@ def _check_single_worker_phases(client, recovery, fs_name):
     return errors
 
 
-def _check_multi_worker(client, recovery, fs_name, worker_m=4):
+def _run_multi_worker_phase(client, recovery, fs_name, ops, worker_m=4):
+    """Start worker_m background workers for one scan phase; log each console."""
+    name = {
+        "extents": "scan_extents",
+        "inodes": "scan_inodes",
+        "links": "scan_links",
+    }[ops]
     progress_utils.clear_progress_events(client)
     handles = []
     for n in range(worker_m):
+        log.info("starting multi-worker %s worker_n=%s worker_m=%s", name, n, worker_m)
         handles.append(
             recovery.data_scan(
                 client,
                 fs_name=fs_name,
-                ops="extents",
+                ops=ops,
                 background=True,
                 worker_n=n,
                 worker_m=worker_m,
-                scan_log=f"/tmp/ds_prog_w{n}.log",
-                pid_file=f"/tmp/ds_prog_w{n}.pid",
+                scan_log=f"/tmp/ds_prog_{ops}_w{n}.log",
+                pid_file=f"/tmp/ds_prog_{ops}_w{n}.pid",
             )
         )
-    samples = progress_utils.poll_progress(
-        client, "scan_extents", duration=45, interval=2
-    )
-    events = progress_utils.find_events(client, "scan_extents", event_type="all")
-    for handle in handles:
-        if handle:
-            progress_utils.wait_pid_exit(client, handle["pid"], timeout=3600)
+    samples = progress_utils.poll_progress(client, name, duration=45, interval=2)
+    events = progress_utils.find_events(client, name, event_type="all")
+    for n, handle in enumerate(handles):
+        if not handle:
+            return f"{name}: worker {n} failed to start"
+        if not progress_utils.wait_pid_exit(
+            client, handle["pid"], timeout=SCAN_PID_TIMEOUT
+        ):
+            return f"{name}: worker {n} pid {handle['pid']} did not exit"
+        console = progress_utils.read_scan_log(client, handle["log"])
+        progress_utils.log_scan_console(f"{name}_w{n}", console)
     ids = {e.get("id") for e in events}
-    log.info(f"multi-worker events={len(events)} ids={len(ids)} samples={len(samples)}")
+    log.info(
+        "multi-worker %s: events=%s ids=%s samples=%s",
+        name,
+        len(events),
+        len(ids),
+        len(samples),
+    )
     if len(ids) < worker_m and len(events) < worker_m:
-        return f"expected ~{worker_m} worker events, got {len(events)} ids={ids}"
+        return (
+            f"{name}: expected ~{worker_m} worker events, "
+            f"got {len(events)} ids={ids}"
+        )
+    return None
+
+
+def _check_multi_worker(client, recovery, fs_name, worker_m=4):
+    # Same multi-worker pattern for extents and inodes (with per-worker console logs).
+    for ops in ("extents", "inodes"):
+        err = _run_multi_worker_phase(client, recovery, fs_name, ops, worker_m=worker_m)
+        if err:
+            return err
     return None
 
 
 def _check_monotonic_inodes(client, recovery, fs_name):
     progress_utils.clear_progress_events(client)
     handle = recovery.data_scan(client, fs_name=fs_name, ops="inodes", background=True)
+    if not handle:
+        return "failed to start single-worker scan_inodes"
     progress_utils.wait_for_event(client, "scan_inodes", timeout=90)
     samples = progress_utils.poll_progress(
         client, "scan_inodes", duration=40, interval=1
     )
-    if handle:
-        progress_utils.wait_pid_exit(client, handle["pid"], timeout=3600)
+    if not progress_utils.wait_pid_exit(
+        client, handle["pid"], timeout=SCAN_PID_TIMEOUT
+    ):
+        return f"scan_inodes pid {handle['pid']} did not exit"
+    console = progress_utils.read_scan_log(client, handle["log"])
+    progress_utils.log_scan_console("scan_inodes_single", console)
     ok, detail = progress_utils.assert_monotonic(samples, max_back_pct=5.0)
-    log.info(f"monotonic inodes: {detail} samples={len(samples)}")
+    log.info("monotonic inodes: %s samples=%s", detail, len(samples))
     if samples and not ok:
         return detail
     return None
