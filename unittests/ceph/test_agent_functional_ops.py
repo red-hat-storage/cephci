@@ -13,9 +13,9 @@ import sys
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.join(REPO, "tests", "cephadm"))
 
-from cephadm_agent.utils import functional_ops as fo  # noqa: E402
-
 import unittest  # noqa: E402
+
+from cephadm_agent.utils import functional_ops as fo  # noqa: E402
 
 
 class TestPacingFormulas(unittest.TestCase):
@@ -117,7 +117,9 @@ class TestSumSkippedCounters(unittest.TestCase):
         self.assertEqual(fo.sum_skipped_counters(stats), 15)
 
     def test_nested_lists_and_absence(self):
-        self.assertEqual(fo.sum_skipped_counters({"a": [{"skipped": 1}, {"skipped": 2}]}), 3)
+        self.assertEqual(
+            fo.sum_skipped_counters({"a": [{"skipped": 1}, {"skipped": 2}]}), 3
+        )
         self.assertEqual(fo.sum_skipped_counters({}), 0)
         self.assertEqual(fo.sum_skipped_counters(None), 0)
         # a bare 'skipped' key with a non-numeric value is ignored

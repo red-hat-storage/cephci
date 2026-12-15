@@ -267,7 +267,11 @@ def run_listener_exit_contract_test(ceph_cluster, installer):
     svc_content, _ = target_node.exec_command(
         sudo=True, cmd=f"cat {svc_file} 2>/dev/null || systemctl cat {service_name}"
     )
-    for needle in ("StartLimitInterval=30min", "StartLimitBurst=5", "Restart=on-failure"):
+    for needle in (
+        "StartLimitInterval=30min",
+        "StartLimitBurst=5",
+        "Restart=on-failure",
+    ):
         assert needle in svc_content, (
             f"Agent unit file missing '{needle}' (PR366 start-limit contract): "
             f"{svc_content[:400]}"
@@ -332,9 +336,9 @@ def run_listener_exit_contract_test(ceph_cluster, installer):
             check_ec=False,
         )
 
-    assert wait_for_agent_running(installer, hostname, timeout=180), (
-        f"Agent on {hostname} did not return to running after recovery"
-    )
+    assert wait_for_agent_running(
+        installer, hostname, timeout=180
+    ), f"Agent on {hostname} did not return to running after recovery"
     assert wait_for_health_warning(
         installer, AGENT_HEALTH_WARNING, timeout=300, interval=15, expect_present=False
     ), "CEPHADM_AGENT_DOWN did not clear after agent recovery"
