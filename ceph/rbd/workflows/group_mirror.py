@@ -10,8 +10,7 @@ log = Log(__name__)
 # Standalone image mirror snap names end in a UUID; prior-group mirror snaps
 # embed a non-UUID group snap token (e.g. 54_6d68ed4475b6_8d865af37508).
 _UUID_SUFFIX_RE = re.compile(
-    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
-    r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-" r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
 )
 
 
@@ -878,9 +877,7 @@ def prune_prior_group_mirror_snaps(rbd, image_spec):
       rbd snap rm --snap-id <id> <image>
     for leftover group mirror snaps from the previous group.
     """
-    out, err = rbd.snap.ls(
-        **{"image-spec": image_spec, "all": True, "format": "json"}
-    )
+    out, err = rbd.snap.ls(**{"image-spec": image_spec, "all": True, "format": "json"})
     if err and "error" in str(err).lower():
         raise Exception(f"Failed snap ls --all on {image_spec}: {err}")
     try:
@@ -903,9 +900,7 @@ def prune_prior_group_mirror_snaps(rbd, image_spec):
             snap.get("name"),
             image_spec,
         )
-        _, rm_err = rbd.snap.rm(
-            **{"snap-spec": image_spec, "snap-id": snap_id}
-        )
+        _, rm_err = rbd.snap.rm(**{"snap-spec": image_spec, "snap-id": snap_id})
         if rm_err and (
             "error" in str(rm_err).lower() or "failed" in str(rm_err).lower()
         ):
@@ -1001,9 +996,7 @@ def wait_for_peer_image_mirror_state(
     )
 
 
-def wait_for_image_replay_idle(
-    rbd_secondary, image_spec, timeout=300, poll_interval=5
-):
+def wait_for_image_replay_idle(rbd_secondary, image_spec, timeout=300, poll_interval=5):
     """
     Wait until secondary `rbd mirror image status` reports replay_state idle
     in the description (snapshot-mode image mirroring after a mirror snap).
@@ -1048,9 +1041,7 @@ def _latest_primary_mirror_snap_id(rbd, image_spec):
     """
     Return the newest primary mirror snap id from `rbd snap ls --all`.
     """
-    out, err = rbd.snap.ls(
-        **{"image-spec": image_spec, "all": True, "format": "json"}
-    )
+    out, err = rbd.snap.ls(**{"image-spec": image_spec, "all": True, "format": "json"})
     if err and "error" in str(err).lower():
         raise Exception(f"Failed snap ls --all on {image_spec}: {err}")
     try:
@@ -1075,9 +1066,7 @@ def _latest_primary_mirror_snap_id(rbd, image_spec):
             if snap_id is not None:
                 primary_ids.append(str(snap_id))
     if not primary_ids:
-        raise Exception(
-            f"No primary mirror snap found on {image_spec} after snapshot"
-        )
+        raise Exception(f"No primary mirror snap found on {image_spec} after snapshot")
     # snap ls order is creation order; the last primary mirror snap is newest.
     return primary_ids[-1]
 
@@ -1146,9 +1135,7 @@ def mirror_image_snapshot_add_and_wait_sync(
     """
     out, err = rbd_primary.mirror.image.snapshot(**{"image-spec": image_spec})
     if err and _cli_err_is_fatal_local(err):
-        raise Exception(
-            f"Failed mirror image snapshot on {image_spec}: {err}"
-        )
+        raise Exception(f"Failed mirror image snapshot on {image_spec}: {err}")
     log.info("Created mirror image snapshot on %s: out=%s err=%s", image_spec, out, err)
 
     # Allow the snap to appear in snap ls before we pick the id.
@@ -1285,9 +1272,7 @@ def assert_image_mirroring_disabled(rbd, image_spec):
             f"Unexpected mirror image status error for {image_spec}: {status_err}"
         )
     state = json.loads(status_out or "{}").get("state", "")
-    raise Exception(
-        f"Expected mirroring disabled on {image_spec} ; got state: {state}"
-    )
+    raise Exception(f"Expected mirroring disabled on {image_spec} ; got state: {state}")
 
 
 def wait_until_image_mirror_disable_allowed(
@@ -1365,9 +1350,7 @@ def wait_for_group_membership(
         primary_set = get_group_image_spec_set(rbd_primary, **group_kw)
         secondary_set = get_group_image_spec_set(rbd_secondary, **group_kw)
         if primary_set == expected and secondary_set == expected:
-            log.info(
-                "Group membership converged on both sites to %s", sorted(expected)
-            )
+            log.info("Group membership converged on both sites to %s", sorted(expected))
             return primary_set
         log.info(
             "Waiting for membership converge expected=%s primary=%s secondary=%s",
@@ -1448,9 +1431,7 @@ def attach_group_image_and_verify(rbd, **kw):
         "cannot add mirror enabled image to group",
     )
     if any(msg in combined for msg in legacy_forbid):
-        raise Exception(
-            "attach rejected with legacy forbid string: " + combined
-        )
+        raise Exception("attach rejected with legacy forbid string: " + combined)
     if kw.get("image-spec") not in get_group_image_spec_set(rbd, **kw):
         raise Exception(
             "Image "
@@ -1481,9 +1462,7 @@ def detach_group_image_and_verify(rbd, **kw):
         raise Exception("Error detaching image from group: " + err)
     combined = f"{out or ''} {err or ''}"
     if "cannot remove image from mirror enabled group" in combined:
-        raise Exception(
-            "detach rejected with legacy forbid string: " + combined
-        )
+        raise Exception("detach rejected with legacy forbid string: " + combined)
     if kw.get("image-spec") in get_group_image_spec_set(rbd, **kw):
         raise Exception(
             "Image "
