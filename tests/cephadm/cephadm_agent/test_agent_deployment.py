@@ -7,12 +7,14 @@ from cephadm_agent.helpers import (
     AGENT_HEALTH_WARNING,
     DEFAULT_AGENT_DOWN_TIMEOUT,
     DEFAULT_AGENT_REFRESH,
+    agent_daemon_dir,
     agent_service_name,
     ensure_agent_running_on_all,
     get_agent_daemons,
     get_fsid,
     get_node_for_host,
     log,
+    pick_non_active_mgr_agent_host,
     setup_run,
     shell,
     wait_for_agent_running,
@@ -242,11 +244,109 @@ def run_systemd_validation_test(ceph_cluster, installer):
     )
 
 
+def run_listener_exit_contract_test(ceph_cluster, installer):
+    """PR366 A9: the agent exits when its listener can't start.
+
+    The generated unit carries StartLimitInterval=30min /
+    StartLimitBurst=5: a broken listener key must crash-loop the agent
+    into a FAILED unit (not linger as a healthy-looking reporter), and
+    restoring the key + `systemctl reset-failed` must recover it.
+    """
+    log.info("=== TEST: A9 - agent exits when listener cannot start (start limit) ===")
+
+    hostname = pick_non_active_mgr_agent_host(installer, ceph_cluster)
+    target_node = get_node_for_host(ceph_cluster, hostname)
+    assert target_node is not None, f"Could not find node object for {hostname}"
+
+    fsid = get_fsid(installer)
+    service_name = agent_service_name(fsid, hostname)
+    agent_dir = agent_daemon_dir(fsid, hostname)
+    svc_file = f"/etc/systemd/system/ceph-{fsid}@agent.{hostname}.service"
+
+    # Step 1: the unit carries the PR366 start-limit contract.
+    svc_content, _ = target_node.exec_command(
+        sudo=True, cmd=f"cat {svc_file} 2>/dev/null || systemctl cat {service_name}"
+    )
+    for needle in ("StartLimitInterval=30min", "StartLimitBurst=5", "Restart=on-failure"):
+        assert needle in svc_content, (
+            f"Agent unit file missing '{needle}' (PR366 start-limit contract): "
+            f"{svc_content[:400]}"
+        )
+    log.info(f"Unit file carries the start-limit contract on {hostname}")
+
+    # Step 2: break the listener key and crash-loop the unit into FAILED.
+    target_node.exec_command(
+        sudo=True,
+        cmd=f"cp {agent_dir}/listener.key {agent_dir}/listener.key.cephpi_bak "
+        f"&& : > {agent_dir}/listener.key",
+    )
+    try:
+        target_node.exec_command(
+            sudo=True, cmd=f"systemctl restart {service_name}", timeout=60
+        )
+        failed = False
+        end = time.time() + 420
+        while time.time() < end:
+            state, _ = target_node.exec_command(
+                sudo=True,
+                cmd=f"systemctl is-failed {service_name}",
+                check_ec=False,
+            )
+            if (state or "").strip() == "failed":
+                failed = True
+                break
+            time.sleep(10)
+        assert failed, (
+            "Agent unit never reached the FAILED state within 420s after its "
+            "listener key was truncated (StartLimitBurst=5/30min not enforced)"
+        )
+        log.info("Agent unit reached FAILED after crash-looping on the broken key")
+
+        # No agent process should survive while the unit is failed: the
+        # agent must exit rather than report without its listener.
+        ps_out, _ = target_node.exec_command(
+            sudo=True,
+            cmd="ps aux | grep -E 'cephadm.*agent' | grep -v grep || echo NONE",
+            check_ec=False,
+        )
+        log.info(f"Agent processes while unit FAILED: {ps_out.strip()[:200]}")
+        assert "NONE" in ps_out, (
+            "An agent process is still alive with a broken listener — the "
+            "agent must exit when its listener can't start"
+        )
+
+        # Step 3: restore + reset-failed + start recovers the daemon.
+        target_node.exec_command(
+            sudo=True,
+            cmd=f"mv {agent_dir}/listener.key.cephpi_bak {agent_dir}/listener.key "
+            f"&& systemctl reset-failed {service_name} "
+            f"&& systemctl start {service_name}",
+            timeout=60,
+        )
+    finally:
+        # belt and braces: always try to restore the listener key
+        target_node.exec_command(
+            sudo=True,
+            cmd=f"[ -f {agent_dir}/listener.key.cephpi_bak ] && "
+            f"mv {agent_dir}/listener.key.cephpi_bak {agent_dir}/listener.key || true",
+            check_ec=False,
+        )
+
+    assert wait_for_agent_running(installer, hostname, timeout=180), (
+        f"Agent on {hostname} did not return to running after recovery"
+    )
+    assert wait_for_health_warning(
+        installer, AGENT_HEALTH_WARNING, timeout=300, interval=15, expect_present=False
+    ), "CEPHADM_AGENT_DOWN did not clear after agent recovery"
+    log.info("PASS: agent exits on listener failure, unit fails after burst, recovers")
+
+
 TEST_REGISTRY = {
     "deployment": run_deployment_test,
     "restart": run_restart_test,
     "agent_toggle": run_agent_toggle_test,
     "systemd_validation": run_systemd_validation_test,
+    "listener_exit_contract": run_listener_exit_contract_test,
 }
 
 
