@@ -35,11 +35,13 @@ after each failover — TC2 on the new active mgr host plus a sample of agent
 hosts (`check_host_sample`, default 3), TC5 on the new active mgr host per
 round — via `time_check_host_on_nodes()` in `scale_helpers.py`.
 
-## Single-burst scale suites (249 / 414 nodes)
+## Single-burst scale suites (249 / 591 nodes)
 
-`suites/<release>/scale/agent/tier3-cephadm-agent-scale-{249,414}.yaml` with
-`conf/<release>/scale/agent/{249,414}-node-agent-scale.yaml` (3 zones; see the
-conf headers for the per-zone shape). One scenario, two sizes:
+`suites/<release>/scale/agent/tier3-cephadm-agent-scale-{249,591}.yaml` with
+`conf/<release>/scale/agent/{249,591}-node-agent-scale.yaml` (3 zones; see the
+conf headers for the per-zone shape). One scenario, two sizes — the 591
+layout is RGW-only (`mds_count`/`nfs_clusters` are 0, so TC-B2 skips the
+MDS/NFS deployments, and per-zone haproxy fronts the RGW daemons):
 
 - **TC-B1** `test_agent_scale_burst_deploy.py` — ALL non-client hosts added
   with ONE `ceph orch apply -i` host spec (single burst, labels derived from
@@ -126,8 +128,9 @@ state machine) is in `unittests/ceph/test_agent_scale_burst.py`.
 
 Topology numbers come from the cluster conf (roles + `location` zone
 labels); `scale.*` in the suite yaml only carries counts/knobs for
-verification and timeouts, so the 249 and 414 suites differ only in those
-numbers. Timing artifacts use the same collate helper as the regression
+verification and timeouts, so the 249 and 591 suites differ only in those
+numbers (plus the 591 RGW-only shape noted above). Timing artifacts use the
+same collate helper as the regression
 suite (`agent_scale_timings*.json` / `.html`), including per-orch-op
 durations and mgr RSS summaries.
 

@@ -1,5 +1,5 @@
 """
-Shared ops for the cephadm-agent single-burst scale suites (249/414 nodes).
+Shared ops for the cephadm-agent single-burst scale suites (249/591 nodes).
 
 Suite layout (see suites/<release>/scale/agent/tier3-cephadm-agent-scale-*.yaml
 and conf/<release>/scale/agent/<N>-node-agent-scale.yaml):
@@ -468,7 +468,7 @@ def retarget_sample_hosts(ceph_cluster, installer, scale: Dict[str, Any]) -> Lis
     """
     Zone-spread sample of running agent hostnames for retarget checks.
 
-    At 249/414 hosts checking every agent.json is slow; the default sample
+    At 249/591 hosts checking every agent.json is slow; the default sample
     spreads retarget_sample_limit across the conf's zones (0 = all agents).
     """
     agents = sorted(running_agent_hostnames(installer))

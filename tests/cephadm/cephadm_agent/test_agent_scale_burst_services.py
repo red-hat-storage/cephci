@@ -1,5 +1,5 @@
 """
-TC-B2 — Protocol services on the burst-deployed cluster (249/414 nodes).
+TC-B2 — Protocol services on the burst-deployed cluster (249/591 nodes).
 
 Deploys and validates the required services on top of TC-B1:
 

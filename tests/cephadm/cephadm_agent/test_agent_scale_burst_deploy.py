@@ -1,5 +1,5 @@
 """
-TC-B1 — Single-burst cluster deployment with the cephadm agent (249/414 nodes).
+TC-B1 — Single-burst cluster deployment with the cephadm agent (249/591 nodes).
 
 Bootstrap already added the first host (installer, use_agent=true). This case
 adds every remaining non-client node with ONE `ceph orch apply -i` host spec
