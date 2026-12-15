@@ -380,7 +380,7 @@ def create_nfs_export_for_path(client, fs_name, cluster_name, export_bind, subvo
     """
     cmd = (
         f"ceph nfs export create {fs_name} {cluster_name} {export_bind} "
-        f"{fs_name} --path={subvol_path}"
+        f"{fs_name} --path={subvol_path} --squash=none"
     )
     client.exec_command(sudo=True, cmd=cmd)
     log.info(
@@ -673,6 +673,7 @@ def setup_nfs_cluster(
     rdma_port=None,
     enable_virtual_server=False,
     skip_mount=False,
+    squash="none",
 ):
     """Set up an NFS-Ganesha cluster with exports and client mounts.
 
@@ -710,6 +711,16 @@ def setup_nfs_cluster(
             if not specified.
         enable_virtual_server (bool): Pass ``--enable-virtual-server`` on
             ``ceph nfs cluster create``.
+        squash (str): Value for ``--squash`` on ``ceph nfs export
+            create``.  Defaults to ``none`` so root keeps ownership
+            of the mount root regardless of the mgr default (which
+            changed to ``root_squash`` in newer composes; see
+            ceph tracker 75874 / ceph PR 68221). NOTE: this pins the
+            pre-21.1.1-22 semantics deliberately. When product
+            documentation/deprecation completes the default change,
+            suites that still need root on the mount keep passing
+            ``none`` explicitly; only suites that want the new
+            default should omit it.
         skip_mount (bool): Create exports only; skip client mounts.
     """
     # Get ceph cluter object and setup start time
@@ -787,7 +798,11 @@ def setup_nfs_cluster(
     for client in loop_clients:
         export_name = "{export}_{i}".format(export=export, i=i)
         Ceph(client).nfs.export.create(
-            fs_name=fs_name, nfs_name=nfs_name, nfs_export=export_name, fs=fs
+            fs_name=fs_name,
+            nfs_name=nfs_name,
+            nfs_export=export_name,
+            fs=fs,
+            squash=squash,
         )
         i += 1
         all_exports = Ceph(client).nfs.export.ls(nfs_name)
@@ -1009,6 +1024,7 @@ def setup_custom_nfs_cluster_multi_export_client(
     active_standby=None,
     enable_virtual_server=False,
     skip_mount=False,
+    squash="none",
     **kwargs,
 ):
     # Get ceph cluter object and setup start time
@@ -1073,6 +1089,7 @@ def setup_custom_nfs_cluster_multi_export_client(
                 nfs_name=nfs_name,
                 nfs_export=export_name,
                 fs=fs,
+                squash=squash,
                 **({"enctag": kwargs["enctag"]} if "enctag" in kwargs else {}),
             )
             all_exports = Ceph(clients[0]).nfs.export.ls(nfs_name)
@@ -2918,6 +2935,38 @@ def nfs_log_parser(client, nfs_node, nfs_name, expect_list=None, expect_quiet=Fa
                     nfs_conf = node.exec_command(sudo=True, cmd=f"cat {nfs_conf}")[0]
                     log.info(
                         "\n Ganesha Conf for {0}: \n \n {1}".format(nfs_name, nfs_conf)
+                    )
+
+                # Dump every export definition (rados EXPORT blocks) for this
+                # cluster. The ganesha.conf above is only the daemon stub; the
+                # per-export squash/access_type live in these JSON objects.
+                try:
+                    log.info(
+                        "\n\n"
+                        + "-" * 30
+                        + f"Fetching export info for cluster {nfs_name}"
+                        + "-" * 30
+                    )
+                    all_exports = Ceph(client).nfs.export.ls(nfs_name)
+                    if isinstance(all_exports, str):
+                        try:
+                            all_exports = json.loads(all_exports)
+                        except Exception:
+                            all_exports = [
+                                x.strip() for x in all_exports.splitlines() if x.strip()
+                            ]
+                    for exp in all_exports or []:
+                        exp_info = Ceph(client).nfs.export.get(nfs_name, exp)
+                        log.info(
+                            "\n Export info for {0}{1}: \n \n {2}".format(
+                                nfs_name, exp, exp_info
+                            )
+                        )
+                except Exception as ex:
+                    log.info(
+                        "Export info collection failed for %s (non-fatal): %s",
+                        nfs_name,
+                        ex,
                     )
 
                 for container, logs in zip(nfs_containers_deatail, container_logs):

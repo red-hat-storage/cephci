@@ -77,6 +77,7 @@ def run(ceph_cluster, **kw):
         nfs_name=nfs_name,
         nfs_export=nfs_lock_export,
         fs=fs_name,
+        squash="none",
     )
 
     # Mount the export on 2 clients in parallel
