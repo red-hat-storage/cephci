@@ -240,7 +240,7 @@ def create_nodes(
             --custom-config ibmc_vpc=ci-vpc-01
             --custom-config ibmc_profile=bx2-2x8
             --custom-config ocpvirt_namespace=rdu3_ceph_jenkins
-            --custom-config ocpvirt_profile=cx1.2xlarge  # optional; default o1.large
+            --custom-config ocpvirt_profile=cx1.2xlarge  # optional; default u1.2xmedium
             # or custom sizing (mutually exclusive with ocpvirt_profile):
             # --custom-config ocpvirt_cpu=4 --custom-config ocpvirt_memory=16Gi
             --custom-config openstack_vm_profile=c1.standard.xl

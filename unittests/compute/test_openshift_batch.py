@@ -53,7 +53,13 @@ OCP_CRED = {
     },
 }
 
-CLUSTER_INSTANCE_TYPES = ["o1.large", "cx1.large", "cx1.2xlarge", "cx1.4xlarge"]
+CLUSTER_INSTANCE_TYPES = [
+    "u1.2xmedium",
+    "o1.large",
+    "cx1.large",
+    "cx1.2xlarge",
+    "cx1.4xlarge",
+]
 
 
 def _mock_custom_api():
@@ -74,7 +80,7 @@ def test_process_ocpvirt_custom_config_defaults():
         "ocpvirt_memory": None,
         "ocpvirt_secure_boot": True,
     }
-    assert DEFAULT_OCPVIRT_PROFILE == "o1.large"
+    assert DEFAULT_OCPVIRT_PROFILE == "u1.2xmedium"
 
 
 def test_process_ocpvirt_custom_config_overrides():
@@ -165,14 +171,14 @@ def test_apply_ocpvirt_vm_profile_uses_cluster_instancetype(mock_clients):
 
 
 @patch("compute.openshift.get_k8s_clients")
-def test_apply_ocpvirt_vm_profile_defaults_to_o1_large(mock_clients):
+def test_apply_ocpvirt_vm_profile_defaults_to_u1_2xmedium(mock_clients):
     mock_clients.return_value = (_mock_custom_api(), MagicMock())
     params = apply_ocpvirt_vm_profile(
         {"image-name": "datasource://rhel9"},
         OCP_CRED,
         None,
     )
-    assert params["instancetype"] == "o1.large"
+    assert params["instancetype"] == "u1.2xmedium"
     assert params["secure_boot"] is True
 
 
@@ -184,7 +190,7 @@ def test_apply_ocpvirt_vm_profile_secure_boot_false(mock_clients):
         OCP_CRED,
         ["ocpvirt_secure_boot=false"],
     )
-    assert params["instancetype"] == "o1.large"
+    assert params["instancetype"] == "u1.2xmedium"
     assert params["secure_boot"] is False
 
 

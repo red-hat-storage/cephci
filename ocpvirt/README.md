@@ -92,7 +92,7 @@ CPU, memory, and root disk size are **not** in inventory. Sizing uses either `oc
 By default, VM CPU/memory come from a cluster **VirtualMachineClusterInstancetype**:
 
 ```bash
-# default: o1.large (2 vCPU, 8Gi)
+# default: u1.2xmedium (2 vCPU, 4Gi)
 --custom-config ocpvirt_profile=o1.xlarge   # override
 ```
 
@@ -139,7 +139,7 @@ Rules:
 
 - Both `ocpvirt_cpu` and `ocpvirt_memory` must be set together.
 - Do **not** also set `ocpvirt_profile` (clear error).
-- When only a profile is set (or neither), behavior is unchanged (`o1.large` default).
+- When only a profile is set (or neither), behavior is unchanged (`u1.2xmedium` default).
 - Guest + bump must be ≤ LimitRange max (e.g. max CPU 20 → `ocpvirt_cpu` ≤ 19).
 - Set `ocpvirt_secure_boot=false` for unsigned/scratch kernels (e.g. kernel-update); default remains Secure Boot on.
 
@@ -273,7 +273,7 @@ python3 run.py \
 | Key | Default | Description |
 |-----|---------|-------------|
 | `ocpvirt_namespace` | (required) | Basename of `conf/ocpvirt/<name>.yaml` |
-| `ocpvirt_profile` | `o1.large` | VirtualMachineClusterInstancetype name (omit when using custom CPU/RAM) |
+| `ocpvirt_profile` | `u1.2xmedium` | VirtualMachineClusterInstancetype name (omit when using custom CPU/RAM) |
 | `ocpvirt_cpu` | (none) | vCPU cores for inline sizing; requires `ocpvirt_memory` |
 | `ocpvirt_memory` | (none) | Memory quantity (e.g. `16Gi`); requires `ocpvirt_cpu` |
 | `pvc_batch_size` | `3` | Non-root DataVolumes created per batch |
