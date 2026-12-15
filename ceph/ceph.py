@@ -1411,6 +1411,19 @@ class SSHConnectionManager(object):
                     e,
                     bool(self._private_key_file_path),
                 )
+                err_str = str(e).lower()
+                if "errno 24" in err_str or "too many open files" in err_str:
+                    # local fd exhaustion, not a network condition: every
+                    # node holds two persistent connections, so a fleet-scale
+                    # run with a low fd limit can never succeed by retrying.
+                    raise AssertionError(
+                        f"SSH connect to {self.ip_address} failed: process fd "
+                        "limit exhausted ([Errno 24] Too many open files). "
+                        "Fleet-scale runs hold ~2 SSH fds per node for the "
+                        "whole run; raise the runner's fd limit (ulimit -n "
+                        "or systemd LimitNOFILE) - run.py raises soft->hard "
+                        "at startup when allowed."
+                    )
                 if not self.__outage_start_time:
                     self.__outage_start_time = datetime.datetime.now()
 

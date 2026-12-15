@@ -53,6 +53,7 @@ from utility.utils import (  # ReportPortal,
     email_results,
     generate_unique_id,
     magna_url,
+    raise_open_file_limit,
     resolve_use_ipv6,
     setup_cluster_access,
     validate_conf,
@@ -1659,6 +1660,10 @@ def collect_recipe(ceph_cluster):
 
 if __name__ == "__main__":
     args = docopt(doc)
+    # fleet-scale runs hold ~2 persistent SSH fds per node; raise the soft
+    # limit before any connection is opened (soft limit 1024 kills 591-node
+    # runs with "[Errno 24] Too many open files")
+    raise_open_file_limit()
     rc = run(args)
     log.info("final rc of test run %d" % rc)
     sys.exit(rc)
