@@ -316,10 +316,10 @@ def active_mgr_hostname(installer, ceph_cluster):
     active_name = json.loads(out).get("active_name", "")
     if not active_name:
         return None
-    out, _ = shell(
-        installer, "ceph orch ps --daemon-type mgr -f json"
-    )
+    out, _ = shell(installer, "ceph orch ps --daemon-type mgr -f json")
     for daemon in json.loads(out):
-        if daemon.get("daemon_id") == active_name or daemon.get("daemon_name", "").endswith(active_name):
+        if daemon.get("daemon_id") == active_name or daemon.get(
+            "daemon_name", ""
+        ).endswith(active_name):
             return get_node_for_host(ceph_cluster, daemon.get("hostname", ""))
     return None

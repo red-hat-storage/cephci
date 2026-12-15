@@ -17,11 +17,11 @@ import json
 
 from cephadm_agent.helpers import (
     ensure_agent_running_on_all,
+    expect_command_error,
     log,
     run_capture,
     setup_run,
     shell,
-    expect_command_error,
 )
 
 SPEC_PATH = "/tmp/cephpi_agent_spec.yaml"
@@ -109,9 +109,9 @@ def run_spec_defaults_when_unset_test(ceph_cluster, installer):
     spec = _stored_agent_spec(installer)
     log.info(f"Stored agent spec: {json.dumps(spec)[:300]}")
     assert spec, "No agent spec stored after apply"
-    assert spec.get("ssl") is True, (
-        f'Agent spec "ssl" not defaulted to true: {spec.get("ssl")}'
-    )
+    assert (
+        spec.get("ssl") is True
+    ), f'Agent spec "ssl" not defaulted to true: {spec.get("ssl")}'
     assert spec.get("certificate_source") == "cephadm-signed", (
         f'Agent spec "certificate_source" not cephadm-signed: '
         f'{spec.get("certificate_source")}'
@@ -139,9 +139,9 @@ def run_spec_normalization_test(ceph_cluster, installer):
     )
     spec = _stored_agent_spec(installer)
     placement = (spec or {}).get("placement") or {}
-    assert placement.get("host_pattern") == "*", (
-        f"Stored spec not canonical after normalization: {spec}"
-    )
+    assert (
+        placement.get("host_pattern") == "*"
+    ), f"Stored spec not canonical after normalization: {spec}"
     log.info("Custom spec replaced with canonical (WARNING present)")
 
     # Applying the same custom spec again normalizes to the unchanged
@@ -149,9 +149,9 @@ def run_spec_normalization_test(ceph_cluster, installer):
     # hint instead of re-saving / triggering a redeploy.
     out, rc = _apply_spec(installer)
     assert rc == 0, f"Re-applying custom agent spec failed: {out}"
-    assert NOTHING_TO_DO_MSG in out and REDEPLOY_HINT in out, (
-        f"Unchanged agent spec apply did not report a no-op. Output: {out}"
-    )
+    assert (
+        NOTHING_TO_DO_MSG in out and REDEPLOY_HINT in out
+    ), f"Unchanged agent spec apply did not report a no-op. Output: {out}"
     assert ensure_agent_running_on_all(
         ceph_cluster, installer, timeout=300
     ), "Agents not N/N after no-op spec apply"
@@ -166,9 +166,9 @@ def run_spec_validation_ssl_false_test(ceph_cluster, installer):
         "service_type: agent\nplacement:\n  host_pattern: '*'\nssl: false\n",
     )
     out = _expect_apply_error(installer)
-    assert "The agent service always uses TLS" in out, (
-        f"Expected the ssl validation error, got: {out}"
-    )
+    assert (
+        "The agent service always uses TLS" in out
+    ), f"Expected the ssl validation error, got: {out}"
     log.info("PASS: ssl: false refused with the expected validation error")
 
 
@@ -192,9 +192,9 @@ def run_spec_remove_refused_test(ceph_cluster, installer):
     log.info("=== TEST: A3 - orch rm agent refused while use_agent=true ===")
     out = expect_command_error(installer, "ceph orch rm agent", timeout=300)
     assert OWNERSHIP_MSG in out, f"Expected the ownership refusal, got: {out}"
-    assert "To remove the agents, run:" in out, (
-        f"Refusal missing the use_agent=false hint: {out}"
-    )
+    assert (
+        "To remove the agents, run:" in out
+    ), f"Refusal missing the use_agent=false hint: {out}"
     assert ensure_agent_running_on_all(
         ceph_cluster, installer, timeout=300
     ), "Agents not N/N after refused removal"
@@ -212,9 +212,9 @@ def run_spec_apply_refused_test(ceph_cluster, installer):
         )
         out = expect_command_error(installer, f"ceph orch apply -i {SPEC_PATH}")
         assert OWNERSHIP_MSG in out, f"Expected the ownership refusal, got: {out}"
-        assert "To deploy agents, run:" in out, (
-            f"Refusal missing the use_agent=true hint: {out}"
-        )
+        assert (
+            "To deploy agents, run:" in out
+        ), f"Refusal missing the use_agent=true hint: {out}"
         log.info("PASS: agent spec apply refused while use_agent=false")
     finally:
         _ensure_use_agent_true(ceph_cluster, installer)

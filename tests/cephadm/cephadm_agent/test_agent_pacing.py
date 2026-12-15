@@ -33,8 +33,8 @@ from cephadm_agent.helpers import (
 )
 from cephadm_agent.utils.functional_ops import (
     expected_jitter,
-    expected_refresh_rate,
     expected_pacing_values,
+    expected_refresh_rate,
     parse_show_config_output,
     sum_skipped_counters,
 )
@@ -68,9 +68,7 @@ def run_pacing_show_config_test(ceph_cluster, installer):
         float(config_get(installer, "mgr/cephadm/agent_starting_port") or 4721)
     )
 
-    out, rc = run_capture_or_fail(
-        installer, "ceph orch agent show-config -f json"
-    )
+    out, rc = run_capture_or_fail(installer, "ceph orch agent show-config -f json")
     show = parse_show_config_output(out)
     expected = expected_pacing_values(n, down_multiplier, starting_port)
     log.info(f"N={n} show-config: {show}")
@@ -105,8 +103,10 @@ def run_pacing_show_config_test(ceph_cluster, installer):
 
     out_cfg, _ = node.exec_command(sudo=True, cmd=f"cat {agent_dir}/agent.json")
     cfg = json.loads(out_cfg)
-    log.info(f"agent.json pacing fields on {hostname}: "
-             f"{ {k: cfg.get(k) for k in ('refresh_period', 'jitter_seconds', 'report_timeout')} }")
+    log.info(
+        f"agent.json pacing fields on {hostname}: "
+        f"{ {k: cfg.get(k) for k in ('refresh_period', 'jitter_seconds', 'report_timeout')} }"
+    )
     for key, show_key in (
         ("refresh_period", "agent_refresh_rate"),
         ("jitter_seconds", "agent_jitter_seconds"),
@@ -143,9 +143,7 @@ def run_persistence_skip_test(ceph_cluster, installer):
 
     skipped_first = sum_skipped_counters(first)
     skipped_last = sum_skipped_counters(last)
-    log.info(
-        f"persistence skipped counters: first={skipped_first} last={skipped_last}"
-    )
+    log.info(f"persistence skipped counters: first={skipped_first} last={skipped_last}")
     assert skipped_last > skipped_first, (
         f"persistence skip counters did not advance over one unchanged "
         f"report cycle ({skipped_first} -> {skipped_last}); the digest-based "
@@ -166,12 +164,12 @@ def run_compression_toggle_test(ceph_cluster, installer):
         fsid = get_fsid(installer)
         results = _run_negative_posts(node, agent_daemon_dir(fsid, hostname))
         log.info(f"Negative POST results: {results}")
-        assert results.get("deflate") == 415, (
-            f"Content-Encoding: deflate was not rejected with 415: {results}"
-        )
-        assert results.get("corrupt_gzip") == 400, (
-            f"A corrupt gzip body was not rejected with 400: {results}"
-        )
+        assert (
+            results.get("deflate") == 415
+        ), f"Content-Encoding: deflate was not rejected with 415: {results}"
+        assert (
+            results.get("corrupt_gzip") == 400
+        ), f"A corrupt gzip body was not rejected with 400: {results}"
         log.info("PASS: deflate rejected with 415, corrupt gzip with 400")
 
         # Compression ON: reports must keep flowing with no bad metadata.
@@ -198,11 +196,13 @@ def run_compression_toggle_test(ceph_cluster, installer):
         bad_delta = int(reports.get("bad_metadata", 0) or 0) - int(
             first_reports.get("bad_metadata", 0) or 0
         )
-        log.info(f"compression window: reports_delta={reports_delta} "
-                 f"bad_metadata_delta={bad_delta}")
-        assert reports_delta > 0, (
-            "No reports processed with compression enabled (reports_delta=0)"
+        log.info(
+            f"compression window: reports_delta={reports_delta} "
+            f"bad_metadata_delta={bad_delta}"
         )
+        assert (
+            reports_delta > 0
+        ), "No reports processed with compression enabled (reports_delta=0)"
         assert bad_delta == 0, (
             f"bad_metadata increased with compression enabled ({bad_delta}); "
             f"gzipped reports are failing to parse"

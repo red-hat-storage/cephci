@@ -33,11 +33,13 @@ def run_mtu_check_default_test(ceph_cluster, installer):
     log.info("=== TEST: A12 - check_mtu_on_host_add defaults to false ===")
     value = config_get(installer, MTU_OPTION)
     log.info(f"{MTU_OPTION} = {value!r}")
-    assert value.lower().startswith("false"), (
-        f"Expected {MTU_OPTION} to default to false, got {value!r}"
+    assert value.lower().startswith(
+        "false"
+    ), f"Expected {MTU_OPTION} to default to false, got {value!r}"
+    log.info(
+        "PASS: MTU check on host add is off by default "
+        "(flag-on path exercised in the host add/remove cycle)"
     )
-    log.info("PASS: MTU check on host add is off by default "
-             "(flag-on path exercised in the host add/remove cycle)")
 
 
 def run_failed_add_hygiene_test(ceph_cluster, installer):
@@ -59,9 +61,9 @@ def run_failed_add_hygiene_test(ceph_cluster, installer):
     log.info(f"Failed add output: {out.strip()[:300]}")
 
     hosts_after = {h["hostname"]: h.get("addr") for h in orch_host_ls(installer)}
-    assert bogus_host not in hosts_after, (
-        f"Failed host {bogus_host} left in the inventory: {hosts_after}"
-    )
+    assert (
+        bogus_host not in hosts_after
+    ), f"Failed host {bogus_host} left in the inventory: {hosts_after}"
 
     health_out, _ = shell(installer, "ceph health detail -f json")
     health_text = json.dumps(json.loads(health_out or "{}"))
@@ -153,9 +155,9 @@ def run_host_add_remove_cycle_test(ceph_cluster, installer):
             for a in get_agent_daemons(installer)
             if a.get("status_desc") == "running"
         }
-        assert pre_agents <= post_agents, (
-            f"Pre-existing agents lost during host add: {pre_agents - post_agents}"
-        )
+        assert (
+            pre_agents <= post_agents
+        ), f"Pre-existing agents lost during host add: {pre_agents - post_agents}"
         assert post_agents == pre_agents | {hostname}, (
             f"Agent set changed unexpectedly during host add: "
             f"{pre_agents} -> {post_agents}"
@@ -183,13 +185,11 @@ def run_host_add_remove_cycle_test(ceph_cluster, installer):
         # after the host is removed.
         keys_with_host = _config_keys_for(installer, hostname)
         log.info(f"config-key entries mentioning {hostname}: {keys_with_host}")
-        assert keys_with_host, (
-            f"No config-key entries created for added host {hostname}"
-        )
+        assert (
+            keys_with_host
+        ), f"No config-key entries created for added host {hostname}"
 
-        out, rc = run_capture(
-            installer, f"ceph orch host rm {hostname}", timeout=900
-        )
+        out, rc = run_capture(installer, f"ceph orch host rm {hostname}", timeout=900)
         assert rc == 0, f"Host removal failed: {out}"
 
         assert wait_for_host_in_orch(
@@ -205,14 +205,14 @@ def run_host_add_remove_cycle_test(ceph_cluster, installer):
             if remaining == pre_agents:
                 break
             time.sleep(15)
-        assert remaining == pre_agents, (
-            f"Agent set did not return to pre-cycle state: {remaining}"
-        )
+        assert (
+            remaining == pre_agents
+        ), f"Agent set did not return to pre-cycle state: {remaining}"
 
         leftovers = _config_keys_for(installer, hostname)
-        assert not leftovers, (
-            f"Stale config-key entries for removed host {hostname}: {leftovers}"
-        )
+        assert (
+            not leftovers
+        ), f"Stale config-key entries for removed host {hostname}: {leftovers}"
         log.info("PASS: host add/remove cycle clean (no fan-out, keys cleaned)")
     finally:
         set_mtu("false")

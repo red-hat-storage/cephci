@@ -36,7 +36,7 @@ AUTO = "-1"  # the auto (-1) sentinel of the agent pacing mgr options
 
 def expected_avg_concurrency(n: int) -> int:
     """C: agents per second allowed to report (auto mode)."""
-    return max(MIN_AVG_CONCURRENCY, min(MAX_AVG_CONCURRENCY, int(n ** 0.5 / 2)))
+    return max(MIN_AVG_CONCURRENCY, min(MAX_AVG_CONCURRENCY, int(n**0.5 / 2)))
 
 
 def expected_refresh_rate(n: int) -> int:
@@ -66,9 +66,7 @@ def expected_agent_down_threshold(n: int, down_multiplier: float = None) -> floa
     """Seconds without a report before an agent is marked down."""
     if down_multiplier is None:
         down_multiplier = DEFAULT_AGENT_DOWN_MULTIPLIER
-    return max(down_multiplier, 1.5) * (
-        expected_refresh_rate(n) + expected_jitter(n)
-    )
+    return max(down_multiplier, 1.5) * (expected_refresh_rate(n) + expected_jitter(n))
 
 
 def expected_pacing_values(
