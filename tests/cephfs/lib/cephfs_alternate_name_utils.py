@@ -126,6 +126,7 @@ def xattr_nonempty(val):
 
 
 def setfattr(client, path, value, check_ec=True):
+    """Set ceph.alternate_name. Returns process exit code (via exit_status)."""
     _, rc = exec_with_rc(
         client,
         f"setfattr -n {XATTR} -v '{value}' '{path}'",
@@ -135,6 +136,7 @@ def setfattr(client, path, value, check_ec=True):
 
 
 def getfattr(client, path, check_ec=True):
+    """Get ceph.alternate_name. Returns (stdout, exit_code)."""
     out, rc = exec_with_rc(
         client,
         f"getfattr -n {XATTR} --only-values --absolute-names '{path}' 2>/dev/null",
@@ -197,75 +199,96 @@ def setup_encrypted_pair(ceph_cluster, kw):
     if not client_supports_alternate_name(client):
         raise CommandFailed("client_alternate_name_visible not available on this build")
 
-    setup_params = common.test_setup(default_fs, client)
-    fs_name = setup_params["fs_name"]
-    mount_details = common.test_mount([client], setup_params, mnt_type_list=["fuse"])
-    # Sticky reuse: do not hard-fail on pre-existing HEALTH_WARN/ERR (leftover disposable FS).
-    rc = common.wait_for_healthy_ceph(client, 60)
-    if rc:
-        log.warning(
-            "cluster not HEALTH_OK after setup (rc=%s); continuing on sticky", rc
+    setup_params = None
+    mount_details = None
+    try:
+        setup_params = common.test_setup(default_fs, client)
+        fs_name = setup_params["fs_name"]
+        mount_details = common.test_mount(
+            [client], setup_params, mnt_type_list=["fuse"]
         )
+        # Sticky reuse: do not hard-fail on leftover HEALTH_WARN/ERR.
+        rc = common.wait_for_healthy_ceph(client, 60)
+        if rc:
+            log.warning("cluster not HEALTH_OK after setup (rc=%s); continuing", rc)
 
-    sv_name = [s for s in mount_details if "sv_def" in s][0]
-    mnt_client = mount_details[sv_name]["fuse"]["mnt_client"]
-    mnt_pt = mount_details[sv_name]["fuse"]["mountpoint"].rstrip("/")
-    subvol_path = get_subvol_path(client, setup_params, sv_name)
+        sv_name = [s for s in mount_details if "sv_def" in s][0]
+        mnt_client = mount_details[sv_name]["fuse"]["mnt_client"]
+        mnt_pt = mount_details[sv_name]["fuse"]["mountpoint"].rstrip("/")
+        subvol_path = get_subvol_path(client, setup_params, sv_name)
 
-    if fscrypt_util.setup(mnt_client, mnt_pt):
-        raise CommandFailed(f"fscrypt setup failed on {mnt_pt}")
+        if fscrypt_util.setup(mnt_client, mnt_pt):
+            raise CommandFailed(f"fscrypt setup failed on {mnt_pt}")
 
-    key_path = f"{mnt_pt}/altname_test.key"
-    mnt_client.exec_command(sudo=True, cmd=f"head --bytes=32 /dev/urandom > {key_path}")
-    src_enc = f"{mnt_pt}/encrypted_src"
-    tgt_enc = f"{mnt_pt}/encrypted_tgt"
-    mnt_client.exec_command(sudo=True, cmd=f"mkdir -p {src_enc} {tgt_enc}")
-    src_params = fscrypt_util.encrypt(
-        mnt_client,
-        src_enc,
-        mnt_pt,
-        protector_source="raw_key",
-        protector_name="altname_src",
-        protector_key=key_path,
-    )
-    if src_params == 1:
-        raise CommandFailed("encrypt source failed")
-    tgt_params = fscrypt_util.encrypt(
-        mnt_client,
-        tgt_enc,
-        mnt_pt,
-        protector_source="raw_key",
-        protector_name="altname_tgt",
-        protector_key=key_path,
-    )
-    if tgt_params == 1:
-        raise CommandFailed("encrypt target failed")
+        key_path = f"{mnt_pt}/altname_test.key"
+        mnt_client.exec_command(
+            sudo=True, cmd=f"head --bytes=32 /dev/urandom > {key_path}"
+        )
+        src_enc = f"{mnt_pt}/encrypted_src"
+        tgt_enc = f"{mnt_pt}/encrypted_tgt"
+        mnt_client.exec_command(sudo=True, cmd=f"mkdir -p {src_enc} {tgt_enc}")
+        src_params = fscrypt_util.encrypt(
+            mnt_client,
+            src_enc,
+            mnt_pt,
+            protector_source="raw_key",
+            protector_name="altname_src",
+            protector_key=key_path,
+        )
+        if src_params == 1:
+            raise CommandFailed("encrypt source failed")
+        tgt_params = fscrypt_util.encrypt(
+            mnt_client,
+            tgt_enc,
+            mnt_pt,
+            protector_source="raw_key",
+            protector_name="altname_tgt",
+            protector_key=key_path,
+        )
+        if tgt_params == 1:
+            raise CommandFailed("encrypt target failed")
 
-    ctx = {
-        "fs_util": fs_util,
-        "fscrypt_util": fscrypt_util,
-        "cephfs_common_utils": common,
-        "client": client,
-        "mnt_client": mnt_client,
-        "mnt_pt": mnt_pt,
-        "fs_name": fs_name,
-        "subvol_path": subvol_path,
-        "src_enc": src_enc,
-        "tgt_enc": tgt_enc,
-        "src_params": src_params,
-        "tgt_params": tgt_params,
-        "key_path": key_path,
-    }
-    return ctx, setup_params, mount_details, default_fs, cleanup
+        ctx = {
+            "fs_util": fs_util,
+            "fscrypt_util": fscrypt_util,
+            "cephfs_common_utils": common,
+            "client": client,
+            "mnt_client": mnt_client,
+            "mnt_pt": mnt_pt,
+            "fs_name": fs_name,
+            "subvol_path": subvol_path,
+            "src_enc": src_enc,
+            "tgt_enc": tgt_enc,
+            "src_params": src_params,
+            "tgt_params": tgt_params,
+            "key_path": key_path,
+        }
+        return ctx, setup_params, mount_details, default_fs, cleanup
+    except Exception:
+        log.error("setup_encrypted_pair failed; cleaning partial setup")
+        try:
+            set_client_mode(client, backup=False)
+        except Exception as ex:
+            log.warning("restore client mode after setup fail: %s", ex)
+        if setup_params and mount_details:
+            try:
+                common.test_cleanup(client, setup_params, mount_details)
+                fs_util.remove_fs(client, default_fs)
+            except Exception as ex:
+                log.warning("partial setup cleanup failed: %s", ex)
+        raise
 
 
 def cleanup_ctx(ctx, setup_params, mount_details, default_fs, cleanup):
+    if not ctx:
+        return
     client = ctx.get("client")
     if client:
         try:
             set_client_mode(client, backup=False)
-        except Exception:
-            pass
+            log.info("restored client_fscrypt_as / client_alternate_name_visible")
+        except Exception as ex:
+            log.warning("failed to restore client mode: %s", ex)
     if cleanup and client and setup_params and mount_details:
         try:
             ctx["cephfs_common_utils"].test_cleanup(client, setup_params, mount_details)

@@ -204,8 +204,8 @@ class FSRecovery(object):
                 return None
             return data_scan_ops_obj[ops]()
         except Exception as ex:
-            log.info(ex)
-            return None
+            log.error("data_scan failed (ops=%s fs=%s): %s", ops, fs_name, ex)
+            raise
 
     def journal_ops(self, client, fs_name="cephfs", ops="all", mds_ranks=["0"]):
         """

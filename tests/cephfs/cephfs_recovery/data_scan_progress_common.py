@@ -47,60 +47,71 @@ def create_populated_fs(fs_util, common, client, config, prefix="dsprog"):
     Returns dict with fs_name, data_pool, mount_dir (unmounted), num_files.
     """
     fs_name = unique_name(prefix)
+    mount_dir = None
     num_files = int(config.get("num_files", 2000))
     file_size_kb = int(config.get("file_size_kb", 64))
     num_dirs = int(config.get("num_dirs", 4))
     files_per_dir = max(1, num_files // num_dirs)
 
-    fs_util.create_fs(client, fs_name)
-    # Dedicated MDS service must match the FS name (avoid orphan mds.* leftovers).
-    client.exec_command(sudo=True, cmd=f"ceph orch apply mds {fs_name}")
-    retry_mds = retry(CommandFailed, tries=6, delay=20)(fs_util.get_mds_status)
-    retry_mds(client, 1, vol_name=fs_name, expected_status="active")
-    mount_dir = "/mnt/" + unique_name("mnt")
-    retry_mount = retry(CommandFailed, tries=3, delay=20)(fs_util.fuse_mount)
-    retry_mount(
-        [client],
-        mount_dir,
-        new_client_hostname="admin",
-        extra_params=f" --client_fs {fs_name}",
-    )
-
-    for d in range(num_dirs):
-        dpath = f"{mount_dir}/d{d}"
-        client.exec_command(sudo=True, cmd=f"mkdir -p {dpath}")
-        # compact create: small files enough to exercise progress telemetry
-        client.exec_command(
-            sudo=True,
-            cmd=(
-                f"python3 - <<'PY'\n"
-                f"import os\n"
-                f"path={dpath!r}\n"
-                f"n={files_per_dir}\n"
-                f"sz={file_size_kb}*1024\n"
-                f"payload=b'x'*min(sz, 4096)\n"
-                f"for i in range(n):\n"
-                f"    with open(f'{{path}}/f{{i}}.dat','wb') as fh:\n"
-                f"        left=sz\n"
-                f"        while left>0:\n"
-                f"            chunk=payload if left>=len(payload) else payload[:left]\n"
-                f"            fh.write(chunk)\n"
-                f"            left-=len(chunk)\n"
-                f"PY"
-            ),
-            timeout=600,
+    try:
+        fs_util.create_fs(client, fs_name)
+        # Dedicated MDS service must match the FS name (avoid orphan mds.* leftovers).
+        client.exec_command(sudo=True, cmd=f"ceph orch apply mds {fs_name}")
+        retry_mds = retry(CommandFailed, tries=6, delay=20)(fs_util.get_mds_status)
+        retry_mds(client, 1, vol_name=fs_name, expected_status="active")
+        mount_dir = "/mnt/" + unique_name("mnt")
+        retry_mount = retry(CommandFailed, tries=3, delay=20)(fs_util.fuse_mount)
+        retry_mount(
+            [client],
+            mount_dir,
+            new_client_hostname="admin",
+            extra_params=f" --client_fs {fs_name}",
         )
 
-    client.exec_command(sudo=True, cmd=f"umount {mount_dir}", check_ec=False)
-    data_pool = f"cephfs.{fs_name}.data"
-    log.info(f"created disposable fs {fs_name} files~{num_files} pool={data_pool}")
-    common.enable_mgr_module(client, "cli_api", conf_enabled="mgr/cli_api/enabled")
-    return {
-        "fs_name": fs_name,
-        "data_pool": data_pool,
-        "mount_dir": mount_dir,
-        "num_files": files_per_dir * num_dirs,
-    }
+        for d in range(num_dirs):
+            dpath = f"{mount_dir}/d{d}"
+            client.exec_command(sudo=True, cmd=f"mkdir -p '{dpath}'")
+            # compact create: small files enough to exercise progress telemetry
+            client.exec_command(
+                sudo=True,
+                cmd=(
+                    f"python3 - <<'PY'\n"
+                    f"import os\n"
+                    f"path={dpath!r}\n"
+                    f"n={files_per_dir}\n"
+                    f"sz={file_size_kb}*1024\n"
+                    f"payload=b'x'*min(sz, 4096)\n"
+                    f"for i in range(n):\n"
+                    f"    with open(f'{{path}}/f{{i}}.dat','wb') as fh:\n"
+                    f"        left=sz\n"
+                    f"        while left>0:\n"
+                    f"            chunk=payload if left>=len(payload) else payload[:left]\n"
+                    f"            fh.write(chunk)\n"
+                    f"            left-=len(chunk)\n"
+                    f"PY"
+                ),
+                timeout=600,
+            )
+
+        client.exec_command(sudo=True, cmd=f"umount '{mount_dir}'", check_ec=False)
+        data_pool = f"cephfs.{fs_name}.data"
+        log.info(
+            "created disposable fs %s files~%s pool=%s",
+            fs_name,
+            num_files,
+            data_pool,
+        )
+        common.enable_mgr_module(client, "cli_api", conf_enabled="mgr/cli_api/enabled")
+        return {
+            "fs_name": fs_name,
+            "data_pool": data_pool,
+            "mount_dir": mount_dir,
+            "num_files": files_per_dir * num_dirs,
+        }
+    except Exception:
+        log.error("create_populated_fs failed for %s; cleaning up", fs_name)
+        cleanup_fs(fs_util, client, fs_name, mount_dir)
+        raise
 
 
 def fail_fs(client, fs_name):

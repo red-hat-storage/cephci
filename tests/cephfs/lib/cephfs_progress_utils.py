@@ -95,18 +95,19 @@ def wait_for_event(
         matches = find_events(client, name_substr, event_type=event_type)
         if matches:
             log.info(
-                "progress event matched name=%s after %ss: %s",
+                "matched progress event %s after %ss: %s",
                 name_substr,
                 elapsed,
                 matches[0].get("message", ""),
             )
             return matches[0]
-        log.info(
-            "[wait_for_event %ss/%ss] waiting for %s",
-            elapsed,
-            timeout,
-            name_substr,
-        )
+        if elapsed == 0 or elapsed % 30 == 0:
+            log.info(
+                "waiting for progress event %s (%ss/%ss)",
+                name_substr,
+                elapsed,
+                timeout,
+            )
         time.sleep(interval)
         elapsed += interval
     log.warning("progress event %s not seen within %ss", name_substr, timeout)
@@ -120,10 +121,8 @@ def poll_progress(client, name_substr, duration, interval=1):
     """
     samples = []
     end = time.time() + duration
-    elapsed = 0
     while time.time() < end:
-        batch = find_events(client, name_substr, event_type="progress")
-        for event in batch:
+        for event in find_events(client, name_substr, event_type="progress"):
             samples.append(
                 {
                     "ts": time.time(),
@@ -132,17 +131,14 @@ def poll_progress(client, name_substr, duration, interval=1):
                     "id": event.get("id", ""),
                 }
             )
-        if batch:
-            log.info(
-                "[poll_progress %ss/%ss] %s samples+=%s last=%s",
-                elapsed,
-                duration,
-                name_substr,
-                len(batch),
-                batch[-1].get("message", ""),
-            )
         time.sleep(interval)
-        elapsed += interval
+    if samples:
+        log.info(
+            "poll_progress %s: %s samples, last=%s",
+            name_substr,
+            len(samples),
+            samples[-1].get("message", ""),
+        )
     return samples
 
 
@@ -204,7 +200,10 @@ def wait_pid_exit(client, pid, timeout=3600, interval=DEFAULT_PID_POLL_INTERVAL)
             )
         time.sleep(interval)
         elapsed += interval
-    log.error("pid %s still running after %ss", pid, timeout)
+    log.error("pid %s still running after %ss; sending SIGKILL", pid, timeout)
+    client.exec_command(
+        sudo=True, cmd=f"kill -9 {pid} 2>/dev/null || true", check_ec=False
+    )
     return False
 
 

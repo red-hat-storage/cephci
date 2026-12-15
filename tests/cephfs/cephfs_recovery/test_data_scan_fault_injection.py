@@ -44,10 +44,26 @@ def _tc_sigint_one_worker(client, recovery, fs_name, worker_m=4):
         )
     progress_utils.wait_for_event(client, "scan_extents", timeout=90)
     victim = handles[0]
-    client.exec_command(sudo=True, cmd=f"kill -2 {victim['pid']}", check_ec=False)
+    if not victim:
+        return "failed to start SIGINT victim worker"
+    # Prefer SIGINT; escalate if the background job ignores it.
+    client.exec_command(sudo=True, cmd=f"kill -INT {victim['pid']}", check_ec=False)
     time.sleep(5)
+    out, _ = client.exec_command(
+        sudo=True,
+        cmd=f"kill -0 {victim['pid']} 2>/dev/null; echo $?",
+        check_ec=False,
+    )
+    if out.strip().splitlines()[-1].strip() == "0":
+        log.warning("victim %s ignored SIGINT; sending SIGTERM", victim["pid"])
+        client.exec_command(
+            sudo=True, cmd=f"kill -TERM {victim['pid']}", check_ec=False
+        )
+        time.sleep(3)
     alive = 0
     for handle in handles[1:]:
+        if not handle:
+            continue
         out, _ = client.exec_command(
             sudo=True,
             cmd=f"kill -0 {handle['pid']} 2>/dev/null; echo $?",
@@ -57,15 +73,9 @@ def _tc_sigint_one_worker(client, recovery, fs_name, worker_m=4):
             alive += 1
         progress_utils.wait_pid_exit(client, handle["pid"], timeout=3600)
     progress_utils.wait_pid_exit(client, victim["pid"], timeout=120)
-    log.info(f"SIGINT victim={victim['pid']} siblings_alive={alive}")
-    if alive < 1 and worker_m > 1:
-        ok_logs = sum(
-            1
-            for h in handles[1:]
-            if progress_utils.read_scan_log(client, h["log"]).strip()
-        )
-        if ok_logs < 1:
-            return "remaining workers did not continue after SIGINT"
+    log.info("SIGINT victim=%s siblings_alive=%s", victim["pid"], alive)
+    if worker_m > 1 and alive < 1:
+        return "remaining workers did not stay alive after victim SIGINT"
     return None
 
 
@@ -124,10 +134,12 @@ def _tc_pool_unavailable_no_false_100(client, recovery, common, fs_name, data_po
         client, "scan_extents", timeout=120, event_type="progress"
     )
     time.sleep(5)
+    # Pool delete requires mon_allow_pool_delete or the fault is never injected.
+    client.exec_command(sudo=True, cmd="ceph config set mon mon_allow_pool_delete true")
     client.exec_command(
         sudo=True, cmd=f"ceph fs rm {fs_name} --yes-i-really-mean-it", check_ec=False
     )
-    client.exec_command(
+    out, _ = client.exec_command(
         sudo=True,
         cmd=(
             f"ceph osd pool delete {data_pool} {data_pool} "
@@ -135,6 +147,11 @@ def _tc_pool_unavailable_no_false_100(client, recovery, common, fs_name, data_po
         ),
         check_ec=False,
     )
+    if client.node.exit_status != 0:
+        return (
+            f"failed to delete pool {data_pool} for fault injection "
+            f"(rc={client.node.exit_status}): {out}"
+        )
     progress_utils.wait_pid_exit(client, handle["pid"], timeout=600)
     console = progress_utils.read_scan_log(client, handle["log"])
     progress_utils.log_scan_console("pool_unavailable", console)

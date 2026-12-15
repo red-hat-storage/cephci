@@ -8,6 +8,7 @@ Polarion: CEPH-83633210
 """
 
 import binascii
+import secrets
 import time
 import traceback
 
@@ -175,14 +176,7 @@ def tc_hardlink_libcephfs(ctx):
     # libcephfs paths are under the subvolume.
     alt_utils.set_mode_and_remount(ctx, backup=True)
 
-    # Ensure python3-cephfs on client
-    client.exec_command(
-        sudo=True,
-        cmd="python3 -c 'import cephfs' || yum install -y python3-cephfs",
-        check_ec=False,
-        long_running=True,
-    )
-
+    # python3-cephfs is installed via suite install_packages.
     script = r"""
 import errno, os, sys, cephfs
 
@@ -245,7 +239,7 @@ c.rmdir(DIR_A)
 c.unmount()
 c.shutdown()
 """
-    remote = "/tmp/test_altname_hardlink.py"
+    remote = f"/tmp/test_altname_hardlink_{secrets.token_hex(4)}.py"
     client.exec_command(sudo=True, cmd=f"cat > {remote} << 'PYEOF'\n{script}\nPYEOF")
     out, rc = alt_utils.exec_with_rc(
         client,
@@ -269,7 +263,10 @@ def tc_blind_restore_same_cluster(ctx):
     client = ctx["mnt_client"]
     src = ctx["src_enc"]
     tgt = ctx["tgt_enc"]
-    staging = "/tmp/fscrypt_blind_export"
+    tag = secrets.token_hex(4)
+    staging = f"/tmp/fscrypt_blind_export_{tag}"
+    src_tree = f"/tmp/src_tree_{tag}.txt"
+    src_sha = f"/tmp/src_sha256_{tag}.txt"
 
     # Create dataset unlocked Normal
     alt_utils.set_mode_and_remount(ctx, backup=False)
@@ -292,19 +289,17 @@ def tc_blind_restore_same_cluster(ctx):
     client.exec_command(
         sudo=True,
         cmd=(
-            f"find {work} | sort > /tmp/src_tree.txt; "
-            f"find {work} -type f -print0 | xargs -0 sha256sum > /tmp/src_sha256.txt"
+            f"find {work} | sort > {src_tree}; "
+            f"find {work} -type f -print0 | xargs -0 sha256sum > {src_sha}"
         ),
     )
 
     # Backup + unlock source for export (cleartext paths visible)
     alt_utils.set_mode_and_remount(ctx, backup=True)
     alt_utils.unlock_enc(ctx, src, ctx["src_params"])
-    client.exec_command(
-        sudo=True, cmd="python3 -c 'import xattr' || pip3 install xattr", check_ec=False
-    )
+    # Use stdlib os.getxattr/setxattr (no pip xattr package).
     export_py = f"""
-import os, json, shutil, base64, xattr
+import os, json, shutil, base64
 src = "{work}"
 out = "{staging}"
 os.system("rm -rf " + out)
@@ -318,7 +313,9 @@ for dirpath, dirnames, filenames in os.walk(src):
         entry = {{"rel": rel, "is_dir": True, "xattrs": {{}}}}
         for name in XATTRS:
             try:
-                entry["xattrs"][name] = base64.b64encode(xattr.getxattr(dirpath, name)).decode()
+                entry["xattrs"][name] = base64.b64encode(
+                    os.getxattr(dirpath, name)
+                ).decode()
             except OSError:
                 pass
         meta.append(entry)
@@ -331,7 +328,7 @@ for dirpath, dirnames, filenames in os.walk(src):
         entry = {{"rel": rel_path, "is_dir": False, "data_file": data_file, "xattrs": {{}}}}
         for name in XATTRS:
             try:
-                entry["xattrs"][name] = base64.b64encode(xattr.getxattr(sp, name)).decode()
+                entry["xattrs"][name] = base64.b64encode(os.getxattr(sp, name)).decode()
             except OSError:
                 pass
         meta.append(entry)
@@ -348,7 +345,7 @@ print("exported", len(meta))
     alt_utils.unlock_enc(ctx, tgt, ctx["tgt_params"])
     tgt_work = f"{tgt}/e2e_tree"
     import_py = f"""
-import os, json, base64, xattr
+import os, json, base64
 tgt_root = "{tgt_work}"
 inp = "{staging}"
 meta = json.load(open(os.path.join(inp, "manifest.json")))
@@ -361,7 +358,7 @@ for e in meta:
         os.makedirs(path, exist_ok=True)
         for n, b64 in e["xattrs"].items():
             try:
-                xattr.setxattr(path, n, base64.b64decode(b64))
+                os.setxattr(path, n, base64.b64decode(b64))
             except OSError as ex:
                 print("setxattr dir warn", path, n, ex)
 for e in meta:
@@ -372,7 +369,7 @@ for e in meta:
     open(path, "wb").write(open(os.path.join(inp, e["data_file"]), "rb").read())
     for n, b64 in e["xattrs"].items():
         try:
-            xattr.setxattr(path, n, base64.b64decode(b64))
+            os.setxattr(path, n, base64.b64decode(b64))
         except OSError as ex:
             print("setxattr file warn", path, n, ex)
 print("imported", len(meta))
@@ -385,34 +382,42 @@ print("imported", len(meta))
         log.error("Import failed rc=%s out=%s", rc, out)
         return 1
 
+    tgt_tree = f"/tmp/tgt_tree_{tag}.txt"
+    tgt_sha = f"/tmp/tgt_sha256_{tag}.txt"
+    src_rel = f"/tmp/src_rel_{tag}.txt"
+    tgt_rel = f"/tmp/tgt_rel_{tag}.txt"
+    src_h = f"/tmp/src_h_{tag}.txt"
+    tgt_h = f"/tmp/tgt_h_{tag}.txt"
+
     # Normal + unlock target, compare
     alt_utils.set_mode_and_remount(ctx, backup=False)
     alt_utils.unlock_enc(ctx, tgt, ctx["tgt_params"])
     client.exec_command(
         sudo=True,
         cmd=(
-            f"find {tgt_work} | sort > /tmp/tgt_tree.txt; "
-            f"find {tgt_work} -type f -print0 | xargs -0 sha256sum > /tmp/tgt_sha256.txt; "
-            f"sed 's|.*/e2e_tree||' /tmp/src_tree.txt | sort > /tmp/src_rel.txt; "
-            f"sed 's|.*/e2e_tree||' /tmp/tgt_tree.txt | sort > /tmp/tgt_rel.txt"
+            f"find {tgt_work} | sort > {tgt_tree}; "
+            f"find {tgt_work} -type f -print0 | xargs -0 sha256sum > {tgt_sha}; "
+            f"sed 's|.*/e2e_tree||' {src_tree} | sort > {src_rel}; "
+            f"sed 's|.*/e2e_tree||' {tgt_tree} | sort > {tgt_rel}"
         ),
     )
     out, rc = alt_utils.exec_with_rc(
-        client, "diff -u /tmp/src_rel.txt /tmp/tgt_rel.txt", check_ec=False
+        client, f"diff -u {src_rel} {tgt_rel}", check_ec=False
     )
     if rc != 0:
         log.error("TREE mismatch:\n%s", out)
         return 1
+    # Keep hash ($1) and basename only — do not sed the whole line (that drops the hash).
     client.exec_command(
         sudo=True,
         cmd=(
-            "awk '{print $1, $NF}' /tmp/src_sha256.txt | sed 's|.*/||' | sort > /tmp/src_h.txt; "
-            "awk '{print $1, $NF}' /tmp/tgt_sha256.txt | sed 's|.*/||' | sort > /tmp/tgt_h.txt"
+            f'awk \'{{n=$NF; sub(".*/","",n); print $1, n}}\' '
+            f"{src_sha} | sort > {src_h}; "
+            f'awk \'{{n=$NF; sub(".*/","",n); print $1, n}}\' '
+            f"{tgt_sha} | sort > {tgt_h}"
         ),
     )
-    out, rc = alt_utils.exec_with_rc(
-        client, "diff -u /tmp/src_h.txt /tmp/tgt_h.txt", check_ec=False
-    )
+    out, rc = alt_utils.exec_with_rc(client, f"diff -u {src_h} {tgt_h}", check_ec=False)
     if rc != 0:
         log.error("HASH mismatch:\n%s", out)
         return 1
@@ -500,14 +505,22 @@ def tc_remount_mds_fail_persist(ctx):
         sudo=True, cmd=f"ceph mds fail {ctx['fs_name']}:0", check_ec=False
     )
     time.sleep(15)
-    end = time.time() + 180
-    while time.time() < end:
+    # Wait up to 180s for an active MDS after fail.
+    mds_wait = 180
+    poll = 5
+    active = False
+    for elapsed in range(0, mds_wait, poll):
         out, _ = client.exec_command(
             sudo=True, cmd=f"ceph fs status {ctx['fs_name']} -f json", check_ec=False
         )
         if '"state": "active"' in out or '"state":"active"' in out.replace(" ", ""):
+            active = True
             break
-        time.sleep(5)
+        log.info("waiting for active MDS after fail (%ss/%ss)", elapsed, mds_wait)
+        time.sleep(poll)
+    if not active:
+        log.error("no active MDS within %ss after mds fail", mds_wait)
+        return 1
     val, rc = alt_utils.getfattr(client, path, check_ec=False)
     if rc != 0 or val.strip() != "persist-test-blob":
         log.error("post-mds-fail get failed: %s rc=%s", val, rc)

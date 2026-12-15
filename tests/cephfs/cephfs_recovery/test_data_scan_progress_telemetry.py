@@ -156,34 +156,38 @@ def _check_monotonic_inodes(client, recovery, fs_name):
 
 def _check_alternate_pool(client, recovery, fs_name, data_pool):
     alt_pool = unique_name("altmeta").replace("_", "")[:20]
-    client.exec_command(
-        sudo=True, cmd=f"ceph osd pool create {alt_pool} 8", check_ec=False
-    )
-    progress_utils.clear_progress_events(client)
-    handle = recovery.data_scan(
-        client,
-        fs_name=fs_name,
-        ops="extents",
-        background=True,
-        alternate_pool=alt_pool,
-        pools=[data_pool],
-    )
-    event = progress_utils.wait_for_event(client, "scan_extents", timeout=120)
-    if handle:
-        progress_utils.wait_pid_exit(client, handle["pid"], timeout=3600)
-    completed = progress_utils.find_events(
-        client, "scan_extents", event_type="completed"
-    )
-    client.exec_command(
-        sudo=True,
-        cmd=(
-            f"ceph osd pool rm {alt_pool} {alt_pool} " f"--yes-i-really-really-mean-it"
-        ),
-        check_ec=False,
-    )
-    if event is None and not completed:
-        return "no progress event for alternate-pool scan"
-    return None
+    client.exec_command(sudo=True, cmd="ceph config set mon mon_allow_pool_delete true")
+    client.exec_command(sudo=True, cmd=f"ceph osd pool create {alt_pool} 8")
+    try:
+        progress_utils.clear_progress_events(client)
+        handle = recovery.data_scan(
+            client,
+            fs_name=fs_name,
+            ops="extents",
+            background=True,
+            alternate_pool=alt_pool,
+            pools=[data_pool],
+        )
+        event = progress_utils.wait_for_event(client, "scan_extents", timeout=120)
+        if handle and not progress_utils.wait_pid_exit(
+            client, handle["pid"], timeout=SCAN_PID_TIMEOUT
+        ):
+            return f"alternate-pool scan pid {handle['pid']} did not exit"
+        completed = progress_utils.find_events(
+            client, "scan_extents", event_type="completed"
+        )
+        if event is None and not completed:
+            return "no progress event for alternate-pool scan"
+        return None
+    finally:
+        client.exec_command(
+            sudo=True,
+            cmd=(
+                f"ceph osd pool rm {alt_pool} {alt_pool} "
+                f"--yes-i-really-really-mean-it"
+            ),
+            check_ec=False,
+        )
 
 
 def _wait_active_mds(client, fs_name, timeout=300):

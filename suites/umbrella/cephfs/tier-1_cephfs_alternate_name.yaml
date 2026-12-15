@@ -82,6 +82,7 @@ tests:
           - ceph-common
           - ceph-fuse
           - attr
+          - python3-cephfs
         node: node8
       desc: "Configure the Cephfs client system 1"
       destroy-cluster: false
@@ -97,6 +98,7 @@ tests:
           - ceph-common
           - ceph-fuse
           - attr
+          - python3-cephfs
         node: node9
       desc: "Configure the Cephfs client system 2"
       destroy-cluster: false
@@ -112,6 +114,7 @@ tests:
           - ceph-common
           - ceph-fuse
           - attr
+          - python3-cephfs
         node: node10
       desc: "Configure the Cephfs client system 3"
       destroy-cluster: false
@@ -127,6 +130,7 @@ tests:
           - ceph-common
           - ceph-fuse
           - attr
+          - python3-cephfs
         node: node11
       desc: "Configure the Cephfs client system 4"
       destroy-cluster: false

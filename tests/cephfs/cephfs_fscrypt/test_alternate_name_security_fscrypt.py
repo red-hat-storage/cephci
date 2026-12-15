@@ -6,6 +6,7 @@ Covers plan TC-3.1..3.3 and GAP-A-015 oversized setxattr errno.
 Polarion: CEPH-83633211
 """
 
+import json
 import traceback
 
 from tests.cephfs.lib import cephfs_alternate_name_utils as alt_utils
@@ -163,14 +164,20 @@ def tc_oversized_errno(ctx):
             "PY"
         )
         out, _ = client.exec_command(sudo=True, cmd=script, check_ec=False)
-        if "REJECT" not in out:
-            log.error("size %s did not reject: %s", n, out)
+        # Linux: ENAMETOOLONG=36, E2BIG=7
+        if "REJECT errno=36" not in out and "REJECT errno=7" not in out:
+            log.error("size %s did not reject with ENAMETOOLONG/E2BIG: %s", n, out)
             return 1
     st, _ = client.exec_command(
         sudo=True, cmd=f"ceph fs status {ctx['fs_name']} -f json", check_ec=False
     )
-    if "active" not in st:
-        log.error("MDS not active after oversized sets")
+    try:
+        mdsmap = json.loads(st).get("mdsmap", [])
+        if not any(m.get("state") == "active" for m in mdsmap):
+            log.error("MDS not active after oversized sets: %s", st)
+            return 1
+    except Exception as ex:
+        log.error("fs status parse failed after oversized sets: %s raw=%s", ex, st)
         return 1
     log.info("oversized errno OK; MDS active")
     return 0
