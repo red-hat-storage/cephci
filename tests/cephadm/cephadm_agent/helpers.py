@@ -237,3 +237,89 @@ def wait_for_agent_json_target_ip(
             return True, last
         time.sleep(interval)
     return False, last
+
+
+def run_capture(installer, cmd, timeout=600):
+    """(combined_output, exit_code) of a cephadm shell command (never raises).
+
+    ceph CLI errors can arrive on either stream, so both are concatenated.
+    """
+    out, err, rc, _ = installer.exec_command(
+        sudo=True,
+        cmd=f"cephadm shell -- {cmd}",
+        timeout=timeout,
+        check_ec=False,
+        verbose=True,
+    )
+    return (out or "") + (err or ""), rc
+
+
+def expect_command_error(installer, cmd, timeout=600):
+    """Run a cephadm shell command expected to FAIL; assert it did.
+
+    Returns the combined output text. Raises AssertionError when the
+    command unexpectedly succeeds.
+    """
+    out, rc = run_capture(installer, cmd, timeout=timeout)
+    if rc == 0:
+        raise AssertionError(f"Command unexpectedly succeeded: {cmd}\nOutput: {out}")
+    return out
+
+
+def config_get(installer, key):
+    """Return the effective value of a ceph config option (string)."""
+    out, _ = shell(installer, f"ceph config get {key}")
+    return (out or "").strip()
+
+
+def get_agent_stats(installer):
+    """Parse `ceph cephadm agent-stats -f json`, or None when unavailable."""
+    out, rc = run_capture(installer, "ceph cephadm agent-stats -f json", timeout=120)
+    if rc != 0:
+        return None
+    text = (out or "").strip()
+    # the CLI can print a leading warning line before the JSON document
+    start = text.find("{")
+    if start < 0:
+        return None
+    try:
+        return json.loads(text[start:])
+    except ValueError:
+        return None
+
+
+def agent_daemon_dir(fsid, hostname):
+    """On-host directory of the agent daemon."""
+    return f"/var/lib/ceph/{fsid}/agent.{hostname}"
+
+
+def orch_host_ls(installer):
+    """Parsed `ceph orch host ls -f json`."""
+    out, _ = shell(installer, "ceph orch host ls -f json")
+    return json.loads(out)
+
+
+def wait_for_host_in_orch(installer, hostname, timeout=300, interval=10, present=True):
+    """Poll orch host ls until hostname appears (or disappears)."""
+    end = time.time() + timeout
+    while time.time() < end:
+        hosts = {h["hostname"] for h in orch_host_ls(installer)}
+        if (hostname in hosts) == present:
+            return True
+        time.sleep(interval)
+    return False
+
+
+def active_mgr_hostname(installer, ceph_cluster):
+    """Node object of the host running the active mgr (or None)."""
+    out, _ = shell(installer, "ceph mgr dump -f json")
+    active_name = json.loads(out).get("active_name", "")
+    if not active_name:
+        return None
+    out, _ = shell(
+        installer, "ceph orch ps --daemon-type mgr -f json"
+    )
+    for daemon in json.loads(out):
+        if daemon.get("daemon_id") == active_name or daemon.get("daemon_name", "").endswith(active_name):
+            return get_node_for_host(ceph_cluster, daemon.get("hostname", ""))
+    return None
