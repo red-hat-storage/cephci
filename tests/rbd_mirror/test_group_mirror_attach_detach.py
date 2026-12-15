@@ -22,6 +22,199 @@ Operations (suite YAML `config.operation`):
   STANDALONE_ENABLE_BLOCKED      - TC-11 retained user group snaps block enable
   ATTACH_DURING_IO_SCHEDULE      - TC-12 attach during IO + snap schedule
   DETACH_DURING_IO               - TC-13 detach during IO then disable after drain
+
+Common bootstrap (most TCs unless noted):
+  enable group mirror -> IO -> mirror group snap -> idle ->
+  status up+stopped / up+replaying -> membership + baseline global IDs.
+
+Test steps and expected outcomes:
+
+  TC-01 ATTACH_STANDALONE
+    1. Bootstrap mirrored group
+       Expected: group healthy; members synced
+    2. rbd du + md5 on bootstrap members
+       Expected: A<->B sizes and checksums match
+    3. Create standalone image; enable snapshot mirroring; optional user snap
+       Expected: image mirror-enabled
+    4. rbd group image add into mirrored group
+       Expected: attach succeeds
+    5. Wait idle + membership
+       Expected: new image on both sites; all idle
+    6. Check peer global IDs
+       Expected: existing members' global IDs unchanged
+    7. Mirror group snap + idle; du + md5; status verify
+       Expected: consistent; primary up+stopped, secondary up+replaying
+
+  TC-02 ATTACH_REQUIRES_MIRROR
+    1. Bootstrap mirrored group
+       Expected: group healthy
+    2. Create image without mirroring
+       Expected: image exists, mirror disabled
+    3. Attach to mirrored group
+       Expected: fails (cannot add a mirror-disabled image)
+    4. Confirm not in group list
+       Expected: image absent from membership
+    5. Enable snapshot mirroring; attach again
+       Expected: attach succeeds; membership converges
+
+  TC-03 DETACH_KEEPS_MIRROR
+    1. Bootstrap; du + md5
+       Expected: consistent
+    2. Pre-detach mirror group snap; idle
+       Expected: snap copied
+    3. rbd group image rm
+       Expected: detach succeeds; image still mirror-enabled
+    4. Wait idle + membership of remaining
+       Expected: detached image gone from group on both sites
+    5. Post-detach group snap; IO on detached; image snap; du + md5
+       Expected: detached image still mirrors A<->B
+    6. Drain; mirror image disable
+       Expected: disable succeeds; remaining group healthy
+
+  TC-04 DETACH_DISABLE_EBUSY
+    1. Bootstrap mirrored group
+       Expected: group healthy
+    2. IO + mirror group snap; stop Site-B rbd-mirror
+       Expected: sync deps pending
+    3. Detach image
+       Expected: detach OK; image still mirror-enabled
+    4. Immediate mirror image disable
+       Expected: prefer EBUSY while deps remain
+    5. Restart Site-B mirror; wait idle + membership
+       Expected: remaining group synced
+    6. Retry disable when allowed
+       Expected: disable succeeds; group status healthy
+
+  TC-05 DETACH_USER_SNAP_BLOCKS
+    1. Bootstrap
+       Expected: group healthy
+    2. Create user group snap; mirror group snap
+       Expected: snaps present
+    3. Attempt detach
+       Expected: EBUSY (user snap still references image)
+    4. Retry detach while user snap remains
+       Expected: still EBUSY
+    5. Remove user snap; detach
+       Expected: detach succeeds; image stays mirrored
+    6. Re-attach; mirror snap only; idle; detach
+       Expected: detach succeeds (mirror snaps alone do not permanently block)
+
+  TC-06 MOVE_BETWEEN_GROUPS
+    1. Bootstrap grp_a
+       Expected: healthy
+    2. Create grp_b + image; enable group mirroring
+       Expected: second mirrored group ready
+    3. User snap on grp_a; attempt detach of move image
+       Expected: EBUSY
+    4. Remove user snap; IO + mirror snap; stop Site-B; detach
+       Expected: detach OK; image still mirrored
+    5. Immediate attach to grp_b
+       Expected: may fail/EBUSY (prior-group mirror snaps)
+    6. Restart mirror; prune prior-group snaps; attach to grp_b
+       Expected: attach succeeds
+    7. Membership + md5 on grp_b
+       Expected: image in grp_b only; A<->B consistent
+
+  TC-07 MEMBERSHIP_ASYNC
+    1. Bootstrap
+       Expected: healthy
+    2. Create standalone mirrored image; attach
+       Expected: attach succeeds on primary
+    3. Compare membership immediately
+       Expected: A<->B divergence at T+0 is allowed
+    4. wait_for_group_membership
+       Expected: converges to include new image
+    5. Mirror group snap; settle; du/md5
+       Expected: consistent
+
+  TC-08 FORCE_PROMOTE_DURING_ATTACH
+    1. Bootstrap; idle
+       Expected: healthy
+    2. Create standalone mirrored image
+       Expected: ready to attach
+    3. Start long background IO on existing members
+       Expected: continuous dirty data
+    4. Attach image; add mirror group snap
+       Expected: attach + snap started
+    5. Stop Site-B rbd-mirror (orch 0/1); force promote on B
+       Expected: promote succeeds (group info primary=true)
+    6. Check B membership
+       Expected: newly attached image not listed (snap interrupted)
+    7. Check Site A
+       Expected: attached image remains standalone mirrored
+    8. Kill fio; restart Site-B mirror
+       Expected: cleanup OK
+
+  TC-09 FORCE_PROMOTE_DURING_DETACH
+    1. Bootstrap; idle
+       Expected: healthy
+    2. Background IO on members
+       Expected: dirty data
+    3. Detach image; assert still mirrored; mirror group snap
+       Expected: detach OK
+    4. Stop Site-B mirror (0/1); force promote on B
+       Expected: promote OK; B may still list or exclude detached image
+    5. Kill fio; unmap; restart B mirror
+       Expected: cleanup
+    6. Site A: demote -> wait ~5s -> mirror image disable --force ->
+       rbd rm -> resync
+       Expected: split-brain expected until resync
+    7. Poll A to up+replaying/idle; membership converge
+       Expected: recovery complete
+
+  TC-10 GROUP_ENABLE_SNAP_VALIDATION
+    1. Create non-mirrored group + 2 images; user snap; detach one
+       Expected: former member still referenced by snap
+    2. mirror group enable
+       Expected: fails (former-member snap)
+    3. Remove snap; enable
+       Expected: enable succeeds; idle
+    4. Disable; move image through other group with foreign user snap; re-add
+       Expected: image retains foreign group snap
+    5. mirror group enable again
+       Expected: fails (foreign snaps)
+    6. Remove foreign snap; enable
+       Expected: enable succeeds
+
+  TC-11 STANDALONE_ENABLE_BLOCKED
+    1. Create non-mirrored group + image; attach; user group snap
+       Expected: snap retained
+    2. Detach image from group
+       Expected: image out; user snap still on image
+    3. mirror image enable snapshot
+       Expected: fails (retained user group snaps)
+    4. Remove blocking user snap; enable
+       Expected: enable succeeds
+
+  TC-12 ATTACH_DURING_IO_SCHEDULE
+    1. Bootstrap
+       Expected: healthy
+    2. Add group snap schedules (1m, 2m); verify listed
+       Expected: schedules active
+    3. Background IO on members
+       Expected: IO running
+    4. Create standalone mirrored image; attach during IO
+       Expected: attach succeeds
+    5. Stop IO; settle; idle + membership
+       Expected: new member on both sites
+    6. Existing peer global IDs unchanged
+       Expected: IDs stable
+    7. Mirror group snap; md5 (retry x3); status
+       Expected: consistent; healthy statuses
+
+  TC-13 DETACH_DURING_IO
+    1. Bootstrap
+       Expected: healthy
+    2. Background IO on members
+       Expected: IO running
+    3. Detach one image during IO
+       Expected: detach OK; image still mirrored
+    4. Stop IO; settle; idle + membership
+       Expected: remaining members only
+    5. Mirror group snap; prune prior-group snaps; disable detached
+       Expected: disable succeeds
+    6. Clear schedules if any; extra snap; md5 remaining (x3); status
+       Expected: remaining group consistent and healthy
 """
 
 import json
