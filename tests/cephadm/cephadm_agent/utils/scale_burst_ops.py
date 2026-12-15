@@ -45,6 +45,7 @@ from cephadm_agent.utils.collate_scale_timings import (
 from cephadm_agent.utils.scale_helpers import (
     BackgroundMonitor,
     TimingRecord,
+    get_active_mgr_hostname,
     online_hostnames,
     osd_up_count,
     running_agent_hostnames,
@@ -342,6 +343,18 @@ def merge_burst_cfg(config: Dict[str, Any]) -> Dict[str, Any]:
         # `ceph cephadm agent-stats` gates (deltas over the case; 0 = report only)
         "agent_stats_max_bad_metadata": 0,
         "agent_stats_max_handler_errors": 0,
+        # listener pre-flight: net.core.somaxconn on the active mgr host
+        # must be >= min_somaxconn (the agent endpoint's cheroot backlog is
+        # 512, kernel-capped by somaxconn; the 128 default silently halves
+        # it). 0 disables the check.
+        "min_somaxconn": 512,
+        "fail_on_low_somaxconn": True,
+        # fleet agent restart storm (TC-B6 / TC-E2b)
+        "restart_storm_percent": 10.0,  # share of the running fleet
+        "restart_storm_min_hosts": 5,  # floor for tiny fleets
+        "restart_storm_max_hosts": 0,  # 0 = no cap
+        "restart_storm_batch": 32,  # parallel systemctl restarts
+        "restart_storm_converge_timeout": 1800,
         # fill + steady IO
         "fill_target_raw_percent": 20.0,  # 10% stored ~ 20% raw at EC 2+2
         "fill_timeout": 86400,
@@ -464,15 +477,22 @@ def build_burst_host_spec(nodes: List) -> str:
     return "\n".join(lines) + "\n"
 
 
-def retarget_sample_hosts(ceph_cluster, installer, scale: Dict[str, Any]) -> List[str]:
+def retarget_sample_hosts(
+    ceph_cluster, installer, scale: Dict[str, Any], limit: Optional[int] = None
+) -> List[str]:
     """
     Zone-spread sample of running agent hostnames for retarget checks.
 
     At 249/591 hosts checking every agent.json is slow; the default sample
     spreads retarget_sample_limit across the conf's zones (0 = all agents).
+    ``limit`` overrides the config knob (TC-B6 uses it for the restart-storm
+    sample size).
     """
     agents = sorted(running_agent_hostnames(installer))
-    limit = int(scale.get("retarget_sample_limit") or 0)
+    if limit is None:
+        limit = int(scale.get("retarget_sample_limit") or 0)
+    else:
+        limit = int(limit)
     zones = scale["zones"]
     if limit <= 0 or limit >= len(agents):
         return agents
@@ -772,6 +792,174 @@ class AgentStatsSampler:
                     )
                     warned = True
             self._stop.wait(self.interval)
+
+
+# ---------------------------------------------------------------------------
+# agent version gate (B8 — the Run-5 `<unknown>` orch ps regression)
+# ---------------------------------------------------------------------------
+
+#: orch ps daemon "version" values that mean "not a real version"
+UNKNOWN_VERSION_TOKENS = ("", "<unknown>", "unknown", "none", "null", "-")
+
+
+def agent_version_known(version: Any) -> bool:
+    """True when an orch ps daemon version string is a real version."""
+    v = str(version or "").strip().lower()
+    return bool(v) and v not in UNKNOWN_VERSION_TOKENS and any(c.isdigit() for c in v)
+
+
+def agent_version_report(installer, orch: OrchestrationTimer) -> Dict[str, Any]:
+    """Running-agent version census from one `ceph orch ps --daemon-type agent`."""
+    out, _ = orch.timed_orch(
+        "ceph orch ps --daemon-type agent -f json",
+        name="orch_ps_agent_version",
+        timeout=600,
+    )
+    daemons = json.loads(out) if out.strip() else []
+    running = [d for d in daemons if d.get("status_desc") == "running"]
+    unknown = [
+        {"hostname": d.get("hostname"), "version": d.get("version")}
+        for d in running
+        if not agent_version_known(d.get("version"))
+    ]
+    return {"running": len(running), "unknown_versions": unknown}
+
+
+def assert_agent_versions_known(
+    installer,
+    orch: OrchestrationTimer,
+    *,
+    attempts: int = 3,
+    interval: float = 30.0,
+    label: str = "",
+) -> Dict[str, Any]:
+    """
+    Gate B8 (PR366 §2.2, open Run-5 regression): every running agent must
+    show a real version in `ceph orch ps --daemon-type agent` — not
+    `<unknown>`/empty (the daemon-store batch-deploy path is the suspect).
+
+    Retries: the version populates from the deployer shortly after the
+    daemon comes up, so a fresh deploy may briefly report `<unknown>`.
+    """
+    prefix = "[{0}] ".format(label) if label else ""
+    last: Dict[str, Any] = {"running": 0, "unknown_versions": []}
+    for attempt in range(1, attempts + 1):
+        last = agent_version_report(installer, orch)
+        if not last["unknown_versions"]:
+            log.info(
+                "{0}agent version gate: all {1} running agent(s) report a "
+                "real version".format(prefix, last["running"])
+            )
+            return last
+        log.warning(
+            "{0}agent version gate: {1} running agent(s) show an unknown/"
+            "empty version (attempt {2}/{3}): {4}".format(
+                prefix,
+                len(last["unknown_versions"]),
+                attempt,
+                attempts,
+                last["unknown_versions"][:10],
+            )
+        )
+        if attempt < attempts:
+            time.sleep(interval)
+    raise AssertionError(
+        "{0}ceph orch ps --daemon-type agent still shows {1} running agent(s) "
+        "with version `<unknown>`/empty after {2} attempt(s) — the open Run-5 "
+        "regression (agent version unknown in orch ps). Offenders: {3}".format(
+            prefix,
+            len(last["unknown_versions"]),
+            attempts,
+            last["unknown_versions"][:20],
+        )
+    )
+
+
+# ---------------------------------------------------------------------------
+# listener pre-flight: net.core.somaxconn on the active mgr host
+# ---------------------------------------------------------------------------
+
+
+def restart_storm_sample_size(scale: Dict[str, Any], fleet: int) -> int:
+    """
+    Restart-storm host count from the percent/min/max knobs (pure).
+
+    ``restart_storm_percent`` of the fleet (0 disables the percent basis),
+    floored at ``restart_storm_min_hosts``, capped at
+    ``restart_storm_max_hosts`` (0 = no cap) and at the fleet itself.
+    """
+    if fleet <= 0:
+        return 0
+    pct = float(scale.get("restart_storm_percent") or 0)
+    count = int(fleet * pct / 100.0) if pct > 0 else 0
+    count = max(count, int(scale.get("restart_storm_min_hosts") or 0))
+    cap = int(scale.get("restart_storm_max_hosts") or 0)
+    if cap > 0:
+        count = min(count, cap)
+    return min(count, fleet)
+
+
+def check_somaxconn_preflight(
+    ceph_cluster, installer, scale: Dict[str, Any]
+) -> Dict[str, Any]:
+    """
+    Assert the active mgr host's net.core.somaxconn backs the agent listener.
+
+    The agent endpoint's cheroot request_queue_size is 512, but the kernel
+    caps the listen backlog at net.core.somaxconn — a stock 128 silently
+    shrinks it to 128, and at fleet scale the synchronized bursts (ack
+    fan-out, post-upgrade restarts) overflow the accept queue (PR366 §6.3).
+    Gate or warn per ``fail_on_low_somaxconn``; ``min_somaxconn: 0``
+    disables.
+    """
+    minimum = int(scale.get("min_somaxconn") or 0)
+    if minimum <= 0:
+        return {"checked": False, "reason": "min_somaxconn=0"}
+    hostname = get_active_mgr_hostname(installer)
+    if not hostname:
+        raise AssertionError(
+            "somaxconn pre-flight: could not resolve the active mgr host"
+        )
+    node = get_node_for_host(ceph_cluster, hostname)
+    if node is None:
+        raise AssertionError(
+            "somaxconn pre-flight: no conf node matches active mgr host "
+            "{0}".format(hostname)
+        )
+    out, _ = node.exec_command(
+        sudo=True, cmd="sysctl -n net.core.somaxconn", check_ec=False
+    )
+    try:
+        value = int((out or "").strip().splitlines()[0])
+    except (IndexError, ValueError):
+        raise AssertionError(
+            "somaxconn pre-flight: could not read net.core.somaxconn on "
+            "active mgr host {0} (output={1!r})".format(hostname, out)
+        )
+    info: Dict[str, Any] = {
+        "checked": True,
+        "active_mgr_host": hostname,
+        "somaxconn": value,
+        "min_somaxconn": minimum,
+    }
+    if value < minimum:
+        msg = (
+            "net.core.somaxconn={0} on active mgr host {1} is below the agent "
+            "listener backlog: cheroot's request_queue_size=512 is "
+            "kernel-capped to {0}, so synchronized fleet bursts (ack fan-out, "
+            "post-upgrade restarts) overflow the accept queue at scale. Fix "
+            "with `sysctl -w net.core.somaxconn=512` (persisted via "
+            "/etc/sysctl.d/) on the mgr hosts.".format(value, hostname)
+        )
+        if scale.get("fail_on_low_somaxconn", True):
+            raise AssertionError(msg)
+        log.warning(msg)
+    else:
+        log.info(
+            "somaxconn pre-flight: active mgr host {0} has somaxconn={1} "
+            "(>= {2})".format(hostname, value, minimum)
+        )
+    return info
 
 
 # ---------------------------------------------------------------------------
@@ -1569,8 +1757,13 @@ __all__ = [
     "TimingRecord",
     "OrchestrationTimer",
     "summarize_agent_stats",
+    "agent_version_known",
+    "agent_version_report",
     "allocate_clients",
+    "assert_agent_versions_known",
     "build_burst_host_spec",
+    "check_somaxconn_preflight",
+    "restart_storm_sample_size",
     "clients",
     "cluster_nodes",
     "host_labels_for",
