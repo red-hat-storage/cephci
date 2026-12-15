@@ -755,3 +755,246 @@ def test_staged_initial_nodes_and_haproxy_exclusion():
     # without the knobs the full burst set is returned
     full = staged_initial_nodes(cluster, merge_burst_cfg({}))
     assert len(full) == 3 * (1 + 5 + 3)
+
+
+# ---------------------------------------------------------------------------
+# agent version gate (B8), somaxconn pre-flight, cert-store parsing/gates,
+# restart-storm sampling
+# ---------------------------------------------------------------------------
+
+
+def test_agent_version_known():
+    from cephadm_agent.utils.scale_burst_ops import agent_version_known
+
+    assert agent_version_known("19.2.1-123.el9cp")
+    assert agent_version_known("18.2.4")
+    assert not agent_version_known("<unknown>")
+    assert not agent_version_known("")
+    assert not agent_version_known(None)
+    assert not agent_version_known("unknown")
+    assert not agent_version_known("-")
+
+
+def test_agent_version_report_and_gate():
+    """unknown running-agent versions fail the gate after the retries."""
+    import cephadm_agent.utils.scale_burst_ops as ops
+
+    class FakeOrch:
+        def __init__(self, daemons):
+            self.daemons = daemons
+            self.calls = 0
+
+        def timed_orch(self, cmd, name=None, timeout=None):
+            self.calls += 1
+            return json.dumps(self.daemons), ""
+
+    ok = [
+        {"hostname": "h1", "status_desc": "running", "version": "19.2.1-1.el9cp"},
+        {"hostname": "h2", "status_desc": "running", "version": "19.2.1-1.el9cp"},
+    ]
+    report = ops.agent_version_report(None, FakeOrch(ok))
+    assert report == {"running": 2, "unknown_versions": []}
+
+    mixed = [
+        {"hostname": "h1", "status_desc": "running", "version": "19.2.1-1.el9cp"},
+        {"hostname": "h2", "status_desc": "running", "version": "<unknown>"},
+        {"hostname": "h3", "status_desc": "stopped", "version": "<unknown>"},
+    ]
+    orch = FakeOrch(mixed)
+    report = ops.agent_version_report(None, orch)
+    # only RUNNING daemons are gated
+    assert report["running"] == 2
+    assert report["unknown_versions"] == [{"hostname": "h2", "version": "<unknown>"}]
+
+    import pytest
+
+    gate_orch = FakeOrch(mixed)
+    with pytest.raises(AssertionError, match="Run-5"):
+        ops.assert_agent_versions_known(None, gate_orch, attempts=2, interval=0)
+    assert gate_orch.calls == 2  # retries actually re-polled
+
+
+def test_retarget_sample_hosts_explicit_limit():
+    """The limit override beats the config knob (restart-storm sampling)."""
+    scale = {"zones": ["zone-1", "zone-2", "zone-3"], "retarget_sample_limit": 6}
+    agents = []
+    nodes = []
+    for i in range(30):
+        zone = "zone-{0}".format(i % 3 + 1)
+        hostname = "agent-{0:02d}".format(i)
+        agents.append(hostname)
+        nodes.append(FakeNode(hostname, ["osd"], zone))
+
+    class AgentCluster:
+        def get_nodes(self):
+            return nodes
+
+    class AgentInstaller:
+        pass
+
+    import cephadm_agent.utils.scale_burst_ops as ops
+
+    original = ops.running_agent_hostnames
+    try:
+        ops.running_agent_hostnames = lambda installer: set(agents)
+        sample = retarget_sample_hosts(AgentCluster(), AgentInstaller(), scale, limit=9)
+    finally:
+        ops.running_agent_hostnames = original
+    assert len(sample) == 9
+    zones = {zone_of(n) for n in nodes if n.hostname in sample}
+    assert zones == {"zone-1", "zone-2", "zone-3"}
+
+
+def test_storm_sample_size_knobs():
+    from cephadm_agent.utils.scale_burst_ops import restart_storm_sample_size
+
+    base = {
+        "restart_storm_percent": 10.0,
+        "restart_storm_min_hosts": 5,
+        "restart_storm_max_hosts": 0,
+    }
+    assert restart_storm_sample_size(base, 528) == 52
+    assert restart_storm_sample_size(base, 30) == 5  # 10% floor -> min_hosts
+    assert restart_storm_sample_size(base, 2) == 2  # never exceeds the fleet
+    assert restart_storm_sample_size(base, 0) == 0
+    capped = dict(base, restart_storm_max_hosts=20)
+    assert restart_storm_sample_size(capped, 528) == 20
+    disabled = dict(base, restart_storm_percent=0, restart_storm_min_hosts=0)
+    assert restart_storm_sample_size(disabled, 528) == 0
+
+
+def test_parse_cert_store_state():
+    from cephadm_agent.utils.scale_cert_store import parse_cert_store_state
+
+    dump = {
+        # unrelated config-key entries are ignored
+        "mgr/cephadm/ssh_identity_key": "-----BEGIN...",
+        "mon.<something>": "x",
+        # legacy per-name entry carrying 3 agent targets
+        "mgr/cephadm/cert_store.cert.cephadm-signed_agent_cert": json.dumps(
+            {"host-a": {"cert": "x"}, "host-b": {"cert": "x"}, "host-c": {"cert": "x"}}
+        ),
+        # legacy per-name entry already drained (empty tombstone)
+        "mgr/cephadm/cert_store.key.cephadm-signed_agent_key": "{}",
+        # per-target entries (post-PR366 layout)
+        "mgr/cephadm/cert_store.target.cert.cephadm-signed_agent_cert/host-a": '{"cert": "x"}',
+        "mgr/cephadm/cert_store.target.key.cephadm-signed_agent_key/host-a": '{"key": "x"}',
+        # non-agent scoped per-target entries are parsed too
+        "mgr/cephadm/cert_store.target.cert.cephadm-signed_ingress_cert/rgw.x": '{"cert": "x"}',
+        # malformed
+        "mgr/cephadm/cert_store.target.no-separator": "x",
+        "mgr/cephadm/cert_store.weird/with/slash": "x",
+    }
+    state = parse_cert_store_state(dump)
+    assert state["legacy"] == {
+        "cert.cephadm-signed_agent_cert": ["host-a", "host-b", "host-c"],
+        # the drained tombstone stays visible, just without targets
+        "key.cephadm-signed_agent_key": [],
+    }
+    assert state["target"] == {
+        "cert.cephadm-signed_agent_cert": ["host-a"],
+        "key.cephadm-signed_agent_key": ["host-a"],
+        "cert.cephadm-signed_ingress_cert": ["rgw.x"],
+    }
+    assert sorted(state["malformed"]) == [
+        "mgr/cephadm/cert_store.target.no-separator",
+        "mgr/cephadm/cert_store.weird/with/slash",
+    ]
+
+    # an empty tombstone alone parses to a legacy entry with no targets
+    legacy_names = parse_cert_store_state(
+        {"mgr/cephadm/cert_store.key.cephadm-signed_agent_key": "{}"}
+    )
+    assert legacy_names["legacy"] == {"key.cephadm-signed_agent_key": []}
+
+
+def test_agent_cert_store_layout_gate():
+    from cephadm_agent.utils.scale_cert_store import (
+        assert_agent_cert_store_layout,
+        parse_cert_store_state,
+    )
+
+    dump = {
+        "mgr/cephadm/cert_store.cert.cephadm-signed_agent_cert": "{}",
+        "mgr/cephadm/cert_store.key.cephadm-signed_agent_key": "{}",
+        "mgr/cephadm/cert_store.target.cert.cephadm-signed_agent_cert/host-a": '{"cert": "x"}',
+        "mgr/cephadm/cert_store.target.key.cephadm-signed_agent_key/host-a": '{"key": "x"}',
+        "mgr/cephadm/cert_store.target.cert.cephadm-signed_agent_cert/host-b": '{"cert": "x"}',
+        "mgr/cephadm/cert_store.target.key.cephadm-signed_agent_key/host-b": '{"key": "x"}',
+    }
+    state = parse_cert_store_state(dump)
+    assert_agent_cert_store_layout(state, ["host-a", "host-b"])  # clean: passes
+
+    import pytest
+
+    # a running agent without its own per-target entry fails the gate
+    with pytest.raises(AssertionError, match="A14"):
+        assert_agent_cert_store_layout(state, ["host-a", "host-b", "host-c"])
+
+    # an agent per-name entry still carrying targets fails the gate
+    legacy = parse_cert_store_state(
+        {
+            "mgr/cephadm/cert_store.cert.cephadm-signed_agent_cert": json.dumps(
+                {"host-a": {"cert": "x"}}
+            ),
+            "mgr/cephadm/cert_store.target.key.cephadm-signed_agent_key/host-a": '{"key": "x"}',
+        }
+    )
+    with pytest.raises(AssertionError, match="migration incomplete"):
+        assert_agent_cert_store_layout(legacy, ["host-a"])
+
+
+def test_cert_store_migration_delta_and_gate():
+    from cephadm_agent.utils.scale_cert_store import (
+        assert_cert_store_migration,
+        cert_store_migration_delta,
+        parse_cert_store_state,
+    )
+
+    pre = parse_cert_store_state(
+        {
+            "mgr/cephadm/cert_store.cert.cephadm-signed_agent_cert": json.dumps(
+                {"host-a": {"cert": "x"}, "host-b": {"cert": "x"}}
+            ),
+            "mgr/cephadm/cert_store.key.cephadm-signed_agent_key": json.dumps(
+                {"host-a": {"key": "x"}, "host-b": {"key": "x"}}
+            ),
+        }
+    )
+    post = parse_cert_store_state(
+        {
+            # drained per-name tombstones + per-target entries
+            "mgr/cephadm/cert_store.cert.cephadm-signed_agent_cert": "{}",
+            "mgr/cephadm/cert_store.key.cephadm-signed_agent_key": "{}",
+            "mgr/cephadm/cert_store.target.cert.cephadm-signed_agent_cert/host-a": '{"cert": "x"}',
+            "mgr/cephadm/cert_store.target.cert.cephadm-signed_agent_cert/host-b": '{"cert": "x"}',
+            "mgr/cephadm/cert_store.target.key.cephadm-signed_agent_key/host-a": '{"key": "x"}',
+            "mgr/cephadm/cert_store.target.key.cephadm-signed_agent_key/host-b": '{"key": "x"}',
+        }
+    )
+    delta = cert_store_migration_delta(pre, post)
+    assert delta["moved"] == {
+        "cert.cephadm-signed_agent_cert": ["host-a", "host-b"],
+        "key.cephadm-signed_agent_key": ["host-a", "host-b"],
+    }
+    assert delta["still_legacy"] == {}
+    assert delta["lost"] == {}
+    assert assert_cert_store_migration(pre, post) == delta
+
+    import pytest
+
+    # unmigrated: targets still in the per-name entry
+    with pytest.raises(AssertionError, match="A15"):
+        assert_cert_store_migration(pre, pre)
+
+    # lost: a pre-upgrade target vanished entirely
+    partial = parse_cert_store_state(
+        {
+            "mgr/cephadm/cert_store.cert.cephadm-signed_agent_cert": "{}",
+            "mgr/cephadm/cert_store.key.cephadm-signed_agent_key": "{}",
+            "mgr/cephadm/cert_store.target.cert.cephadm-signed_agent_cert/host-a": '{"cert": "x"}',
+            "mgr/cephadm/cert_store.target.key.cephadm-signed_agent_key/host-a": '{"key": "x"}',
+        }
+    )
+    with pytest.raises(AssertionError, match="vanished"):
+        assert_cert_store_migration(pre, partial)
