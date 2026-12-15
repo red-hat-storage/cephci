@@ -1394,14 +1394,27 @@ def Enable_nfs_coredump(nfs_nodes, conf_file="/etc/systemd/coredump.conf"):
     if not isinstance(nfs_nodes, list):
         nfs_nodes = [nfs_nodes]
 
+    required = ("Storage=external", "DefaultLimitCORE=infinity")
     for nfs_node in nfs_nodes:
+        host = getattr(nfs_node, "hostname", nfs_node)
         try:
-            nfs_node.exec_command(
-                sudo=True, cmd=f"echo Storage=external >> {conf_file}"
+            out, _ = nfs_node.exec_command(
+                sudo=True, cmd=f"cat {conf_file}", check_ec=False
             )
-            nfs_node.exec_command(
-                sudo=True, cmd=f"echo DefaultLimitCORE=infinity >> {conf_file}"
-            )
+            active = {
+                line.strip()
+                for line in (out or "").splitlines()
+                if line.strip() and not line.strip().startswith("#")
+            }
+            missing = [line for line in required if line not in active]
+            if not missing:
+                log.info(
+                    "NFS coredump already configured on %s; skipping daemon-reexec",
+                    host,
+                )
+                continue
+            for line in missing:
+                nfs_node.exec_command(sudo=True, cmd=f"echo {line} >> {conf_file}")
             nfs_node.exec_command(sudo=True, cmd="systemctl daemon-reexec")
         except Exception:
             raise OperationFailedError(f"failed enable coredump for {nfs_node}")

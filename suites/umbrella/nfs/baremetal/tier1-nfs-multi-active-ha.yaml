@@ -233,6 +233,8 @@ tests:
       desc: NEG-1..NEG-5 — invalid ingress apply, IP export restrictions with HAProxy failover, and Ganesha SIGKILL recovery with IO continuity
       polarion-id: CEPH-83632228
       abort-on-fail: false
+      comments: >-
+        Known issue IBMCEPH-23407
       config:
         skip_health_check: false
         io_tool: fio
@@ -272,11 +274,9 @@ tests:
       desc: TC-1..TC-4 shared session — MDS failover, per-share CQoS, RW delegation, per-client colocation CQoS
       polarion-id: CEPH-83632861
       abort-on-fail: false
-      comments: Known issue IBMCEPH-16488
       config:
         skip_health_check: false
         io_tool: fio
         vips:
           - 10.64.66.241/26
           - 10.64.66.242/26
-

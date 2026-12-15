@@ -335,6 +335,7 @@ def run(ceph_cluster, **kw):
         )
 
     workflows = [config["workflow"]] if config.get("workflow") else list(WORKFLOWS)
+    failed = []
     for step, workflow in enumerate(workflows, start=1):
         if workflow not in WORKFLOWS:
             raise ConfigError(
@@ -348,15 +349,27 @@ def run(ceph_cluster, **kw):
             is_first_workflow=(step == 1),
         )
         if rc != 0:
-            return rc
+            log.error(
+                "Workflow %s failed; continuing remaining workflows",
+                workflow,
+            )
+            failed.append(workflow)
+            continue
         try:
             wait_for_ceph_health(ceph_cluster, config, context=f"post-{workflow}")
         except ConfigError as e:
             log.error("Post-%s health check failed: %s", workflow, e)
-            return 1
+            failed.append(f"post-{workflow} health: {e}")
     try:
         wait_for_ceph_health(ceph_cluster, config, context="post-suite")
     except ConfigError as e:
         log.error("Post-suite stabilization failed: %s", e)
+        failed.append(f"post-suite health: {e}")
+    if failed:
+        log.error(
+            "Functional suite finished with %d failure(s): %s",
+            len(failed),
+            "; ".join(failed),
+        )
         return 1
     return 0

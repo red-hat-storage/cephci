@@ -63,6 +63,7 @@ from tests.nfs.lib.multi_active.constants import (
     NFS_MOUNT_B,
     NFS_VERSION,
     POLL_INTERVAL_SEC,
+    REBOOT_DAEMON_TIMEOUT,
     SERVICE_ID_PREFIX,
 )
 
@@ -785,7 +786,8 @@ def _run_reboot_failover_sequence(
             ctx["nfs_service_id"],
             removed_nfs_host,
             ctx["nfs_count"],
-            deploy_timeout=DEPLOY_TIMEOUT,
+            len(ctx["ingress_hosts"]),
+            deploy_timeout=REBOOT_DAEMON_TIMEOUT,
             timings=timings,
         ),
     )
@@ -802,6 +804,7 @@ def _run_reboot_failover_sequence(
         removed_nfs_host,
         timings,
         stick_kwargs=ctx["stick_kwargs"],
+        orch_timeout=REBOOT_DAEMON_TIMEOUT,
     )
 
     _run_reboot_failover_with_io_resume(
@@ -824,7 +827,7 @@ def _run_reboot_failover_sequence(
             ctx["vip"],
             ctx["ingress_hosts"],
             len(ctx["ingress_hosts"]),
-            deploy_timeout=DEPLOY_TIMEOUT,
+            deploy_timeout=REBOOT_DAEMON_TIMEOUT,
             timings=timings,
         ),
     )
@@ -841,6 +844,7 @@ def _run_reboot_failover_sequence(
         removed_nfs_host,
         timings,
         stick_kwargs=ctx["stick_kwargs"],
+        orch_timeout=REBOOT_DAEMON_TIMEOUT,
     )
 
 
@@ -890,6 +894,7 @@ def _validate_failover_cluster_state(
     removed_nfs_host,
     timings,
     stick_kwargs=None,
+    orch_timeout=DEPLOY_TIMEOUT,
 ):
     """Run post-IO-resume cluster, orch, stick-table, and backend validations."""
     cluster_info = deploy.validator.get_cluster_info(nfs_service_id)
@@ -898,7 +903,7 @@ def _validate_failover_cluster_state(
         nfs_spec,
         ingress_spec,
         expected_ingress_hosts=expected_ingress,
-        timeout=DEPLOY_TIMEOUT,
+        timeout=orch_timeout,
     )
     haproxy.validate_entries(
         mounted_clients=mounted_clients,
@@ -1368,125 +1373,133 @@ def _run_failover_phase(ctx, workflow_key, phase_step=1, phase_total=1):
     timings["io_start"] = _now()
     sleep(BG_IO_START_DELAY)
 
-    if target == "reboot":
-        _run_reboot_failover_sequence(
-            ctx,
-            config,
-            dual_client_io,
-            io_sessions,
-            io_thread,
-            io_error_box,
-            primary_io_client,
-            io_dir,
-            removed_nfs_host,
-            removed_ingress_host,
-            expected_ingress,
-            timings,
-        )
-    else:
-        removed_nfs_host, removed_ingress_host, expected_ingress = _run_failover_steps(
-            target,
-            ctx["failover"],
-            ctx["deploy"],
-            ctx["ceph_cluster"],
-            ctx["vip"],
-            primary_io_client,
-            ctx["nfs_spec"],
-            ctx["ingress_spec"],
-            ctx["nfs_service_id"],
-            ctx["deploy_nodes"],
-            ctx["nfs_count"],
-            ctx["labels"]["nfs"],
-            ctx["labels"]["ingress"],
-            ctx["ingress_hosts"],
-            ctx["spare_host"],
-            DEPLOY_TIMEOUT,
-            removed_nfs_host,
-            removed_ingress_host,
-            expected_ingress,
-            config,
-            timings=timings,
-            dual_client_io=dual_client_io,
-            io_sessions=io_sessions,
-            io_thread=io_thread,
-            io_error_box=io_error_box,
-            primary_io_client=primary_io_client,
-            io_dir=io_dir,
-        )
-        _validate_failover_cluster_state(
-            ctx["deploy"],
-            ctx["haproxy"],
-            ctx["nfs_spec"],
-            ctx["ingress_spec"],
-            ctx["nfs_service_id"],
-            expected_ingress,
-            ctx["mounted_clients"],
-            target,
-            ctx["spare_host"],
-            removed_nfs_host,
-            timings,
-            stick_kwargs=ctx["stick_kwargs"],
-        )
+    try:
+        if target == "reboot":
+            _run_reboot_failover_sequence(
+                ctx,
+                config,
+                dual_client_io,
+                io_sessions,
+                io_thread,
+                io_error_box,
+                primary_io_client,
+                io_dir,
+                removed_nfs_host,
+                removed_ingress_host,
+                expected_ingress,
+                timings,
+            )
+        else:
+            removed_nfs_host, removed_ingress_host, expected_ingress = (
+                _run_failover_steps(
+                    target,
+                    ctx["failover"],
+                    ctx["deploy"],
+                    ctx["ceph_cluster"],
+                    ctx["vip"],
+                    primary_io_client,
+                    ctx["nfs_spec"],
+                    ctx["ingress_spec"],
+                    ctx["nfs_service_id"],
+                    ctx["deploy_nodes"],
+                    ctx["nfs_count"],
+                    ctx["labels"]["nfs"],
+                    ctx["labels"]["ingress"],
+                    ctx["ingress_hosts"],
+                    ctx["spare_host"],
+                    DEPLOY_TIMEOUT,
+                    removed_nfs_host,
+                    removed_ingress_host,
+                    expected_ingress,
+                    config,
+                    timings=timings,
+                    dual_client_io=dual_client_io,
+                    io_sessions=io_sessions,
+                    io_thread=io_thread,
+                    io_error_box=io_error_box,
+                    primary_io_client=primary_io_client,
+                    io_dir=io_dir,
+                )
+            )
+            _validate_failover_cluster_state(
+                ctx["deploy"],
+                ctx["haproxy"],
+                ctx["nfs_spec"],
+                ctx["ingress_spec"],
+                ctx["nfs_service_id"],
+                expected_ingress,
+                ctx["mounted_clients"],
+                target,
+                ctx["spare_host"],
+                removed_nfs_host,
+                timings,
+                stick_kwargs=ctx["stick_kwargs"],
+            )
 
-    if dual_client_io:
-        NfsMultiActiveClient.assert_io_completed_on_clients(
-            io_sessions,
-            nfs_mount=NFS_MOUNT,
-            config=config,
-            wait_io_resume_timeout=0,
-            join_timeout=BG_IO_JOIN_TIMEOUT,
-            timings=timings,
+        if dual_client_io:
+            NfsMultiActiveClient.assert_io_completed_on_clients(
+                io_sessions,
+                nfs_mount=NFS_MOUNT,
+                config=config,
+                wait_io_resume_timeout=0,
+                join_timeout=BG_IO_JOIN_TIMEOUT,
+                timings=timings,
+            )
+        else:
+            NfsMultiActiveClient.assert_io_completed(
+                io_thread,
+                io_error_box,
+                config=config,
+                stop_client=primary_io_client,
+                io_dir=io_dir,
+                nfs_mount=NFS_MOUNT,
+                wait_io_resume_timeout=0,
+                join_timeout=BG_IO_JOIN_TIMEOUT,
+                timings=timings,
+            )
+        timings["io_end"] = _now()
+
+        marker = f"{io_dir}/post-failover-marker"
+        marker_client = next(
+            c for c in ctx["mounted_clients"] if c != primary_io_client
         )
-    else:
-        NfsMultiActiveClient.assert_io_completed(
-            io_thread,
-            io_error_box,
-            config=config,
-            stop_client=primary_io_client,
-            io_dir=io_dir,
-            nfs_mount=NFS_MOUNT,
-            wait_io_resume_timeout=0,
-            join_timeout=BG_IO_JOIN_TIMEOUT,
-            timings=timings,
+        marker_client.exec_command(
+            sudo=True,
+            cmd=(
+                f"timeout {MARKER_IO_TIMEOUT} sh -c "
+                f"'echo failover-ok-{workflow_key} > {marker}'"
+            ),
+            timeout=MARKER_IO_TIMEOUT + 10,
         )
-    timings["io_end"] = _now()
+        out, _ = primary_io_client.exec_command(
+            sudo=True,
+            cmd=f"timeout {MARKER_IO_TIMEOUT} cat {marker}",
+            timeout=MARKER_IO_TIMEOUT + 10,
+        )
+        if "failover-ok" not in (out or ""):
+            raise ConfigError("Cross-client marker read failed after failover")
 
-    marker = f"{io_dir}/post-failover-marker"
-    marker_client = next(c for c in ctx["mounted_clients"] if c != primary_io_client)
-    marker_client.exec_command(
-        sudo=True,
-        cmd=(
-            f"timeout {MARKER_IO_TIMEOUT} sh -c "
-            f"'echo failover-ok-{workflow_key} > {marker}'"
-        ),
-        timeout=MARKER_IO_TIMEOUT + 10,
-    )
-    out, _ = primary_io_client.exec_command(
-        sudo=True,
-        cmd=f"timeout {MARKER_IO_TIMEOUT} cat {marker}",
-        timeout=MARKER_IO_TIMEOUT + 10,
-    )
-    if "failover-ok" not in (out or ""):
-        raise ConfigError("Cross-client marker read failed after failover")
-
-    _stop_phase_io(
-        config,
-        dual_client_io,
-        io_sessions,
-        io_thread,
-        io_error_box,
-        primary_io_client,
-        io_dir,
-    )
-
-    log.info(
-        "Phase %s (%s) completed in session %s",
-        workflow_key,
-        workflow_cfg.get("tc", workflow_key),
-        ctx["session_name"],
-    )
-    _log_workflow_timings(timings)
-    return 0
+        log.info(
+            "Phase %s (%s) completed in session %s",
+            workflow_key,
+            workflow_cfg.get("tc", workflow_key),
+            ctx["session_name"],
+        )
+        _log_workflow_timings(timings)
+        return 0
+    finally:
+        try:
+            _stop_phase_io(
+                config,
+                dual_client_io,
+                io_sessions,
+                io_thread,
+                io_error_box,
+                primary_io_client,
+                io_dir,
+            )
+        except Exception as e:
+            log.warning("Phase IO cleanup failed for %s: %s", workflow_key, e)
 
 
 def _run_failover_session(
@@ -1525,65 +1538,81 @@ def _run_failover_session(
             is_first_suite_deploy,
         )
         phases = session["phases"]
+        failed_phases = []
         for phase_idx, phase_workflow in enumerate(phases):
-            if phase_idx > 0:
-                if session.get("restore_between_phases"):
-                    log.info(
-                        "Between phases in session %s: restoring baseline placement",
-                        session["name"],
-                    )
-                    ctx["failover"].restore_baseline_placement(
-                        ctx["client1"],
-                        ctx["deploy"],
-                        ctx["nfs_nodes"],
-                        ctx["nfs_spec"],
-                        ctx["ingress_spec"],
-                        ctx["nfs_service_id"],
-                        _PLACEMENT,
-                        ctx["labels"],
-                        ctx["spare_host"],
-                        ctx["nfs_count"],
-                        ctx["ingress_hosts"],
-                        ctx["deploy_nodes"],
-                        deploy_timeout=DEPLOY_TIMEOUT,
-                    )
-                if session.get("remount_between_phases"):
-                    log.info(
-                        "Between phases in session %s: remounting clients via VIP",
-                        session["name"],
-                    )
-                    NfsMultiActiveClient.remount_clients_via_vip(
-                        ctx["mounted_clients"],
-                        ctx["vip"],
-                        NFS_MOUNT,
-                        EXPORT_NAME,
-                        ctx["ingress_frontend_port"],
-                        NFS_VERSION,
-                    )
-                    ctx["haproxy"].validate_entries(
-                        mounted_clients=ctx["mounted_clients"],
-                        **ctx["stick_kwargs"],
-                    )
-
-            _log_session_banner(
-                session,
-                session_step,
-                session_total,
-                phase_workflow=phase_workflow,
-            )
-            _run_failover_phase(
-                ctx,
-                phase_workflow,
-                phase_step=phase_idx + 1,
-                phase_total=len(phases),
-            )
+            phase_tc = FAILOVER_WORKFLOWS[phase_workflow]["tc"]
             try:
-                phase_tc = FAILOVER_WORKFLOWS[phase_workflow]["tc"]
-                wait_for_ceph_health(ceph_cluster, config, context=f"post-{phase_tc}")
-            except ConfigError as e:
-                log.error("Post-%s health check failed: %s", phase_tc, e)
-                return 1
+                if phase_idx > 0:
+                    if session.get("restore_between_phases"):
+                        log.info(
+                            "Between phases in session %s: restoring baseline placement",
+                            session["name"],
+                        )
+                        ctx["failover"].restore_baseline_placement(
+                            ctx["client1"],
+                            ctx["deploy"],
+                            ctx["nfs_nodes"],
+                            ctx["nfs_spec"],
+                            ctx["ingress_spec"],
+                            ctx["nfs_service_id"],
+                            _PLACEMENT,
+                            ctx["labels"],
+                            ctx["spare_host"],
+                            ctx["nfs_count"],
+                            ctx["ingress_hosts"],
+                            ctx["deploy_nodes"],
+                            deploy_timeout=DEPLOY_TIMEOUT,
+                        )
+                    if session.get("remount_between_phases"):
+                        log.info(
+                            "Between phases in session %s: remounting clients via VIP",
+                            session["name"],
+                        )
+                        NfsMultiActiveClient.remount_clients_via_vip(
+                            ctx["mounted_clients"],
+                            ctx["vip"],
+                            NFS_MOUNT,
+                            EXPORT_NAME,
+                            ctx["ingress_frontend_port"],
+                            NFS_VERSION,
+                        )
+                        ctx["haproxy"].validate_entries(
+                            mounted_clients=ctx["mounted_clients"],
+                            **ctx["stick_kwargs"],
+                        )
 
+                _log_session_banner(
+                    session,
+                    session_step,
+                    session_total,
+                    phase_workflow=phase_workflow,
+                )
+                _run_failover_phase(
+                    ctx,
+                    phase_workflow,
+                    phase_step=phase_idx + 1,
+                    phase_total=len(phases),
+                )
+                wait_for_ceph_health(ceph_cluster, config, context=f"post-{phase_tc}")
+            except Exception as e:
+                log.error(
+                    "Phase %s (%s) failed in session %s; continuing remaining "
+                    "phases: %s",
+                    phase_workflow,
+                    phase_tc,
+                    session["name"],
+                    e,
+                )
+                failed_phases.append(f"{phase_tc}: {e}")
+
+        if failed_phases:
+            log.error(
+                "Failover session %s finished with %d phase failure(s): %s",
+                session["name"],
+                len(failed_phases),
+                "; ".join(failed_phases),
+            )
+            return 1
         log.info("Failover session %s completed successfully", session["name"])
         return 0
     except Exception as e:
@@ -1595,16 +1624,22 @@ def _run_failover_session(
 
 
 def _run_failover_suite(ceph_cluster, config):
-    """Run all failover sessions."""
+    """Run all failover sessions; one session failure does not skip the rest."""
     sessions = config.get("sessions") or FAILOVER_SESSIONS
     _log_suite_start(sessions, config)
+    failed = []
     for session_step, session in enumerate(sessions, start=1):
         if session_step > 1:
             try:
                 _stabilize_between_sessions(ceph_cluster, config)
             except ConfigError as e:
-                log.error("Inter-session stabilization failed: %s", e)
-                return 1
+                log.error(
+                    "Inter-session stabilization before %s failed; "
+                    "continuing remaining sessions: %s",
+                    session["name"],
+                    e,
+                )
+                failed.append(f"stabilize-before-{session['name']}: {e}")
         rc = _run_failover_session(
             ceph_cluster,
             config,
@@ -1614,11 +1649,22 @@ def _run_failover_suite(ceph_cluster, config):
             is_first_suite_deploy=(session_step == 1),
         )
         if rc != 0:
-            return rc
+            log.error(
+                "Failover session %s failed; continuing remaining sessions",
+                session["name"],
+            )
+            failed.append(session["name"])
     try:
         wait_for_ceph_health(ceph_cluster, config, context="post-suite")
     except ConfigError as e:
         log.error("Post-suite health check failed: %s", e)
+        failed.append(f"post-suite health: {e}")
+    if failed:
+        log.error(
+            "Failover suite finished with %d failure(s): %s",
+            len(failed),
+            "; ".join(failed),
+        )
         return 1
     return 0
 
