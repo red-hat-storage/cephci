@@ -335,9 +335,12 @@ class CrimsonOsdTest:
         log.info("ceph-volume on %s:\n%s", hostname, text)
         return text
 
-    def osd_daemons(self):
+    def osd_daemons(self, refresh=False):
         """Return ``ceph orch ps --daemon_type osd`` as a list."""
-        payload = self.json_cmd(["ceph", "orch", "ps", "--daemon_type", "osd"])
+        args = ["ceph", "orch", "ps", "--daemon_type", "osd"]
+        if refresh:
+            args.append("--refresh")
+        payload = self.json_cmd(args)
         if isinstance(payload, dict):
             payload = payload.get("daemons") or []
         return payload or []
@@ -351,13 +354,45 @@ class CrimsonOsdTest:
             and daemon.get("service_name") == service_name
         ]
 
-    def running_osd_ids(self):
+    def running_osd_ids(self, refresh=False):
         """Return OSD ids whose daemon status is running."""
         ids = set()
-        for daemon in self.osd_daemons():
+        for daemon in self.osd_daemons(refresh=refresh):
             if _running(daemon):
                 ids.add(int(daemon["daemon_id"]))
         return ids
+
+    def osd_daemon_ids(self, refresh=False):
+        """Return every OSD daemon id, including daemons in error state."""
+        ids = set()
+        for daemon in self.osd_daemons(refresh=refresh):
+            daemon_id = daemon.get("daemon_id")
+            if daemon_id is None:
+                continue
+            ids.add(int(daemon_id))
+        return ids
+
+    def all_osd_ids(self):
+        """Return every OSD id in the crush tree, up or down."""
+        tree = self.json_cmd(["ceph", "osd", "tree"])
+        ids = set()
+        for node in tree.get("nodes") or []:
+            if node.get("type") == "osd":
+                ids.add(int(node["id"]))
+        return ids
+
+    def available_data_disks(self):
+        """Return ``(hostname, path)`` for every available data disk."""
+        payload = self.json_cmd(
+            ["ceph", "orch", "device", "ls", "--refresh"], timeout=300
+        )
+        found = set()
+        for hostname in self.orch_hostnames():
+            for rec in device_records(devices_for_host(payload, hostname)):
+                if rec["available"]:
+                    found.add((hostname, rec["path"]))
+        log.info("Available data disks: %s", sorted(found))
+        return found
 
     def services(self):
         """Return ``ceph orch ls`` as a list."""
@@ -722,13 +757,143 @@ class CrimsonOsdTest:
             raise AssertionError(text)
 
     def remove_all_available(self):
-        """Remove the service created by a valid CLI apply."""
-        self.sh(["ceph", "orch", "rm", ALL_AVAILABLE], check_status=False)
+        """Stop cephadm from managing the CLI OSD service.
 
-        def gone():
-            return self.service(ALL_AVAILABLE) is None
+        ``--force`` is required once that service has created an OSD.
+        The service stays in ``ceph orch ls`` as unmanaged until that OSD
+        is removed, so this wait accepts the unmanaged entry and the caller
+        zaps the OSD next.
+        """
 
-        self.wait_until(f"{ALL_AVAILABLE} removed", gone, timeout=120, interval=5)
+        def stopped():
+            self.sh(
+                ["ceph", "orch", "rm", ALL_AVAILABLE, "--force"],
+                check_status=False,
+            )
+            svc = self.service(ALL_AVAILABLE)
+            if svc is None or svc.get("unmanaged"):
+                log.info("%s is removed or unmanaged", ALL_AVAILABLE)
+                return True
+            log.info("%s is still managed", ALL_AVAILABLE)
+            return False
+
+        self.wait_until(f"{ALL_AVAILABLE} unmanaged", stopped, timeout=180, interval=5)
+
+    def osd_removal_pending(self, osd_ids):
+        """Return True while any of these OSDs is still in ``orch osd rm``."""
+        wanted = {int(osd_id) for osd_id in osd_ids}
+        out, err = self.sh(
+            ["ceph", "orch", "osd", "rm", "status", "-f", "json"],
+            check_status=False,
+            timeout=180,
+        )
+        text = f"{out}\n{err}"
+        if "No OSD remove/replace operations reported" in text:
+            return False
+        try:
+            status = json.loads(out) if out.strip() else []
+        except json.JSONDecodeError as exc:
+            raise AssertionError(f"osd rm status was not JSON:\n{text}") from exc
+        if isinstance(status, dict):
+            status = status.get("osds") or status.get("status") or []
+        if not status:
+            return False
+        pending = set()
+        for entry in status:
+            if isinstance(entry, dict) and entry.get("osd_id") is not None:
+                pending.add(int(entry["osd_id"]))
+        log.info("OSD removal still pending: %s", sorted(pending & wanted))
+        return bool(pending & wanted)
+
+    def assert_cli_osd(self, osd_id, objectstore):
+        """Require a CLI-created OSD to be crimson with the requested store.
+
+        SeaStore metadata omits ``osd_objectstore`` on this build
+        (IBMCEPH-23137). That field is covered by tc03-metadata. This
+        check only requires the SeaStore daemon to be crimson.
+        """
+        if objectstore == "seastore":
+            meta = self.osd_metadata(osd_id)
+            actual_type = meta.get("osd_type")
+            log.info(
+                "osd.%s osd_type=%s osd_objectstore=%s",
+                osd_id,
+                actual_type,
+                meta.get("osd_objectstore"),
+            )
+            if actual_type != "crimson":
+                raise AssertionError(f"osd.{osd_id} osd_type={actual_type!r}")
+            return
+        self.assert_metadata(osd_id, objectstore)
+
+    def wait_for_new_running_osds(self, before_running, baseline):
+        """Wait until this apply has a new running OSD and the old ones stay up."""
+        found = []
+
+        def ready():
+            current = self.running_osd_ids(refresh=True)
+            if not before_running <= current:
+                log.info(
+                    "baseline OSDs missing: %s",
+                    sorted(before_running - current),
+                )
+                return False
+            added = (current - before_running) - set(baseline)
+            found[:] = sorted(added)
+            log.info("new running OSDs: %s", found)
+            return bool(found)
+
+        self.wait_until(
+            "new CLI OSD running",
+            ready,
+            timeout=600,
+            interval=10,
+        )
+        return set(found)
+
+    def release_cli_osds(self, keep_ids, spares):
+        """Remove the CLI service, zap OSDs it created, and free the spare disk."""
+        if self.service(ALL_AVAILABLE) is not None:
+            self.remove_all_available()
+        extra = sorted(
+            (self.all_osd_ids() | self.osd_daemon_ids(refresh=True)) - set(keep_ids)
+        )
+        for osd_id in extra:
+            log.info("Removing OSD %s created by %s", osd_id, ALL_AVAILABLE)
+            self.sh(
+                ["ceph", "orch", "osd", "rm", str(osd_id), "--zap"],
+                timeout=600,
+                check_status=False,
+            )
+
+        def released():
+            if extra and self.osd_removal_pending(extra):
+                return False
+            present = self.all_osd_ids() | self.osd_daemon_ids(refresh=True)
+            still = present & set(extra)
+            if still:
+                log.info("CLI OSDs still present: %s", sorted(still))
+                return False
+            svc = self.service(ALL_AVAILABLE)
+            if svc is not None:
+                log.info(
+                    "%s still listed, unmanaged=%s",
+                    ALL_AVAILABLE,
+                    svc.get("unmanaged"),
+                )
+                return False
+            missing = set(spares) - self.available_data_disks()
+            if missing:
+                log.info("Spare disks not available yet: %s", sorted(missing))
+                return False
+            return True
+
+        self.wait_until(
+            "CLI OSD removed and spare disk free",
+            released,
+            timeout=600,
+            interval=10,
+        )
 
     def cli_negative(self):
         """Invalid CLI combinations must return the spec validation text.
@@ -774,63 +939,46 @@ class CrimsonOsdTest:
         finally:
             self.sh(["ceph", "orch", "rm", ALL_AVAILABLE], check_status=False)
 
-    def remove_spawned_osds(self, keep):
-        """Zap OSDs that a temporary ``--all-available-devices`` apply created."""
-        extra = sorted(self.running_osd_ids() - keep)
-        for osd_id in extra:
-            log.info("Removing OSD %s created by %s", osd_id, ALL_AVAILABLE)
-            self.sh(
-                ["ceph", "orch", "osd", "rm", str(osd_id), "--zap"],
-                timeout=600,
-                check_status=False,
-            )
-        if not extra:
-            return
-        self.wait_until(
-            "CLI OSDs removed",
-            lambda ids=keep: self.running_osd_ids() <= ids,
-            timeout=600,
-        )
-
     def cli_positive(self):
-        """Valid CLI combinations are scheduled. Existing OSDs stay up.
+        """Deploy each valid CLI combination, then free the spare disk.
 
-        ``--all-available-devices`` can claim the spare disk on node1.
-        The service is removed and any OSD it created is zapped before
-        the next combination.
+        ``--all-available-devices`` uses the remaining spare disk. The
+        next combination starts only after the new OSD is running, the
+        service is removed, that OSD is zapped, and the disk is available
+        again. Removing the service as soon as the apply is scheduled
+        leaves the disk busy for the next combination.
         """
         combos = [
-            ["--objectstore", "bluestore", "--method", "lvm"],
-            ["--objectstore", "bluestore", "--method", "raw"],
-            ["--objectstore", "seastore", "--method", "lvm"],
+            ("bluestore", "lvm"),
+            ("bluestore", "raw"),
+            ("seastore", "lvm"),
         ]
-        baseline = self.running_osd_ids()
+        baseline = self.all_osd_ids()
+        spares = self.available_data_disks()
+        if not spares:
+            raise AssertionError("no spare data disk for --all-available-devices")
         try:
-            for combo in combos:
-                before = self.running_osd_ids()
+            for objectstore, method in combos:
+                before_running = self.running_osd_ids(refresh=True)
                 text = self.cli(
-                    ["--all-available-devices", "--osd-type", "crimson", *combo]
+                    [
+                        "--all-available-devices",
+                        "--osd-type",
+                        "crimson",
+                        "--objectstore",
+                        objectstore,
+                        "--method",
+                        method,
+                    ]
                 )
                 if "Scheduled" not in text:
                     raise AssertionError(f"CLI apply was not scheduled:\n{text}")
-                self.wait_until(
-                    ALL_AVAILABLE,
-                    lambda: self.service(ALL_AVAILABLE) is not None,
-                    timeout=180,
-                    interval=10,
-                )
-                self.wait_until(
-                    "previous OSDs still running",
-                    lambda ids=before: ids <= self.running_osd_ids(),
-                    timeout=180,
-                    interval=10,
-                )
-                self.remove_all_available()
-                self.remove_spawned_osds(before)
+                added = self.wait_for_new_running_osds(before_running, baseline)
+                for osd_id in sorted(added):
+                    self.assert_cli_osd(osd_id, objectstore)
+                self.release_cli_osds(baseline, spares)
         finally:
-            if self.service(ALL_AVAILABLE) is not None:
-                self.remove_all_available()
-            self.remove_spawned_osds(baseline)
+            self.release_cli_osds(baseline, spares)
 
 
 def run(ceph_cluster, **kw):
