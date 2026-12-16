@@ -5065,11 +5065,18 @@ EOF"""
         log.info(f"IP/CIDR : {ip} removed from blocklist successfully")
         return True
 
-    def get_daemon_metadata(self, daemon_type: str, daemon_id: str = None):
+    def get_daemon_metadata(
+        self, daemon_type: str, daemon_id: str = None, client_exec: bool = True
+    ):
         """
         Method to fetch the metadata for any daemon
         If daemon id is not provided, return complete output of
         ceph <daemon_type> metadata
+
+        Args:
+            client_exec: When true, run on the client node. Crimson checks pass
+                false so the command runs in the installer cephadm shell.
+
         Returns:
             metadata (List) -> If daemon_id is not provided
             metadata (Dict) -> If daemon_id is provided
@@ -5078,17 +5085,17 @@ EOF"""
         log.debug(f"Passed daemon type : {daemon_type}, Daemon ID : {daemon_id}")
         base_cmd = f"ceph {daemon_type} metadata"
         if daemon_id is None:
-            return self.run_ceph_command(cmd=base_cmd, client_exec=True)
+            return self.run_ceph_command(cmd=base_cmd, client_exec=client_exec)
 
         if daemon_type == "osd" and daemon_id is not None:
             return self.run_ceph_command(
-                cmd=f"{base_cmd} {daemon_type}.{daemon_id}", client_exec=True
+                cmd=f"{base_cmd} {daemon_type}.{daemon_id}", client_exec=client_exec
             )
 
         for _ in range(3):
             try:
                 out = self.run_ceph_command(
-                    cmd=f"{base_cmd} {daemon_id}", client_exec=True
+                    cmd=f"{base_cmd} {daemon_id}", client_exec=client_exec
                 )
                 break
             except Exception as e:
@@ -8217,7 +8224,8 @@ EOF"""
 
         Version-specific OSD config (based on ``self.rhbuild`` major):
           - RHCS >= 10.0 (Umbrella docs):
-              ``crimson_cpu_num`` (+ optional ``crimson_bluestore_num_threads``)
+              enable io_uring on OSD hosts, then ``crimson_cpu_num``
+              (+ optional ``crimson_bluestore_num_threads``)
           - RHCS 9.x (Tentacle / older option names):
               ``crimson_seastar_num_threads`` + ``crimson_alien_op_num_threads``
 
@@ -8250,6 +8258,7 @@ EOF"""
         ]
 
         if use_new_crimson_opts:
+            self._enable_io_uring_on_osd_hosts()
             crimson_cpu_num = kwargs.get(
                 "crimson_cpu_num", kwargs.get("crimson_seastar_num_threads", 1)
             )
@@ -8293,6 +8302,32 @@ EOF"""
 
         log.info("Crimson pre-requisites setup completed.")
 
+    def _enable_io_uring_on_osd_hosts(self) -> None:
+        """Enable the io_uring reactor backend on OSD hosts.
+
+        Crimson uses io_uring by default. RHEL 10 lab images set
+        ``kernel.io_uring_disabled=2``, which blocks it for every process.
+        Set the sysctl to 0 only when it is not already 0. The change is
+        runtime-only and does not survive a reboot.
+        """
+        for host in self.ceph_cluster.get_nodes(role="osd"):
+            out, _ = host.exec_command(
+                cmd="sysctl -n kernel.io_uring_disabled", sudo=True
+            )
+            if isinstance(out, bytes):
+                current = out.decode().strip()
+            else:
+                current = str(out or "").strip()
+            if current == "0":
+                log.info("io_uring already enabled on %s", host.hostname)
+                continue
+            log.info(
+                "Enabling io_uring on %s (kernel.io_uring_disabled=%s)",
+                host.hostname,
+                current,
+            )
+            host.exec_command(cmd="sysctl -w kernel.io_uring_disabled=0", sudo=True)
+
     def _get_osd_objectstore_via_tell(self, osd_id) -> Optional[str]:
         """
         Fall back for Crimson SeaStore OSDs that omit metadata osd_objectstore.
@@ -8305,7 +8340,7 @@ EOF"""
         """
         out = self.run_ceph_command(
             cmd=f"ceph tell osd.{osd_id} config get osd_objectstore",
-            client_exec=True,
+            client_exec=False,
         )
         if isinstance(out, str) and out:
             return out
@@ -8322,6 +8357,9 @@ EOF"""
           - objectstore matches expected_objectstore when provided
             (metadata osd_objectstore, else `ceph tell osd.N config get`)
 
+        Commands run in the installer cephadm shell. The client node has no
+        ceph CLI.
+
         Args:
             expected_osd_type (str, optional): Expected osd_type. Default crimson.
             expected_objectstore (str, optional): Expected objectstore
@@ -8335,7 +8373,7 @@ EOF"""
         expected_objectstore = kwargs.get("expected_objectstore")
         osd_ids = kwargs.get("osd_ids")
 
-        metadata = self.get_daemon_metadata(daemon_type="osd")
+        metadata = self.get_daemon_metadata(daemon_type="osd", client_exec=False)
         if not metadata:
             raise Exception("No OSD metadata returned; cannot verify Crimson OSDs")
 
