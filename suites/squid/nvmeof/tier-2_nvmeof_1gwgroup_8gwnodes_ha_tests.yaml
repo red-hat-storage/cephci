@@ -56,6 +56,9 @@ tests:
         id: client.1
         nodes:
           - node14
+          - node15
+          - node16
+          - node17
         install_packages:
           - ceph-common
         copy_admin_keyring: true
