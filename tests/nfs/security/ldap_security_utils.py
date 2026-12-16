@@ -12,6 +12,7 @@ from tests.nfs.nfs_operations import (
     cleanup_cluster,
     fuse_mount_retry,
     mount_cleanup_retry,
+    open_mandatory_v3_ports,
     setup_nfs_cluster,
 )
 from tests.nfs.security.ldap_helper import (
@@ -264,6 +265,13 @@ def remount_ldap_nfs_export(
     """Remount the LDAP NFS export with the requested NFS version."""
     mount_cleanup_retry(client_node, mount_path)
     Unmount(client_node).unmount(mount_path)
+    # An NFSv3 remount needs the portmapper/mountd firewall ports open on the
+    # NFS node; every other vers=3 mount path in the suite opens them first
+    # (nfs_operations.open_mandatory_v3_ports). tentacle-reg #162/#165 and
+    # exec #3857 failed here with 'mountd port not found in rpcinfo' x18 when
+    # the ports were left firewalled after the initial v4 mount.
+    if str(version).startswith("3"):
+        open_mandatory_v3_ports(nfs_node, ["portmapper", "mountd", "nlockmgr"])
     Mount(client_node).nfs(
         mount=mount_path,
         version=version,
