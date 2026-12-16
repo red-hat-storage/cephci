@@ -30,7 +30,7 @@ CDI_VERSION = "v1beta1"
 KUBEVIRT_CLUSTER_INSTANCETYPE_KIND = "VirtualMachineClusterInstancetype"
 INSTANCETYPE_GROUP = "instancetype.kubevirt.io"
 INSTANCETYPE_VERSION = "v1beta1"
-DEFAULT_OCPVIRT_PROFILE = "o1.large"
+DEFAULT_OCPVIRT_PROFILE = "u1.2xmedium"
 DEFAULT_OCPVIRT_ROOT_DISK_SIZE = "80Gi"
 OCPVIRT_RESOURCE_CPU_BUMP = 1
 OCPVIRT_RESOURCE_MEMORY_BUMP_GI = 2
@@ -1051,7 +1051,7 @@ def apply_ocpvirt_vm_profile(params: dict, ocp_cred: dict, custom_config=None) -
 
     Prefer explicit ``ocpvirt_cpu`` + ``ocpvirt_memory`` when both are set.
     Otherwise resolve ``ocpvirt_profile`` against cluster instance types
-    (default ``o1.large``). Always sets ``secure_boot`` from
+    (default ``u1.2xmedium``). Always sets ``secure_boot`` from
     ``ocpvirt_secure_boot`` (default True).
     """
     cfg = process_ocpvirt_custom_config(custom_config)
@@ -1270,7 +1270,7 @@ def process_ocpvirt_custom_config(custom_config):
 
     Supported keys:
         ocpvirt_namespace: Name of conf/ocpvirt/<name>.yaml (required for create/cleanup).
-        ocpvirt_profile: VirtualMachineClusterInstancetype name (default o1.large).
+        ocpvirt_profile: VirtualMachineClusterInstancetype name (default u1.2xmedium).
         ocpvirt_cpu / ocpvirt-cpu: vCPU cores for inline domain sizing.
         ocpvirt_memory / ocpvirt-memory: Memory quantity (e.g. 16Gi) for inline sizing.
         ocpvirt_secure_boot / ocpvirt-secure-boot: EFI Secure Boot (default true).
