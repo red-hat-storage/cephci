@@ -838,6 +838,15 @@ def setup_nfs_cluster(
         ports_to_open = ["portmapper", "mountd"]
         for nfs_node in nfs_nodes:
             if nfs_node.hostname in nfs_server:
+                # exec #3890: ganesha registers mountd with rpcbind only once
+                # the container is up; a fresh cluster create returns in <1s
+                # while the daemon takes ~30-90s more, so polling rpcinfo
+                # immediately loses the race ('mountd port not found').
+                # Wait for orchestrator readiness first (per-daemon orch ps),
+                # then open the ports.
+                wait_for_nfs_ganesha_daemons(
+                    installer_node, timeout=300, interval=5, nfs_name=nfs_name
+                )
                 open_mandatory_v3_ports(nfs_node, ports_to_open)
 
     mount_servers = []
