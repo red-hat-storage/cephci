@@ -42,10 +42,7 @@ tests:
               base_cmd_args:
                 verbose: true
               args:
-                registry-url: registry.redhat.io
                 mon-ip: node1
-                initial-dashboard-password: admin@123
-                dashboard-password-noupdate: true
                 orphan-initial-daemons: true
                 skip-monitoring-stack: true
           - config:
@@ -181,7 +178,7 @@ tests:
 
   - test:
       name: CLI valid OSD combinations
-      desc: Schedule BlueStore LVM, BlueStore raw, and SeaStore LVM, then remove each service
+      desc: Deploy each valid CLI combination and free the spare disk before the next one
       module: test_crimson_osd.py
       abort-on-fail: true
       config:
