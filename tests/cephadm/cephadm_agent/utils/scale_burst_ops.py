@@ -349,6 +349,17 @@ def merge_burst_cfg(config: Dict[str, Any]) -> Dict[str, Any]:
         # it). 0 disables the check.
         "min_somaxconn": 512,
         "fail_on_low_somaxconn": True,
+        # pre-burst cluster config (applied by TC-B1 before the host add).
+        # mon: the cephadm host-inventory blob must fit one config-key entry
+        # — at 543 hosts it exceeds the 64 KiB default, the mon rejects the
+        # write with EFBIG and the excess hosts are never persisted (they
+        # fall back to stray-daemon handling; run-591 lost 77 hosts).
+        # 0 skips the set.
+        "mon_config_key_max_entry_size": 262144,
+        # mgr: log to /var/log/ceph/<fsid>/mgr-*.log instead of the
+        # journald-captured stderr (rate-limited at fleet scale, slow to
+        # collect). False skips the mgr logging config.
+        "mgr_log_to_file": True,
         # fleet agent restart storm (TC-B6 / TC-E2b)
         "restart_storm_percent": 10.0,  # share of the running fleet
         "restart_storm_min_hosts": 5,  # floor for tiny fleets
@@ -960,6 +971,87 @@ def check_somaxconn_preflight(
             "(>= {2})".format(hostname, value, minimum)
         )
     return info
+
+
+# ---------------------------------------------------------------------------
+# pre-burst cluster config (EFBIG + mgr logging) — before the host add
+# ---------------------------------------------------------------------------
+
+
+def apply_pre_burst_config(installer, scale: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Cluster config that must be in place BEFORE the host-add burst (TC-B1).
+
+    - ``mon_config_key_max_entry_size`` (256 KiB): cephadm persists the host
+      inventory as a single config-key blob; at fleet scale (543 hosts) it
+      exceeds the mon's 64 KiB default, the mon rejects the write with
+      EFBIG and the excess hosts are never persisted — a later mgr restart
+      then flags every daemon on them as stray (run-591: 77 hosts). The set
+      goes to the central config store, so the bootstrap mon picks it up
+      live and the per-zone mons deployed later inherit it.
+    - mgr file logging: containerized mgrs log to stderr by default, which
+      journald captures and rate-limits — at fleet scale lines are lost and
+      `journalctl` collection is slow. ``log_to_file true`` +
+      ``log_to_stderr/log_to_journald false`` moves the mgr log to
+      /var/log/ceph/<fsid>/mgr-*.log on the mgr hosts (also inherited by
+      the per-zone mgrs via the config store).
+
+    Each knob is best-effort: a baseline build without the option logs the
+    miss and keeps going (the upgrade-path suite deploys its small initial
+    footprint on 9.2, where the blob stays under 64 KiB). Scale knobs:
+    ``mon_config_key_max_entry_size: 0`` / ``mgr_log_to_file: false`` skip.
+    Returns a small dict for the case results/report.
+    """
+    applied: Dict[str, Any] = {}
+    timeout = float(scale.get("cmd_timeout") or 1800)
+
+    entry_size = int(scale.get("mon_config_key_max_entry_size") or 0)
+    if entry_size > 0:
+        cmd = "ceph config set mon mon_config_key_max_entry_size {0}".format(
+            entry_size
+        )
+        try:
+            shell_t(installer, cmd, timeout)
+            log.info("pre-burst config applied: {0}".format(cmd))
+            applied["mon_config_key_max_entry_size"] = entry_size
+        except Exception as exc:
+            log.warning(
+                "pre-burst config FAILED: {0} ({1}) — the host-inventory "
+                "blob will exceed the mon's 64 KiB config-key entry limit "
+                "at fleet scale, the mon will reject it with EFBIG and the "
+                "excess hosts will not persist (stray-daemon fallback)".format(
+                    cmd, exc
+                )
+            )
+            applied["mon_config_key_max_entry_size"] = "failed: {0}".format(exc)
+    else:
+        applied["mon_config_key_max_entry_size"] = "skipped (0)"
+
+    if scale.get("mgr_log_to_file", True):
+        mgr_log_opts = {
+            "log_to_file": "true",
+            "log_to_stderr": "false",
+            "log_to_journald": "false",
+        }
+        for opt, value in mgr_log_opts.items():
+            cmd = "ceph config set mgr {0} {1}".format(opt, value)
+            try:
+                shell_t(installer, cmd, timeout)
+                applied[opt] = value
+            except Exception as exc:
+                log.warning(
+                    "pre-burst config FAILED: {0} ({1}) — the mgr keeps "
+                    "logging to the journald-captured stderr".format(cmd, exc)
+                )
+                applied[opt] = "failed: {0}".format(exc)
+        log.info(
+            "pre-burst config: mgr logs to /var/log/ceph/<fsid>/mgr-*.log "
+            "(stderr/journald logging off)"
+        )
+    else:
+        applied["mgr_log_to_file"] = "skipped (false)"
+
+    return applied
 
 
 # ---------------------------------------------------------------------------
@@ -1760,6 +1852,7 @@ __all__ = [
     "agent_version_known",
     "agent_version_report",
     "allocate_clients",
+    "apply_pre_burst_config",
     "assert_agent_versions_known",
     "build_burst_host_spec",
     "check_somaxconn_preflight",

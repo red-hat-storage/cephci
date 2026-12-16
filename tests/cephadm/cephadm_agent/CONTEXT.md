@@ -47,7 +47,19 @@ MDS/NFS deployments, and per-zone haproxy fronts the RGW daemons):
   with ONE `ceph orch apply -i` host spec (single burst, labels derived from
   conf roles + zone), then mon/mgr (one pair per zone), OSD drivegroup
   (`label: osd`, all devices) and the monitoring stack. Waits/times
-  host-add→online, →agents running, →OSDs up.
+  host-add→online, →agents running, →OSDs up. **Pre-burst config**
+  (`apply_pre_burst_config`, runs before the host add, knobs
+  `mon_config_key_max_entry_size` default 262144 / `mgr_log_to_file`
+  default true): the cephadm host-inventory blob for a 543-host fleet
+  exceeds the mon's 64 KiB `mon_config_key_max_entry_size` default — the
+  mon rejects the write with EFBIG and the excess hosts are never
+  persisted, so the next mgr restart flags their daemons stray (run-591:
+  77 hosts); and the mgr is switched to file logging
+  (`log_to_file true`, `log_to_stderr/log_to_journald false` →
+  /var/log/ceph/<fsid>/mgr-*.log) because journald rate-limits the
+  fleet-scale stderr stream. Both go through the central config store, so
+  the per-zone mons/mgrs deployed later inherit them; both are
+  best-effort on older baselines.
 - **TC-B2** `test_agent_scale_burst_services.py` — CephFS + 36 MDS with
   `max_mds 18` + `allow_standby_replay` so half the daemons are `up:active`
   and half `up:standby-replay`; RGW behind an explicit realm/zone whose
