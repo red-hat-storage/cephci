@@ -78,6 +78,50 @@ def test_setup_crimson_pre_req_rhcs10_aliases_legacy_kwargs():
     assert "crimson_seastar_num_threads" not in joined
 
 
+def test_setup_crimson_pre_req_enables_io_uring_on_rhcs10_when_disabled():
+    """RHCS 10+ enables io_uring on OSD hosts when the sysctl is not 0."""
+    rados_obj = _make_rados_obj("10.0-rhel-10")
+    host = MagicMock()
+    host.hostname = "node1"
+    host.exec_command.return_value = ("2\n", "")
+    rados_obj.ceph_cluster.get_nodes.return_value = [host]
+
+    rados_obj.setup_crimson_pre_req(crimson_cpu_num=1, crimson_bluestore_num_threads=1)
+
+    cmds = [call.kwargs["cmd"] for call in host.exec_command.call_args_list]
+    assert cmds == [
+        "sysctl -n kernel.io_uring_disabled",
+        "sysctl -w kernel.io_uring_disabled=0",
+    ]
+    assert all(call.kwargs["sudo"] is True for call in host.exec_command.call_args_list)
+
+
+def test_setup_crimson_pre_req_skips_io_uring_when_already_enabled():
+    """Do not rewrite the sysctl when io_uring is already enabled."""
+    rados_obj = _make_rados_obj("10.0")
+    host = MagicMock()
+    host.hostname = "node1"
+    host.exec_command.return_value = ("0\n", "")
+    rados_obj.ceph_cluster.get_nodes.return_value = [host]
+
+    rados_obj.setup_crimson_pre_req(crimson_cpu_num=1)
+
+    cmds = [call.kwargs["cmd"] for call in host.exec_command.call_args_list]
+    assert cmds == ["sysctl -n kernel.io_uring_disabled"]
+
+
+def test_setup_crimson_pre_req_does_not_touch_io_uring_on_rhcs9():
+    """RHCS 9.x keeps the legacy thread options and does not change io_uring."""
+    rados_obj = _make_rados_obj("9.2")
+    rados_obj.setup_crimson_pre_req()
+
+    roles = [
+        call.kwargs.get("role")
+        for call in rados_obj.ceph_cluster.get_nodes.call_args_list
+    ]
+    assert "osd" not in roles
+
+
 def test_setup_crimson_pre_req_rhcs9_aliases_new_kwargs():
     """New kwarg names still feed 9.x config keys."""
     rados_obj = _make_rados_obj("9.2")

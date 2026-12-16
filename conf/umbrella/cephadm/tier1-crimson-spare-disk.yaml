@@ -1,0 +1,56 @@
+# Crimson OSD cluster for the cephadm test plan. No RGW nodes or roles.
+#
+# Each OSD host has two 15G data disks. TC-01 consumes one disk per host
+# (limit 1). TC-02, TC-03, and TC-07 use the disk that is still free.
+# limit 1 is there to leave that spare. It is not a CPU limit.
+# On the 2-vCPU lab shape, crimson_cpu_num 1 already allowed a second
+# Crimson OSD on the same host.
+#
+# /dev/vdb is the 1 MB cloud-init disk. The test picks an available
+# data disk of at least 5G from ceph orch device ls.
+#
+# node5 is a client so RadosOrchestrator can be constructed. Crimson
+# checks run in the installer cephadm shell. The client has no ceph CLI.
+#
+# Suite: suites/umbrella/cephadm/tier1-crimson-bluestore-lvm.yaml
+# Do not pass --custom-config crimson=true. IBM 10.0 has no separate
+# crimson image.
+
+globals:
+  - ceph-cluster:
+      name: ceph
+
+      node1:
+        disk-size: 15
+        no-of-volumes: 2
+        role:
+          - _admin
+          - installer
+          - mgr
+          - mon
+          - osd
+
+      node2:
+        disk-size: 15
+        no-of-volumes: 2
+        role:
+          - mgr
+          - mon
+          - osd
+
+      node3:
+        disk-size: 15
+        no-of-volumes: 2
+        role:
+          - mon
+          - osd
+
+      node4:
+        disk-size: 15
+        no-of-volumes: 2
+        role:
+          - osd
+
+      node5:
+        role:
+          - client

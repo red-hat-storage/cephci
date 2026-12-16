@@ -1,19 +1,27 @@
+{#- Quote scalars that are not valid plain YAML. A size filter such as 5G: must stay a string. -#}
+{%- macro yaml_scalar(value) -%}
+{%- if value is string and (':' in value or '#' in value) -%}
+"{{ value }}"
+{%- else -%}
+{{ value }}
+{%- endif -%}
+{%- endmacro -%}
 {#- Recursively render a YAML value at the given indent (spaces). -#}
 {%- macro render_value(value, indent) -%}
 {%- if value is mapping -%}
 {%- for key, val in value.items() %}
-{{ indent }}{{ key }}:{% if val is mapping or (val is iterable and val is not string) %}{{ render_value(val, indent ~ '  ') }}{% else %} {{ val }}{% endif %}
+{{ indent }}{{ key }}:{% if val is mapping or (val is iterable and val is not string) %}{{ render_value(val, indent ~ '  ') }}{% else %} {{ yaml_scalar(val) }}{% endif %}
 {%- endfor -%}
 {%- elif value is iterable and value is not string -%}
 {%- for item in value %}
-{{ indent }}-{% if item is mapping %}{% for key, val in item.items() %}{% if loop.first %} {{ key }}:{% if val is mapping or (val is iterable and val is not string) %}{{ render_value(val, indent ~ '    ') }}{% else %} {{ val }}{% endif %}{% else %}
-{{ indent }}  {{ key }}:{% if val is mapping or (val is iterable and val is not string) %}{{ render_value(val, indent ~ '    ') }}{% else %} {{ val }}{% endif %}{% endif %}{% endfor %}{% else %} {{ item }}{% endif %}
+{{ indent }}-{% if item is mapping %}{% for key, val in item.items() %}{% if loop.first %} {{ key }}:{% if val is mapping or (val is iterable and val is not string) %}{{ render_value(val, indent ~ '    ') }}{% else %} {{ yaml_scalar(val) }}{% endif %}{% else %}
+{{ indent }}  {{ key }}:{% if val is mapping or (val is iterable and val is not string) %}{{ render_value(val, indent ~ '    ') }}{% else %} {{ yaml_scalar(val) }}{% endif %}{% endif %}{% endfor %}{% else %} {{ yaml_scalar(item) }}{% endif %}
 {%- endfor -%}
-{%- else -%}{{ value }}
+{%- else -%}{{ yaml_scalar(value) }}
 {%- endif -%}
 {%- endmacro -%}
 {%- macro render_key_value(key, value, indent='') -%}
-{{ indent }}{{ key }}:{% if value is mapping or (value is iterable and value is not string) %}{{ render_value(value, indent ~ '  ') }}{% else %} {{ value }}{% endif %}
+{{ indent }}{{ key }}:{% if value is mapping or (value is iterable and value is not string) %}{{ render_value(value, indent ~ '  ') }}{% else %} {{ yaml_scalar(value) }}{% endif %}
 {%- endmacro -%}
 {%- set skip_keys = ['service_type', 'service_id', 'placement', 'spec'] -%}
 ---
