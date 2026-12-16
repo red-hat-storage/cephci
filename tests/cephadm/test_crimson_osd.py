@@ -1,8 +1,10 @@
 """Crimson OSD deployment cases for a single cephadm cluster.
 
-The suite brings the cluster up first. This module then runs TC-01 through
-TC-08 and the orch apply CLI matrix. Every ceph command runs in the installer
-cephadm shell. The client node has no ceph CLI.
+The suite brings the cluster up first. This module then enables io_uring on
+the OSD hosts and runs TC-01 through TC-08 and the orch apply CLI matrix.
+Every ceph command runs in the installer cephadm shell. The client node has
+no ceph CLI. The io_uring sysctl stays in this module so the shared Crimson
+pre-req, used by the RGW suites, does not change the host.
 
 Device paths come from ``ceph orch device ls``. A spare is an available disk
 of at least 5G. ``/dev/vdb`` is the 1 MB cloud-init disk and is ignored.
@@ -22,6 +24,7 @@ from copy import deepcopy
 
 from ceph.ceph_admin.helper import GenerateServiceSpec
 from ceph.ceph_admin.orch import Orch
+from tests.cephadm.crimson_io_uring import enable_io_uring_on_osd_hosts
 from utility.log import Log
 
 log = Log(__name__)
@@ -145,6 +148,7 @@ class CrimsonOsdTest:
     def execute(self, step):
         """Run the named step."""
         steps = {
+            "enable-io-uring": self.enable_io_uring,
             "tc01": self.tc01,
             "tc08": self.tc08,
             "tc05": self.tc05,
@@ -162,6 +166,10 @@ class CrimsonOsdTest:
             raise AssertionError(f"unknown Crimson step {step!r}")
         log.info("Running Crimson step %s", step)
         steps[step]()
+
+    def enable_io_uring(self):
+        """Enable io_uring on this cluster's OSD hosts before OSD deploy."""
+        enable_io_uring_on_osd_hosts(self.cluster.get_nodes(role="osd"))
 
     def json_cmd(self, args, timeout=300):
         """Run a ceph command and parse its JSON stdout."""
@@ -766,13 +774,37 @@ class CrimsonOsdTest:
         finally:
             self.sh(["ceph", "orch", "rm", ALL_AVAILABLE], check_status=False)
 
+    def remove_spawned_osds(self, keep):
+        """Zap OSDs that a temporary ``--all-available-devices`` apply created."""
+        extra = sorted(self.running_osd_ids() - keep)
+        for osd_id in extra:
+            log.info("Removing OSD %s created by %s", osd_id, ALL_AVAILABLE)
+            self.sh(
+                ["ceph", "orch", "osd", "rm", str(osd_id), "--zap"],
+                timeout=600,
+                check_status=False,
+            )
+        if not extra:
+            return
+        self.wait_until(
+            "CLI OSDs removed",
+            lambda ids=keep: self.running_osd_ids() <= ids,
+            timeout=600,
+        )
+
     def cli_positive(self):
-        """Valid CLI combinations are scheduled. Existing OSDs stay up."""
+        """Valid CLI combinations are scheduled. Existing OSDs stay up.
+
+        ``--all-available-devices`` can claim the spare disk on node1.
+        The service is removed and any OSD it created is zapped before
+        the next combination.
+        """
         combos = [
             ["--objectstore", "bluestore", "--method", "lvm"],
             ["--objectstore", "bluestore", "--method", "raw"],
             ["--objectstore", "seastore", "--method", "lvm"],
         ]
+        baseline = self.running_osd_ids()
         try:
             for combo in combos:
                 before = self.running_osd_ids()
@@ -794,9 +826,11 @@ class CrimsonOsdTest:
                     interval=10,
                 )
                 self.remove_all_available()
+                self.remove_spawned_osds(before)
         finally:
             if self.service(ALL_AVAILABLE) is not None:
                 self.remove_all_available()
+            self.remove_spawned_osds(baseline)
 
 
 def run(ceph_cluster, **kw):

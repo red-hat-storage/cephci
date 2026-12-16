@@ -12,7 +12,7 @@
 # node5 is a client so RadosOrchestrator can be constructed. Crimson
 # checks run in the installer cephadm shell. The client has no ceph CLI.
 #
-# Suite: suites/umbrella/cephadm/tier1-crimson-bluestore-lvm.yaml
+# Suite: suites/umbrella/cephadm/tier1-crimson.yaml
 # Do not pass --custom-config crimson=true. IBM 10.0 has no separate
 # crimson image.
 
