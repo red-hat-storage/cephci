@@ -192,3 +192,68 @@ tests:
       config:
         nfs_version: 3
         clients: 4
+
+  - test:
+      name: NFS squash default is root_squash
+      module: test_nfs_squash_defaults.py
+      desc: Default export (no --squash) shows root_squash in export get on >= 21.1.1-22
+      polarion-id: CEPH-83633575
+      abort-on-fail: false
+      config:
+        nfs_version: 3
+        clients: 1
+        # Case selector for test_nfs_squash_defaults.py
+        squash_case: default_export_is_root_squash   # SQD1
+        # Export created with NO --squash flag; 'ceph nfs export get' must show squash=root_squash on composes >= 21.1.1-22 (none on older builds). Documents the mgr default change (tracker 75874 / PR 68221).
+
+  - test:
+      name: NFS default export denies root chown and write
+      module: test_nfs_squash_defaults.py
+      desc: Root chown and touch on a default export fail with EPERM (squashed)
+      polarion-id: CEPH-83633576
+      abort-on-fail: false
+      config:
+        nfs_version: 3
+        clients: 1
+        # Case selector for test_nfs_squash_defaults.py
+        squash_case: default_export_denies_root   # SQD2
+        # Root chown and touch on a default (no --squash) export must fail with EPERM / Permission denied - root is mapped to the anonymous uid by root_squash on composes >= 21.1.1-22.
+
+  - test:
+      name: NFS explicit squash none restores root access
+      module: test_nfs_squash_defaults.py
+      desc: --squash=none export grants root chown and write
+      polarion-id: CEPH-83633577
+      abort-on-fail: false
+      config:
+        nfs_version: 3
+        clients: 1
+        # Case selector for test_nfs_squash_defaults.py
+        squash_case: squash_none_restores_root   # SQD3
+        # Export created with explicit --squash=none; root chown and touch must succeed - proves the explicit flag restores pre-21.1.1-22 semantics.
+
+  - test:
+      name: NFS squash no_root_squash equals none
+      module: test_nfs_squash_defaults.py
+      desc: --squash=no_root_squash behaves identically to none for root access
+      polarion-id: CEPH-83633578
+      abort-on-fail: false
+      config:
+        nfs_version: 3
+        clients: 1
+        # Case selector for test_nfs_squash_defaults.py
+        squash_case: squash_no_root_squash_equals_none   # SQD4
+        # Export created with explicit --squash=no_root_squash must behave identically to --squash=none (both accepted by mgr/nfs, same semantics).
+
+  - test:
+      name: NFS squash default is per export
+      module: test_nfs_squash_defaults.py
+      desc: Same cluster, one squash=none export and one default export behave per their own squash
+      polarion-id: CEPH-83633579
+      abort-on-fail: false
+      config:
+        nfs_version: 3
+        clients: 1
+        # Case selector for test_nfs_squash_defaults.py
+        squash_case: squash_is_per_export   # SQD5
+        # Two exports on ONE cluster: /export_none (squash=none) grants root chown while /export_default (no flag) denies it - squash applies per export, not cluster wide.
