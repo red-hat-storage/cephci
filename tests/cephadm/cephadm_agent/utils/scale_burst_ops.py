@@ -1493,6 +1493,55 @@ def haproxy_cfg(backends: List[str], port: int) -> str:
     ).format(port, servers)
 
 
+def open_firewall_port(node, port: int, timeout: int = 120) -> Dict[str, Any]:
+    """Open a TCP port in firewalld on node (runtime + permanent).
+
+    The haproxy VMs are never added to ceph orch, so nothing onboards their
+    firewall: the stock RHEL image runs firewalld with only ssh allowed,
+    and run-591 TC-B3 lost every S3 client with EndpointConnectionError to
+    the balancer while the in-place (127.0.0.1) serving probe passed.
+    No-op when firewalld is not active; the caller's external serving gate
+    catches a miss.
+    """
+    info: Dict[str, Any] = {"host": _node_label(node), "port": port}
+    out, _ = node.exec_command(
+        sudo=True,
+        cmd="systemctl is-active firewalld",
+        check_ec=False,
+        timeout=timeout,
+    )
+    if (out or "").strip() != "active":
+        info["firewalld"] = "inactive"
+        log.info(
+            "firewalld not active on {0}; port {1} needs no opening".format(
+                _node_label(node), port
+            )
+        )
+        return info
+    failures = []
+    for cmd in (
+        "firewall-cmd --add-port={0}/tcp --permanent",
+        "firewall-cmd --add-port={0}/tcp",
+    ):
+        node.exec_command(
+            sudo=True, cmd=cmd.format(port), check_ec=False, timeout=timeout
+        )
+        if getattr(node, "exit_status", 1) != 0:
+            failures.append(cmd.format(port))
+    if failures:
+        info["firewalld"] = "failed: {0}".format(failures)
+        log.warning(
+            "could not open port {0} on {1} ({2}) — the serving gate below "
+            "fails the case if the port stays blocked".format(
+                port, _node_label(node), failures
+            )
+        )
+    else:
+        info["firewalld"] = "opened"
+        log.info("opened firewall port {0}/tcp on {1}".format(port, _node_label(node)))
+    return info
+
+
 def deploy_haproxy(
     ceph_cluster, installer, scale: Dict[str, Any], timings: List, orch
 ) -> List[Dict[str, Any]]:
@@ -1543,21 +1592,36 @@ def deploy_haproxy(
             cmd="systemctl restart haproxy && systemctl enable haproxy",
             timeout=300,
         )
+        # the balancer VM is not a ceph host — open the frontend port in
+        # firewalld explicitly (run-591: stock firewalld left only ssh
+        # allowed, every client probe to :8080 was refused)
+        fw = open_firewall_port(lb, port)
         deployed.append(
             {
                 "host": lb.hostname,
                 "zone": zone,
                 "endpoint": "http://{0}:{1}".format(lb.ip_address, port),
                 "backends": backends,
+                "firewall": fw.get("firewalld"),
             }
         )
     rec.finish(t0, balancers=len(deployed))
 
-    # gate: every frontend must accept connections before TC-B3 points
-    # clients at it (same TCP-probe helper the NFS serving gate uses).
+    # gate: every frontend must accept connections FROM A CLIENT before
+    # TC-B3 points its workers at it. The in-place (127.0.0.1) probe this
+    # gate used previously passes even while firewalld blocks the port
+    # externally — exactly the run-591 failure, where TC-B2 passed and
+    # every TC-B3 client got EndpointConnectionError to the balancer.
+    client_nodes = clients(ceph_cluster)
+    probes = []
+    for lb in lb_nodes:
+        same_zone = [
+            c for c in client_nodes if (zone_of(c) or "") == (zone_of(lb) or "")
+        ]
+        probe_node = (same_zone or client_nodes or [lb])[0]
+        probes.append((probe_node, lb.ip_address, port))
     gate_rec = TimingRecord(name="tc_haproxy_serving_gate", started_at=utc_now())
     t_gate = time.time()
-    probes = [(lb, "127.0.0.1", port) for lb in lb_nodes]
     elapsed = wait_for_nfs_serving(
         probes, timeout=int(scale["service_timeout"]), poll=15
     )
@@ -1901,6 +1965,7 @@ __all__ = [
     "nfs_service_port",
     "nodes_with_role",
     "online_hostnames",
+    "open_firewall_port",
     "osd_up_count",
     "pool_size",
     "print_burst_report",

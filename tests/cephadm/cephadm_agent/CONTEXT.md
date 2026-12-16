@@ -66,6 +66,13 @@ MDS/NFS deployments, and per-zone haproxy fronts the RGW daemons):
   default placement writes bucket data into an **EC k=2 m=2 pool with
   `fast_read` (fastEC 2+2)**; 5 NFS clusters, each single daemon pinned to
   one zone (round-robin zone-1/2/3), each exporting its own subvolume.
+  The per-zone haproxy deploy (`deploy_haproxy`) **opens the rgw port in
+  firewalld** on the balancer VMs (`open_firewall_port` — those VMs are
+  never added to ceph orch, so nothing else manages their firewall; the
+  stock RHEL image allows only ssh) and the serving gate probes the
+  balancer's external address **from a client in the same zone** — the
+  old in-place 127.0.0.1 probe passed while firewalld blocked every
+  client, and TC-B3 died on EndpointConnectionError (run-591).
 - **TC-B3** `test_agent_scale_burst_fill.py` — clients split half RGW / half
   NFS per zone (deterministic allocation from the conf). Fill via S3 PUTs
   (fastEC pool) and NFS file writes until `ceph df` shows ~20% raw used
