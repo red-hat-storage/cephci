@@ -107,6 +107,13 @@ MDS/NFS deployments, and per-zone haproxy fronts the RGW daemons):
   (`agent_stats_max_bad_metadata` / `agent_stats_max_handler_errors`,
   0 = report only) run in the shared harness; builds without the CLI are
   tolerated (`available: false` in the artifacts).
+  **agent-stats re-measure:** the harness (`run_burst_case`) runs
+  `ceph cephadm agent-stats reset` at the start of every case
+  (`AgentStatsSampler.reset`), so each case's first→last deltas measure
+  that case alone instead of cumulative-since-mgr-start counters.
+  Builds without the reset subcommand keep the cumulative window
+  (warned once, sampling continues).
+
   **Deadline-aware soak:** the job wrapper SIGINTs run.py at a wall-clock
   budget (test9: ~2h15m — the interrupt landed 43:55 into the 60-min soak
   and TC-B4 lost its entire final phase). `clamp_soak_duration`

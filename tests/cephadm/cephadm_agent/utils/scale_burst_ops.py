@@ -726,8 +726,10 @@ class AgentStatsSampler:
     Thread sampling `ceph cephadm agent-stats -f json`.
 
     The counters are cumulative since mgr start (or the last
-    `agent-stats reset`), so the summary reports first->last deltas per case.
-    Tolerates builds without the CLI (available=False) instead of failing.
+    `agent-stats reset`). run_burst_case calls reset() at each case start
+    so the summary's first->last deltas re-measure the case from a clean
+    baseline instead of the whole mgr uptime. Tolerates builds without the
+    CLI (available=False) instead of failing.
     """
 
     def __init__(self, installer, interval: float = 60.0, cmd_timeout: float = 300.0):
@@ -736,6 +738,7 @@ class AgentStatsSampler:
         self.cmd_timeout = cmd_timeout
         self.samples: List[Dict[str, Any]] = []
         self.poll_failures = 0
+        self._reset_supported = True
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
@@ -749,6 +752,32 @@ class AgentStatsSampler:
         )
         self._thread.start()
         log.info("AgentStatsSampler started (poll every {0}s)".format(self.interval))
+
+    def reset(self) -> bool:
+        """Re-measure: zero the mgr-side window and drop cached samples.
+
+        `ceph cephadm agent-stats reset` restarts the counter window on the
+        mgr, so the next summary measures this case alone rather than
+        cumulative-since-mgr-start numbers. Best effort: builds without the
+        subcommand keep the cumulative window (warned once per sampler).
+        """
+        if not self._reset_supported:
+            return False
+        try:
+            shell_t(
+                self.installer, "ceph cephadm agent-stats reset", self.cmd_timeout
+            )
+        except Exception as exc:
+            self._reset_supported = False
+            log.warning(
+                "ceph cephadm agent-stats reset unavailable ({0}); keeping "
+                "the cumulative counter window".format(exc)
+            )
+            return False
+        with self._lock:
+            self.samples = []
+        log.info("agent-stats counter window reset for a fresh measurement")
+        return True
 
     def stop(self, timeout: float = 30.0) -> None:
         self._stop.set()
@@ -1770,6 +1799,10 @@ def run_burst_case(
     agent_stats = AgentStatsSampler(
         installer, interval=float(scale["agent_stats_poll_sec"])
     )
+    # re-measure per case: zero the mgr-side agent-stats window so the
+    # case summary's first->last deltas describe this case, not the whole
+    # mgr uptime (no-op warning on builds without the reset subcommand)
+    agent_stats.reset()
     monitor.start()
     orch.start()
     agent_stats.start()
