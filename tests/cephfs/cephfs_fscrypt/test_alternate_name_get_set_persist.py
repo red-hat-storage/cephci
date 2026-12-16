@@ -257,8 +257,12 @@ c.shutdown()
 
 def tc_blind_restore_same_cluster(ctx):
     """
-    TC-2.1 adapted to single cluster: export from encrypted_src, import to encrypted_tgt,
-    unlock target, compare relative tree + sha256.
+    TC-2.1 adapted to single cluster: locked Backup export from encrypted_src,
+    locked import into encrypted_tgt, unlock target, compare tree + sha256.
+
+    Export/import must use the locked view (hashed long names + xattrs). Creating
+    plaintext paths unlocked and copying ceph.fscrypt.* xattrs breaks unlock and
+    leaves hashed names on the target after remount.
     """
     client = ctx["mnt_client"]
     src = ctx["src_enc"]
@@ -267,48 +271,50 @@ def tc_blind_restore_same_cluster(ctx):
     staging = f"/tmp/fscrypt_blind_export_{tag}"
     src_tree = f"/tmp/src_tree_{tag}.txt"
     src_sha = f"/tmp/src_sha256_{tag}.txt"
-
-    # Create dataset unlocked Normal
-    alt_utils.set_mode_and_remount(ctx, backup=False)
-    alt_utils.unlock_enc(ctx, src, ctx["src_params"])
     work = f"{src}/e2e_tree"
-    client.exec_command(sudo=True, cmd=f"rm -rf {work}")
+    tgt_work = f"{tgt}/e2e_tree"
     med = "M" * 100 + ".txt"
     exact255 = "E" * 251 + ".txt"
     longdir = "DIR" * 70
-    cmds = [
-        f"mkdir -p {work}/nest/a/b",
-        f"echo data-short > {work}/short.txt",
-        f"echo data-med > {work}/{med}",
-        f"echo data-255 > {work}/nest/a/{exact255}",
-        f"mkdir -p {work}/nest/{longdir}/sub",
-        f"echo nested > {work}/nest/{longdir}/sub/x.bin",
-    ]
-    for cmd in cmds:
+    export_remote = f"/tmp/blind_export_{tag}.py"
+    import_remote = f"/tmp/blind_import_{tag}.py"
+
+    # Create dataset unlocked Normal; capture plaintext tree/hashes for compare.
+    alt_utils.set_mode_and_remount(ctx, backup=False)
+    if alt_utils.unlock_enc(ctx, src, ctx["src_params"]):
+        log.error("unlock src failed before dataset create")
+        return 1
+    client.exec_command(sudo=True, cmd=f"rm -rf '{work}'")
+    for cmd in (
+        f"mkdir -p '{work}/nest/a/b'",
+        f"echo data-short > '{work}/short.txt'",
+        f"echo data-med > '{work}/{med}'",
+        f"echo data-255 > '{work}/nest/a/{exact255}'",
+        f"mkdir -p '{work}/nest/{longdir}/sub'",
+        f"echo nested > '{work}/nest/{longdir}/sub/x.bin'",
+    ):
         client.exec_command(sudo=True, cmd=cmd)
     client.exec_command(
         sudo=True,
         cmd=(
-            f"find {work} | sort > {src_tree}; "
-            f"find {work} -type f -print0 | xargs -0 sha256sum > {src_sha}"
+            f"find '{work}' | sort > {src_tree}; "
+            f"find '{work}' -type f -print0 | xargs -0 sha256sum > {src_sha}"
         ),
     )
 
-    # Backup + unlock source for export (cleartext paths visible)
+    # Locked Backup export (hashed dentries + fscrypt/alternate_name xattrs).
     alt_utils.set_mode_and_remount(ctx, backup=True)
-    alt_utils.unlock_enc(ctx, src, ctx["src_params"])
-    # Use stdlib os.getxattr/setxattr (no pip xattr package).
-    export_py = f"""
+    export_script = f"""
 import os, json, shutil, base64
-src = "{work}"
-out = "{staging}"
+src = {work!r}
+out = {staging!r}
 os.system("rm -rf " + out)
 os.makedirs(out + "/data", exist_ok=True)
 XATTRS = {FSCRYPT_XATTRS!r}
 meta = []
 n = 0
 for dirpath, dirnames, filenames in os.walk(src):
-    rel = os.path.relpath(dirpath, src).replace("\\\\", "/")
+    rel = os.path.relpath(dirpath, src).replace(os.sep, "/")
     if rel != ".":
         entry = {{"rel": rel, "is_dir": True, "xattrs": {{}}}}
         for name in XATTRS:
@@ -321,33 +327,41 @@ for dirpath, dirnames, filenames in os.walk(src):
         meta.append(entry)
     for fn in filenames:
         sp = os.path.join(dirpath, fn)
-        rel_path = fn if rel == "." else f"{{rel}}/{{fn}}"
-        data_file = f"data/{{n:04d}}.bin"
+        rel_path = fn if rel == "." else rel + "/" + fn
+        data_file = "data/%04d.bin" % n
         n += 1
         shutil.copyfile(sp, os.path.join(out, data_file))
-        entry = {{"rel": rel_path, "is_dir": False, "data_file": data_file, "xattrs": {{}}}}
+        entry = {{
+            "rel": rel_path,
+            "is_dir": False,
+            "data_file": data_file,
+            "xattrs": {{}},
+        }}
         for name in XATTRS:
             try:
-                entry["xattrs"][name] = base64.b64encode(os.getxattr(sp, name)).decode()
+                entry["xattrs"][name] = base64.b64encode(
+                    os.getxattr(sp, name)
+                ).decode()
             except OSError:
                 pass
         meta.append(entry)
 open(os.path.join(out, "manifest.json"), "w").write(json.dumps(meta, indent=2))
 print("exported", len(meta))
 """
-    client.exec_command(sudo=True, cmd=f"python3 - <<'PY'\n{export_py}\nPY")
-    out, _ = client.exec_command(sudo=True, cmd=f"cat {staging}/manifest.json | wc -c")
-    if int(out.strip() or "0") < 10:
-        log.error("Export manifest missing/empty")
+    client.exec_command(
+        sudo=True, cmd=f"cat > {export_remote} << 'PYEOF'\n{export_script}\nPYEOF"
+    )
+    out, rc = alt_utils.exec_with_rc(client, f"python3 {export_remote}", check_ec=False)
+    log.info(out)
+    if rc != 0 or "exported" not in out:
+        log.error("Export failed rc=%s out=%s", rc, out)
         return 1
 
-    # Import into target under Backup (unlock target so paths are writable with policy)
-    alt_utils.unlock_enc(ctx, tgt, ctx["tgt_params"])
-    tgt_work = f"{tgt}/e2e_tree"
-    import_py = f"""
+    # Locked Backup import into target (same hashed rel paths + xattrs).
+    import_script = f"""
 import os, json, base64
-tgt_root = "{tgt_work}"
-inp = "{staging}"
+tgt_root = {tgt_work!r}
+inp = {staging!r}
 meta = json.load(open(os.path.join(inp, "manifest.json")))
 assert meta, "empty manifest"
 os.system("rm -rf " + tgt_root)
@@ -365,7 +379,9 @@ for e in meta:
     if e["is_dir"]:
         continue
     path = os.path.join(tgt_root, e["rel"])
-    os.makedirs(os.path.dirname(path), exist_ok=True)
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
     open(path, "wb").write(open(os.path.join(inp, e["data_file"]), "rb").read())
     for n, b64 in e["xattrs"].items():
         try:
@@ -374,9 +390,10 @@ for e in meta:
             print("setxattr file warn", path, n, ex)
 print("imported", len(meta))
 """
-    out, rc = alt_utils.exec_with_rc(
-        client, f"python3 - <<'PY'\n{import_py}\nPY", check_ec=False
+    client.exec_command(
+        sudo=True, cmd=f"cat > {import_remote} << 'PYEOF'\n{import_script}\nPYEOF"
     )
+    out, rc = alt_utils.exec_with_rc(client, f"python3 {import_remote}", check_ec=False)
     log.info(out)
     if rc != 0 or "imported" not in out:
         log.error("Import failed rc=%s out=%s", rc, out)
@@ -389,14 +406,30 @@ print("imported", len(meta))
     src_h = f"/tmp/src_h_{tag}.txt"
     tgt_h = f"/tmp/tgt_h_{tag}.txt"
 
-    # Normal + unlock target, compare
+    # Unlock target and compare plaintext tree/hashes to the original src snapshot.
     alt_utils.set_mode_and_remount(ctx, backup=False)
-    alt_utils.unlock_enc(ctx, tgt, ctx["tgt_params"])
+    if alt_utils.unlock_enc(ctx, tgt, ctx["tgt_params"]):
+        log.error("unlock tgt failed before tree compare")
+        return 1
+    # Sanity: long plaintext path must exist after unlock (not hashed dentry).
+    probe = f"{tgt_work}/nest/{longdir}/sub/x.bin"
+    _, probe_rc = alt_utils.exec_with_rc(client, f"test -f '{probe}'", check_ec=False)
+    if probe_rc != 0:
+        ls_out, _ = client.exec_command(
+            sudo=True, cmd=f"find '{tgt_work}' | head -50", check_ec=False
+        )
+        log.error(
+            "tgt still looks locked after unlock; missing %s; find=\n%s",
+            probe,
+            ls_out,
+        )
+        return 1
+
     client.exec_command(
         sudo=True,
         cmd=(
-            f"find {tgt_work} | sort > {tgt_tree}; "
-            f"find {tgt_work} -type f -print0 | xargs -0 sha256sum > {tgt_sha}; "
+            f"find '{tgt_work}' | sort > {tgt_tree}; "
+            f"find '{tgt_work}' -type f -print0 | xargs -0 sha256sum > {tgt_sha}; "
             f"sed 's|.*/e2e_tree||' {src_tree} | sort > {src_rel}; "
             f"sed 's|.*/e2e_tree||' {tgt_tree} | sort > {tgt_rel}"
         ),
@@ -411,9 +444,9 @@ print("imported", len(meta))
     client.exec_command(
         sudo=True,
         cmd=(
-            f'awk \'{{n=$NF; sub(".*/","",n); print $1, n}}\' '
+            'awk \'{n=$NF; sub(".*/","",n); print $1, n}\' '
             f"{src_sha} | sort > {src_h}; "
-            f'awk \'{{n=$NF; sub(".*/","",n); print $1, n}}\' '
+            'awk \'{n=$NF; sub(".*/","",n); print $1, n}\' '
             f"{tgt_sha} | sort > {tgt_h}"
         ),
     )
