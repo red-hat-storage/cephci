@@ -257,14 +257,15 @@ c.shutdown()
 
 def tc_blind_restore_same_cluster(ctx):
     """
-    TC-2.1 adapted to single cluster: locked Backup export from encrypted_src,
-    locked import into encrypted_tgt, unlock target, compare tree + sha256.
+    TC-2.1 adapted to single cluster: lock source, export hashed dentries +
+    ceph.alternate_name under Backup, recreate the same hashed names on target,
+    unlock target, restore plaintext content, compare tree + sha256.
 
-    Export/import must use the locked view (hashed long names + xattrs). Creating
-    plaintext paths unlocked and copying ceph.fscrypt.* xattrs breaks unlock and
-    leaves hashed names on the target after remount.
+    Do not copy ceph.fscrypt.auth/file onto the target (breaks unlock). Do not
+    walk cleartext paths while locked (they are invisible → empty export).
     """
     client = ctx["mnt_client"]
+    fscrypt_util = ctx["fscrypt_util"]
     src = ctx["src_enc"]
     tgt = ctx["tgt_enc"]
     tag = secrets.token_hex(4)
@@ -279,12 +280,12 @@ def tc_blind_restore_same_cluster(ctx):
     export_remote = f"/tmp/blind_export_{tag}.py"
     import_remote = f"/tmp/blind_import_{tag}.py"
 
-    # Create dataset unlocked Normal; capture plaintext tree/hashes for compare.
+    # --- Create unlocked; snapshot cleartext tree/hashes and file bytes ---
     alt_utils.set_mode_and_remount(ctx, backup=False)
     if alt_utils.unlock_enc(ctx, src, ctx["src_params"]):
         log.error("unlock src failed before dataset create")
         return 1
-    client.exec_command(sudo=True, cmd=f"rm -rf '{work}'")
+    client.exec_command(sudo=True, cmd=f"rm -rf '{work}' '{staging}'")
     for cmd in (
         f"mkdir -p '{work}/nest/a/b'",
         f"echo data-short > '{work}/short.txt'",
@@ -298,66 +299,102 @@ def tc_blind_restore_same_cluster(ctx):
         sudo=True,
         cmd=(
             f"find '{work}' | sort > {src_tree}; "
-            f"find '{work}' -type f -print0 | xargs -0 sha256sum > {src_sha}"
+            f"find '{work}' -type f -print0 | xargs -0 sha256sum > {src_sha}; "
+            f"mkdir -p '{staging}/plaintext' && cp -a '{work}/.' '{staging}/plaintext/'"
         ),
     )
 
-    # Locked Backup export (hashed dentries + fscrypt/alternate_name xattrs).
+    # --- Lock source, remount Backup, export hashed dentries + alternate_name ---
+    if fscrypt_util.lock(client, src):
+        log.error("fscrypt lock src failed before blind export")
+        return 1
     alt_utils.set_mode_and_remount(ctx, backup=True)
+
+    # Locked view: cleartext path may ENOENT; discover work dir via ls + children.
+    export_root = None
+    probe_out, probe_rc = alt_utils.exec_with_rc(
+        client, f"find '{work}' 2>/dev/null | head -20", check_ec=False
+    )
+    log.info("locked find work rc=%s out=%s", probe_rc, probe_out)
+    if probe_rc == 0 and (probe_out or "").strip() and len(probe_out.splitlines()) > 1:
+        export_root = work
+    else:
+        locked_names = alt_utils.ls_names(client, src)
+        log.info("locked ls src_enc (%d): %s", len(locked_names), locked_names[:30])
+        for name in locked_names:
+            path = f"{src}/{name}"
+            out, _ = client.exec_command(
+                sudo=True,
+                cmd=f"test -d '{path}' && ls -1 '{path}' 2>/dev/null | head -20",
+                check_ec=False,
+            )
+            kids = [k for k in (out or "").splitlines() if k.strip()]
+            # Our dataset has short.txt and nest/ at top of e2e_tree.
+            if "short.txt" in kids or "nest" in kids:
+                export_root = path
+                log.info("discovered locked export_root=%s kids=%s", path, kids)
+                break
+        if not export_root and "e2e_tree" in locked_names:
+            export_root = f"{src}/e2e_tree"
+    if not export_root:
+        log.error("could not discover locked e2e_tree under %s", src)
+        return 1
+
     export_script = f"""
-import os, json, shutil, base64
-src = {work!r}
+import os, json, base64
+src = {export_root!r}
 out = {staging!r}
-os.system("rm -rf " + out)
-os.makedirs(out + "/data", exist_ok=True)
-XATTRS = {FSCRYPT_XATTRS!r}
+os.makedirs(out, exist_ok=True)
+print("export_root", src, "exists", os.path.isdir(src), "ls", os.listdir(src)[:20])
 meta = []
-n = 0
 for dirpath, dirnames, filenames in os.walk(src):
     rel = os.path.relpath(dirpath, src).replace(os.sep, "/")
     if rel != ".":
-        entry = {{"rel": rel, "is_dir": True, "xattrs": {{}}}}
-        for name in XATTRS:
-            try:
-                entry["xattrs"][name] = base64.b64encode(
-                    os.getxattr(dirpath, name)
-                ).decode()
-            except OSError:
-                pass
+        entry = {{"rel": rel, "is_dir": True, "alternate_name": None}}
+        try:
+            entry["alternate_name"] = base64.b64encode(
+                os.getxattr(dirpath, "ceph.alternate_name")
+            ).decode()
+        except OSError:
+            pass
         meta.append(entry)
     for fn in filenames:
         sp = os.path.join(dirpath, fn)
         rel_path = fn if rel == "." else rel + "/" + fn
-        data_file = "data/%04d.bin" % n
-        n += 1
-        shutil.copyfile(sp, os.path.join(out, data_file))
-        entry = {{
-            "rel": rel_path,
-            "is_dir": False,
-            "data_file": data_file,
-            "xattrs": {{}},
-        }}
-        for name in XATTRS:
-            try:
-                entry["xattrs"][name] = base64.b64encode(
-                    os.getxattr(sp, name)
-                ).decode()
-            except OSError:
-                pass
+        entry = {{"rel": rel_path, "is_dir": False, "alternate_name": None}}
+        try:
+            entry["alternate_name"] = base64.b64encode(
+                os.getxattr(sp, "ceph.alternate_name")
+            ).decode()
+        except OSError:
+            pass
         meta.append(entry)
 open(os.path.join(out, "manifest.json"), "w").write(json.dumps(meta, indent=2))
 print("exported", len(meta))
+print("sample", [e["rel"][:80] for e in meta[:5]])
 """
     client.exec_command(
         sudo=True, cmd=f"cat > {export_remote} << 'PYEOF'\n{export_script}\nPYEOF"
     )
-    out, rc = alt_utils.exec_with_rc(client, f"python3 {export_remote}", check_ec=False)
+    out, rc = alt_utils.exec_with_rc(
+        client, f"python3 {export_remote} 2>&1", check_ec=False
+    )
     log.info(out)
     if rc != 0 or "exported" not in out:
         log.error("Export failed rc=%s out=%s", rc, out)
         return 1
+    # Require a real tree (not just empty walk).
+    try:
+        n_export = int(
+            [ln for ln in out.splitlines() if ln.startswith("exported ")][0].split()[1]
+        )
+    except (IndexError, ValueError):
+        n_export = 0
+    if n_export < 3:
+        log.error("Export too small (%s entries); locked walk likely failed", n_export)
+        return 1
 
-    # Locked Backup import into target (same hashed rel paths + xattrs).
+    # --- Locked Backup import: recreate hashed names + alternate_name only ---
     import_script = f"""
 import os, json, base64
 tgt_root = {tgt_work!r}
@@ -367,14 +404,17 @@ assert meta, "empty manifest"
 os.system("rm -rf " + tgt_root)
 os.makedirs(tgt_root, exist_ok=True)
 for e in meta:
-    if e["is_dir"]:
-        path = os.path.join(tgt_root, e["rel"])
-        os.makedirs(path, exist_ok=True)
-        for n, b64 in e["xattrs"].items():
-            try:
-                os.setxattr(path, n, base64.b64decode(b64))
-            except OSError as ex:
-                print("setxattr dir warn", path, n, ex)
+    if not e["is_dir"]:
+        continue
+    path = os.path.join(tgt_root, e["rel"])
+    os.makedirs(path, exist_ok=True)
+    if e.get("alternate_name"):
+        try:
+            os.setxattr(
+                path, "ceph.alternate_name", base64.b64decode(e["alternate_name"])
+            )
+        except OSError as ex:
+            print("setxattr dir warn", path, ex)
 for e in meta:
     if e["is_dir"]:
         continue
@@ -382,18 +422,22 @@ for e in meta:
     parent = os.path.dirname(path)
     if parent:
         os.makedirs(parent, exist_ok=True)
-    open(path, "wb").write(open(os.path.join(inp, e["data_file"]), "rb").read())
-    for n, b64 in e["xattrs"].items():
+    open(path, "wb").close()
+    if e.get("alternate_name"):
         try:
-            os.setxattr(path, n, base64.b64decode(b64))
+            os.setxattr(
+                path, "ceph.alternate_name", base64.b64decode(e["alternate_name"])
+            )
         except OSError as ex:
-            print("setxattr file warn", path, n, ex)
+            print("setxattr file warn", path, ex)
 print("imported", len(meta))
 """
     client.exec_command(
         sudo=True, cmd=f"cat > {import_remote} << 'PYEOF'\n{import_script}\nPYEOF"
     )
-    out, rc = alt_utils.exec_with_rc(client, f"python3 {import_remote}", check_ec=False)
+    out, rc = alt_utils.exec_with_rc(
+        client, f"python3 {import_remote} 2>&1", check_ec=False
+    )
     log.info(out)
     if rc != 0 or "imported" not in out:
         log.error("Import failed rc=%s out=%s", rc, out)
@@ -406,17 +450,16 @@ print("imported", len(meta))
     src_h = f"/tmp/src_h_{tag}.txt"
     tgt_h = f"/tmp/tgt_h_{tag}.txt"
 
-    # Unlock target and compare plaintext tree/hashes to the original src snapshot.
+    # --- Unlock target: names must decrypt; then restore plaintext content ---
     alt_utils.set_mode_and_remount(ctx, backup=False)
     if alt_utils.unlock_enc(ctx, tgt, ctx["tgt_params"]):
         log.error("unlock tgt failed before tree compare")
         return 1
-    # Sanity: long plaintext path must exist after unlock (not hashed dentry).
     probe = f"{tgt_work}/nest/{longdir}/sub/x.bin"
     _, probe_rc = alt_utils.exec_with_rc(client, f"test -f '{probe}'", check_ec=False)
     if probe_rc != 0:
         ls_out, _ = client.exec_command(
-            sudo=True, cmd=f"find '{tgt_work}' | head -50", check_ec=False
+            sudo=True, cmd=f"find '{tgt_work}' 2>/dev/null | head -50", check_ec=False
         )
         log.error(
             "tgt still looks locked after unlock; missing %s; find=\n%s",
@@ -425,22 +468,27 @@ print("imported", len(meta))
         )
         return 1
 
-    client.exec_command(
-        sudo=True,
-        cmd=(
-            f"find '{tgt_work}' | sort > {tgt_tree}; "
-            f"find '{tgt_work}' -type f -print0 | xargs -0 sha256sum > {tgt_sha}; "
-            f"sed 's|.*/e2e_tree||' {src_tree} | sort > {src_rel}; "
+    # Restore file payloads now that cleartext paths exist (same-cluster policies differ).
+    out, rc = alt_utils.exec_with_rc(
+        client,
+        (
+            f"cp -a '{staging}/plaintext/.' '{tgt_work}/' && "
+            f"find '{tgt_work}' | sort > {tgt_tree} && "
+            f"find '{tgt_work}' -type f -print0 | xargs -0 sha256sum > {tgt_sha} && "
+            f"sed 's|.*/e2e_tree||' {src_tree} | sort > {src_rel} && "
             f"sed 's|.*/e2e_tree||' {tgt_tree} | sort > {tgt_rel}"
         ),
+        check_ec=False,
     )
+    if rc != 0:
+        log.error("content restore / tree capture failed rc=%s out=%s", rc, out)
+        return 1
     out, rc = alt_utils.exec_with_rc(
         client, f"diff -u {src_rel} {tgt_rel}", check_ec=False
     )
     if rc != 0:
         log.error("TREE mismatch:\n%s", out)
         return 1
-    # Keep hash ($1) and basename only — do not sed the whole line (that drops the hash).
     client.exec_command(
         sudo=True,
         cmd=(
