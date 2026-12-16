@@ -1,11 +1,13 @@
 # Crimson OSD deployment via cephadm. No RGW.
 #
 # One cluster covers TC-01 through TC-08 and the orch apply CLI matrix.
-# Conf: conf/umbrella/cephadm/tier1-crimson-spare-disk.yaml
+# Conf: conf/umbrella/cephadm/tier1-crimson.yaml
 # Each OSD host has two 15G data disks. TC-01 takes one disk per host.
 # TC-02, TC-03, and TC-07 take the disk that is still free.
 # limit 1 leaves that spare. It is not a CPU limit. On the 2-vCPU lab
 # shape, crimson_cpu_num 1 already allowed a second Crimson OSD.
+# io_uring is enabled here, before the first OSD. The shared Crimson
+# pre-req does not change that sysctl.
 #
 # Doc: https://docs.ceph.com/en/latest/crimson/crimson/#deploying-crimson-osds
 #
@@ -74,6 +76,14 @@ tests:
         setup-crimson-pre-req: true
         crimson_cpu_num: 1
         crimson_bluestore_num_threads: 6
+
+  - test:
+      name: Enable io_uring on OSD hosts
+      desc: Allow the Crimson reactor on RHEL 10 lab images that disable io_uring
+      module: test_crimson_osd.py
+      abort-on-fail: true
+      config:
+        step: enable-io-uring
 
   - test:
       name: TC-01 BlueStore LVM
