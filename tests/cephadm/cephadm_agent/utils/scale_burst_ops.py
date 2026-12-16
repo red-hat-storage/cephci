@@ -764,9 +764,7 @@ class AgentStatsSampler:
         if not self._reset_supported:
             return False
         try:
-            shell_t(
-                self.installer, "ceph cephadm agent-stats reset", self.cmd_timeout
-            )
+            shell_t(self.installer, "ceph cephadm agent-stats reset", self.cmd_timeout)
         except Exception as exc:
             self._reset_supported = False
             log.warning(
@@ -1036,9 +1034,7 @@ def apply_pre_burst_config(installer, scale: Dict[str, Any]) -> Dict[str, Any]:
 
     entry_size = int(scale.get("mon_config_key_max_entry_size") or 0)
     if entry_size > 0:
-        cmd = "ceph config set mon mon_config_key_max_entry_size {0}".format(
-            entry_size
-        )
+        cmd = "ceph config set mon mon_config_key_max_entry_size {0}".format(entry_size)
         try:
             shell_t(installer, cmd, timeout)
             log.info("pre-burst config applied: {0}".format(cmd))
@@ -1048,9 +1044,7 @@ def apply_pre_burst_config(installer, scale: Dict[str, Any]) -> Dict[str, Any]:
                 "pre-burst config FAILED: {0} ({1}) — the host-inventory "
                 "blob will exceed the mon's 64 KiB config-key entry limit "
                 "at fleet scale, the mon will reject it with EFBIG and the "
-                "excess hosts will not persist (stray-daemon fallback)".format(
-                    cmd, exc
-                )
+                "excess hosts will not persist (stray-daemon fallback)".format(cmd, exc)
             )
             applied["mon_config_key_max_entry_size"] = "failed: {0}".format(exc)
     else:
