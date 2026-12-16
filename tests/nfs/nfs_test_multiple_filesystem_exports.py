@@ -37,13 +37,17 @@ def get_subvolume_path(client, index):
 
 def create_nfs_export(client, fs_name, nfs_name, nfs_export_name, path, index):
     """Create an NFS export."""
-    cmd = f"ceph nfs export create cephfs {nfs_name} {nfs_export_name} cephfs{index} --path={path}"
+    cmd = (
+        f"ceph nfs export create cephfs {nfs_name} {nfs_export_name} "
+        f"cephfs{index} --path={path} --squash=none"
+    )
     client.exec_command(cmd=cmd, sudo=True)
     Ceph(client).nfs.export.create(
         fs_name=fs_name,
         nfs_name=nfs_name,
         nfs_export=nfs_export_name,
         fs=fs_name,
+        squash="none",
     )
     log.info(f"NFS export '{nfs_export_name}' created successfully.")
 
