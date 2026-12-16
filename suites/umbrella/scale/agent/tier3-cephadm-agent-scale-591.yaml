@@ -126,6 +126,14 @@ tests:
           retarget_sample_limit: 12   # zone-spread sample; 0 = all agents
           agent_down_clear_timeout: 1800
           check_host_per_zone: 1      # osd hosts per zone to time check-host on
+          # pre-burst cluster config (TC-B1, before the host add):
+          # the 543-host inventory blob must fit one config-key entry —
+          # the 64 KiB mon default rejects it with EFBIG and the excess
+          # hosts are never persisted (run-591 stray-daemon fallback);
+          # mgr logs to /var/log/ceph/<fsid>/mgr-*.log instead of the
+          # rate-limited journald-captured stderr.
+          mon_config_key_max_entry_size: 262144
+          mgr_log_to_file: true
           # timeouts (seconds) — scaled from the 249-node baseline for
           # 543 hosts / 4080 OSDs (~2.5x agents, ~3.8x OSDs)
           host_timeout: 14400

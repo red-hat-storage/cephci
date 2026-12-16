@@ -349,6 +349,17 @@ def merge_burst_cfg(config: Dict[str, Any]) -> Dict[str, Any]:
         # it). 0 disables the check.
         "min_somaxconn": 512,
         "fail_on_low_somaxconn": True,
+        # pre-burst cluster config (applied by TC-B1 before the host add).
+        # mon: the cephadm host-inventory blob must fit one config-key entry
+        # — at 543 hosts it exceeds the 64 KiB default, the mon rejects the
+        # write with EFBIG and the excess hosts are never persisted (they
+        # fall back to stray-daemon handling; run-591 lost 77 hosts).
+        # 0 skips the set.
+        "mon_config_key_max_entry_size": 262144,
+        # mgr: log to /var/log/ceph/<fsid>/mgr-*.log instead of the
+        # journald-captured stderr (rate-limited at fleet scale, slow to
+        # collect). False skips the mgr logging config.
+        "mgr_log_to_file": True,
         # fleet agent restart storm (TC-B6 / TC-E2b)
         "restart_storm_percent": 10.0,  # share of the running fleet
         "restart_storm_min_hosts": 5,  # floor for tiny fleets
@@ -715,8 +726,10 @@ class AgentStatsSampler:
     Thread sampling `ceph cephadm agent-stats -f json`.
 
     The counters are cumulative since mgr start (or the last
-    `agent-stats reset`), so the summary reports first->last deltas per case.
-    Tolerates builds without the CLI (available=False) instead of failing.
+    `agent-stats reset`). run_burst_case calls reset() at each case start
+    so the summary's first->last deltas re-measure the case from a clean
+    baseline instead of the whole mgr uptime. Tolerates builds without the
+    CLI (available=False) instead of failing.
     """
 
     def __init__(self, installer, interval: float = 60.0, cmd_timeout: float = 300.0):
@@ -725,6 +738,7 @@ class AgentStatsSampler:
         self.cmd_timeout = cmd_timeout
         self.samples: List[Dict[str, Any]] = []
         self.poll_failures = 0
+        self._reset_supported = True
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
@@ -738,6 +752,30 @@ class AgentStatsSampler:
         )
         self._thread.start()
         log.info("AgentStatsSampler started (poll every {0}s)".format(self.interval))
+
+    def reset(self) -> bool:
+        """Re-measure: zero the mgr-side window and drop cached samples.
+
+        `ceph cephadm agent-stats reset` restarts the counter window on the
+        mgr, so the next summary measures this case alone rather than
+        cumulative-since-mgr-start numbers. Best effort: builds without the
+        subcommand keep the cumulative window (warned once per sampler).
+        """
+        if not self._reset_supported:
+            return False
+        try:
+            shell_t(self.installer, "ceph cephadm agent-stats reset", self.cmd_timeout)
+        except Exception as exc:
+            self._reset_supported = False
+            log.warning(
+                "ceph cephadm agent-stats reset unavailable ({0}); keeping "
+                "the cumulative counter window".format(exc)
+            )
+            return False
+        with self._lock:
+            self.samples = []
+        log.info("agent-stats counter window reset for a fresh measurement")
+        return True
 
     def stop(self, timeout: float = 30.0) -> None:
         self._stop.set()
@@ -960,6 +998,83 @@ def check_somaxconn_preflight(
             "(>= {2})".format(hostname, value, minimum)
         )
     return info
+
+
+# ---------------------------------------------------------------------------
+# pre-burst cluster config (EFBIG + mgr logging) — before the host add
+# ---------------------------------------------------------------------------
+
+
+def apply_pre_burst_config(installer, scale: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Cluster config that must be in place BEFORE the host-add burst (TC-B1).
+
+    - ``mon_config_key_max_entry_size`` (256 KiB): cephadm persists the host
+      inventory as a single config-key blob; at fleet scale (543 hosts) it
+      exceeds the mon's 64 KiB default, the mon rejects the write with
+      EFBIG and the excess hosts are never persisted — a later mgr restart
+      then flags every daemon on them as stray (run-591: 77 hosts). The set
+      goes to the central config store, so the bootstrap mon picks it up
+      live and the per-zone mons deployed later inherit it.
+    - mgr file logging: containerized mgrs log to stderr by default, which
+      journald captures and rate-limits — at fleet scale lines are lost and
+      `journalctl` collection is slow. ``log_to_file true`` +
+      ``log_to_stderr/log_to_journald false`` moves the mgr log to
+      /var/log/ceph/<fsid>/mgr-*.log on the mgr hosts (also inherited by
+      the per-zone mgrs via the config store).
+
+    Each knob is best-effort: a baseline build without the option logs the
+    miss and keeps going (the upgrade-path suite deploys its small initial
+    footprint on 9.2, where the blob stays under 64 KiB). Scale knobs:
+    ``mon_config_key_max_entry_size: 0`` / ``mgr_log_to_file: false`` skip.
+    Returns a small dict for the case results/report.
+    """
+    applied: Dict[str, Any] = {}
+    timeout = float(scale.get("cmd_timeout") or 1800)
+
+    entry_size = int(scale.get("mon_config_key_max_entry_size") or 0)
+    if entry_size > 0:
+        cmd = "ceph config set mon mon_config_key_max_entry_size {0}".format(entry_size)
+        try:
+            shell_t(installer, cmd, timeout)
+            log.info("pre-burst config applied: {0}".format(cmd))
+            applied["mon_config_key_max_entry_size"] = entry_size
+        except Exception as exc:
+            log.warning(
+                "pre-burst config FAILED: {0} ({1}) — the host-inventory "
+                "blob will exceed the mon's 64 KiB config-key entry limit "
+                "at fleet scale, the mon will reject it with EFBIG and the "
+                "excess hosts will not persist (stray-daemon fallback)".format(cmd, exc)
+            )
+            applied["mon_config_key_max_entry_size"] = "failed: {0}".format(exc)
+    else:
+        applied["mon_config_key_max_entry_size"] = "skipped (0)"
+
+    if scale.get("mgr_log_to_file", True):
+        mgr_log_opts = {
+            "log_to_file": "true",
+            "log_to_stderr": "false",
+            "log_to_journald": "false",
+        }
+        for opt, value in mgr_log_opts.items():
+            cmd = "ceph config set mgr {0} {1}".format(opt, value)
+            try:
+                shell_t(installer, cmd, timeout)
+                applied[opt] = value
+            except Exception as exc:
+                log.warning(
+                    "pre-burst config FAILED: {0} ({1}) — the mgr keeps "
+                    "logging to the journald-captured stderr".format(cmd, exc)
+                )
+                applied[opt] = "failed: {0}".format(exc)
+        log.info(
+            "pre-burst config: mgr logs to /var/log/ceph/<fsid>/mgr-*.log "
+            "(stderr/journald logging off)"
+        )
+    else:
+        applied["mgr_log_to_file"] = "skipped (false)"
+
+    return applied
 
 
 # ---------------------------------------------------------------------------
@@ -1372,6 +1487,55 @@ def haproxy_cfg(backends: List[str], port: int) -> str:
     ).format(port, servers)
 
 
+def open_firewall_port(node, port: int, timeout: int = 120) -> Dict[str, Any]:
+    """Open a TCP port in firewalld on node (runtime + permanent).
+
+    The haproxy VMs are never added to ceph orch, so nothing onboards their
+    firewall: the stock RHEL image runs firewalld with only ssh allowed,
+    and run-591 TC-B3 lost every S3 client with EndpointConnectionError to
+    the balancer while the in-place (127.0.0.1) serving probe passed.
+    No-op when firewalld is not active; the caller's external serving gate
+    catches a miss.
+    """
+    info: Dict[str, Any] = {"host": _node_label(node), "port": port}
+    out, _ = node.exec_command(
+        sudo=True,
+        cmd="systemctl is-active firewalld",
+        check_ec=False,
+        timeout=timeout,
+    )
+    if (out or "").strip() != "active":
+        info["firewalld"] = "inactive"
+        log.info(
+            "firewalld not active on {0}; port {1} needs no opening".format(
+                _node_label(node), port
+            )
+        )
+        return info
+    failures = []
+    for cmd in (
+        "firewall-cmd --add-port={0}/tcp --permanent",
+        "firewall-cmd --add-port={0}/tcp",
+    ):
+        node.exec_command(
+            sudo=True, cmd=cmd.format(port), check_ec=False, timeout=timeout
+        )
+        if getattr(node, "exit_status", 1) != 0:
+            failures.append(cmd.format(port))
+    if failures:
+        info["firewalld"] = "failed: {0}".format(failures)
+        log.warning(
+            "could not open port {0} on {1} ({2}) — the serving gate below "
+            "fails the case if the port stays blocked".format(
+                port, _node_label(node), failures
+            )
+        )
+    else:
+        info["firewalld"] = "opened"
+        log.info("opened firewall port {0}/tcp on {1}".format(port, _node_label(node)))
+    return info
+
+
 def deploy_haproxy(
     ceph_cluster, installer, scale: Dict[str, Any], timings: List, orch
 ) -> List[Dict[str, Any]]:
@@ -1422,21 +1586,36 @@ def deploy_haproxy(
             cmd="systemctl restart haproxy && systemctl enable haproxy",
             timeout=300,
         )
+        # the balancer VM is not a ceph host — open the frontend port in
+        # firewalld explicitly (run-591: stock firewalld left only ssh
+        # allowed, every client probe to :8080 was refused)
+        fw = open_firewall_port(lb, port)
         deployed.append(
             {
                 "host": lb.hostname,
                 "zone": zone,
                 "endpoint": "http://{0}:{1}".format(lb.ip_address, port),
                 "backends": backends,
+                "firewall": fw.get("firewalld"),
             }
         )
     rec.finish(t0, balancers=len(deployed))
 
-    # gate: every frontend must accept connections before TC-B3 points
-    # clients at it (same TCP-probe helper the NFS serving gate uses).
+    # gate: every frontend must accept connections FROM A CLIENT before
+    # TC-B3 points its workers at it. The in-place (127.0.0.1) probe this
+    # gate used previously passes even while firewalld blocks the port
+    # externally — exactly the run-591 failure, where TC-B2 passed and
+    # every TC-B3 client got EndpointConnectionError to the balancer.
+    client_nodes = clients(ceph_cluster)
+    probes = []
+    for lb in lb_nodes:
+        same_zone = [
+            c for c in client_nodes if (zone_of(c) or "") == (zone_of(lb) or "")
+        ]
+        probe_node = (same_zone or client_nodes or [lb])[0]
+        probes.append((probe_node, lb.ip_address, port))
     gate_rec = TimingRecord(name="tc_haproxy_serving_gate", started_at=utc_now())
     t_gate = time.time()
-    probes = [(lb, "127.0.0.1", port) for lb in lb_nodes]
     elapsed = wait_for_nfs_serving(
         probes, timeout=int(scale["service_timeout"]), poll=15
     )
@@ -1678,6 +1857,10 @@ def run_burst_case(
     agent_stats = AgentStatsSampler(
         installer, interval=float(scale["agent_stats_poll_sec"])
     )
+    # re-measure per case: zero the mgr-side agent-stats window so the
+    # case summary's first->last deltas describe this case, not the whole
+    # mgr uptime (no-op warning on builds without the reset subcommand)
+    agent_stats.reset()
     monitor.start()
     orch.start()
     agent_stats.start()
@@ -1760,6 +1943,7 @@ __all__ = [
     "agent_version_known",
     "agent_version_report",
     "allocate_clients",
+    "apply_pre_burst_config",
     "assert_agent_versions_known",
     "build_burst_host_spec",
     "check_somaxconn_preflight",
@@ -1775,6 +1959,7 @@ __all__ = [
     "nfs_service_port",
     "nodes_with_role",
     "online_hostnames",
+    "open_firewall_port",
     "osd_up_count",
     "pool_size",
     "print_burst_report",

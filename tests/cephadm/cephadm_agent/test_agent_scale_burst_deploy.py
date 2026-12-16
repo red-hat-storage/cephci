@@ -19,6 +19,7 @@ from typing import Any, Dict, Optional
 from cephadm_agent.helpers import log
 from cephadm_agent.utils.scale_burst_ops import (
     TimingRecord,
+    apply_pre_burst_config,
     assert_agent_versions_known,
     build_burst_host_spec,
     check_somaxconn_preflight,
@@ -100,6 +101,16 @@ def execute_tc_b1(ceph_cluster, installer, scale, timings, monitor, orch, agent_
             "to ceph orch — set expected_hosts to the ceph-host count "
             "being deployed in this case)".format(expected_hosts, len(initial_nodes))
         )
+
+    # ---- 0. pre-burst cluster config ------------------------------------
+    # Must land BEFORE the fleet comes up:
+    #   mon_config_key_max_entry_size 256 KiB — the host-inventory blob for
+    #     a 543-host fleet exceeds the mon's 64 KiB default, the write is
+    #     rejected with EFBIG and the excess hosts are never persisted
+    #     (stray-daemon fallback after the next mgr restart)
+    #   mgr file logging — journald-captured stderr is rate-limited at
+    #     fleet scale; /var/log/ceph/<fsid>/mgr-*.log keeps the evidence
+    pre_burst_cfg = apply_pre_burst_config(installer, scale)
 
     # ---- 1. single-burst host add -------------------------------------
     present = online_hostnames(installer)
@@ -299,6 +310,7 @@ def execute_tc_b1(ceph_cluster, installer, scale, timings, monitor, orch, agent_
         "osds": osds,
         "mons": len(quorum),
         "agent_versions": version_summary,
+        "pre_burst_config": pre_burst_cfg,
         "burst_host_apply_sec": burst_rec.seconds,
         "mon_deploy_sec": mon_rec.seconds,
         "mgr_deploy_sec": mgr_rec.seconds,

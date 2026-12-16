@@ -47,13 +47,32 @@ MDS/NFS deployments, and per-zone haproxy fronts the RGW daemons):
   with ONE `ceph orch apply -i` host spec (single burst, labels derived from
   conf roles + zone), then mon/mgr (one pair per zone), OSD drivegroup
   (`label: osd`, all devices) and the monitoring stack. Waits/times
-  host-add→online, →agents running, →OSDs up.
+  host-add→online, →agents running, →OSDs up. **Pre-burst config**
+  (`apply_pre_burst_config`, runs before the host add, knobs
+  `mon_config_key_max_entry_size` default 262144 / `mgr_log_to_file`
+  default true): the cephadm host-inventory blob for a 543-host fleet
+  exceeds the mon's 64 KiB `mon_config_key_max_entry_size` default — the
+  mon rejects the write with EFBIG and the excess hosts are never
+  persisted, so the next mgr restart flags their daemons stray (run-591:
+  77 hosts); and the mgr is switched to file logging
+  (`log_to_file true`, `log_to_stderr/log_to_journald false` →
+  /var/log/ceph/<fsid>/mgr-*.log) because journald rate-limits the
+  fleet-scale stderr stream. Both go through the central config store, so
+  the per-zone mons/mgrs deployed later inherit them; both are
+  best-effort on older baselines.
 - **TC-B2** `test_agent_scale_burst_services.py` — CephFS + 36 MDS with
   `max_mds 18` + `allow_standby_replay` so half the daemons are `up:active`
   and half `up:standby-replay`; RGW behind an explicit realm/zone whose
   default placement writes bucket data into an **EC k=2 m=2 pool with
   `fast_read` (fastEC 2+2)**; 5 NFS clusters, each single daemon pinned to
   one zone (round-robin zone-1/2/3), each exporting its own subvolume.
+  The per-zone haproxy deploy (`deploy_haproxy`) **opens the rgw port in
+  firewalld** on the balancer VMs (`open_firewall_port` — those VMs are
+  never added to ceph orch, so nothing else manages their firewall; the
+  stock RHEL image allows only ssh) and the serving gate probes the
+  balancer's external address **from a client in the same zone** — the
+  old in-place 127.0.0.1 probe passed while firewalld blocked every
+  client, and TC-B3 died on EndpointConnectionError (run-591).
 - **TC-B3** `test_agent_scale_burst_fill.py` — clients split half RGW / half
   NFS per zone (deterministic allocation from the conf). Fill via S3 PUTs
   (fastEC pool) and NFS file writes until `ceph df` shows ~20% raw used
@@ -95,6 +114,13 @@ MDS/NFS deployments, and per-zone haproxy fronts the RGW daemons):
   (`agent_stats_max_bad_metadata` / `agent_stats_max_handler_errors`,
   0 = report only) run in the shared harness; builds without the CLI are
   tolerated (`available: false` in the artifacts).
+  **agent-stats re-measure:** the harness (`run_burst_case`) runs
+  `ceph cephadm agent-stats reset` at the start of every case
+  (`AgentStatsSampler.reset`), so each case's first→last deltas measure
+  that case alone instead of cumulative-since-mgr-start counters.
+  Builds without the reset subcommand keep the cumulative window
+  (warned once, sampling continues).
+
   **Deadline-aware soak:** the job wrapper SIGINTs run.py at a wall-clock
   budget (test9: ~2h15m — the interrupt landed 43:55 into the 60-min soak
   and TC-B4 lost its entire final phase). `clamp_soak_duration`
