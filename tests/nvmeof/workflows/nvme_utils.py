@@ -827,12 +827,15 @@ def validate_io(orch, namespaces, negative=False):
 
 
 def fetch_lb_groups(gateways, nodes):
-    """Fetch Load balancing group ids for given nodes."""
+    """Fetch Load balancing group ids for given nodes.
+
+    Key by Ceph node hostname. ``gateway info`` can return the first GW for
+    every CLI object, collapsing the map and breaking suite ``lb_group`` lookups.
+    """
     lb_group_ids = {}
     for node in nodes:
         nvmegwcli = check_gateway(gateways, node)
-        hostname = nvmegwcli.fetch_gateway_hostname()
-        lb_group_ids.update({hostname: nvmegwcli.ana_group_id})
+        lb_group_ids[nvmegwcli.node.hostname] = nvmegwcli.ana_group_id
     return lb_group_ids
 
 
