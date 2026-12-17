@@ -8,13 +8,19 @@ from cephadm_agent.helpers import (
     DEFAULT_AGENT_DOWN_TIMEOUT,
     DEFAULT_AGENT_REFRESH,
     agent_service_name,
+    agent_supports_adaptive_pacing,
     get_agent_daemons,
+    get_agent_down_timeout,
+    get_agent_effective_pacing,
+    get_agent_option,
     get_fsid,
     get_node_for_host,
     get_orch_ps,
     log,
     setup_run,
     shell,
+    wait_for_agent_config_value,
+    wait_for_agent_json_value,
     wait_for_agent_running,
     wait_for_health_warning,
 )
@@ -353,6 +359,17 @@ def run_port_conflict_test(ceph_cluster, installer):
     log.info("PASS: Agent handled port conflict by using next available port")
 
 
+def _agent_report_count(target_node, service_name, window_seconds):
+    """Count agent reports in the recent journal window."""
+    out, _ = target_node.exec_command(
+        sudo=True,
+        cmd=f"journalctl -u {service_name} --since '{window_seconds} seconds ago' "
+        f"--no-pager 2>/dev/null | grep -c 'Successfully processed' || true",
+        check_ec=False,
+    )
+    return int((out.strip().splitlines() or ["0"])[-1])
+
+
 def run_refresh_rate_test(ceph_cluster, installer):
     log.info("=== TEST: Refresh rate configuration change ===")
 
@@ -365,67 +382,182 @@ def run_refresh_rate_test(ceph_cluster, installer):
     fsid = get_fsid(installer)
     service_name = agent_service_name(fsid, hostname)
 
-    current_rate, _ = shell(
-        installer, "ceph config get mgr mgr/cephadm/agent_refresh_rate"
+    original_rate = get_agent_option(installer, "agent_refresh_rate")
+    original_pacing = get_agent_effective_pacing(installer)
+    log.info(
+        f"Current refresh rate option: {original_rate}; effective pacing: "
+        f"R={original_pacing['refresh']}s J={original_pacing['jitter']}s "
+        f"I={original_pacing['startup_delay']}s M={original_pacing['concurrency']}"
     )
-    original_rate = current_rate.strip()
-    log.info(f"Current refresh rate: {original_rate}")
+
+    # PR #64435: -1 means auto, explicit values below 20 s are raised to 20 s,
+    # and the effective rate is returned in show-config/agent-stats.  Legacy
+    # builds (e.g. IBM Ceph 9.2) use a fixed, un-clamped refresh rate.
+    adaptive = original_pacing.get("adaptive", False)
+    REPORT_WINDOW = 180
+    if adaptive:
+        FAST_RATE = 20
+        SLOW_RATE = 60
+        CLAMPED_RATE = 10
+    else:
+        # Legacy code accepts a 10 s refresh and has no jitter.
+        FAST_RATE = 10
+        SLOW_RATE = 60
+        CLAMPED_RATE = None
+
+    if (
+        adaptive
+        and str(original_rate).strip() == "-1"
+        and original_pacing["host_count"]
+    ):
+        expected_auto_rate = max(
+            DEFAULT_AGENT_REFRESH,
+            (original_pacing["host_count"] * 2) // original_pacing["concurrency"],
+        )
+        assert original_pacing["refresh"] == expected_auto_rate, (
+            "Auto refresh rate does not match the host-count formula: "
+            f"N={original_pacing['host_count']} M={original_pacing['concurrency']} "
+            f"R={original_pacing['refresh']}s expected={expected_auto_rate}s"
+        )
+        assert original_pacing["jitter"] >= 2
+        assert original_pacing["startup_delay"] >= 10
+        assert original_pacing["concurrency"] >= 2
+        log.info(
+            f"PASS: auto pacing for {original_pacing['host_count']} hosts is "
+            f"R={original_pacing['refresh']}s J={original_pacing['jitter']}s "
+            f"I={original_pacing['startup_delay']}s M={original_pacing['concurrency']}"
+        )
 
     try:
-        NEW_RATE = 10
-        log.info(f"Setting refresh rate to {NEW_RATE}s")
-        shell(
-            installer,
-            f"ceph config set mgr mgr/cephadm/agent_refresh_rate {NEW_RATE}",
-        )
-        time.sleep(NEW_RATE * 3)
+        if adaptive:
+            log.info(
+                f"Setting refresh rate to {CLAMPED_RATE}s; it must be raised to "
+                f"{FAST_RATE}s"
+            )
+            shell(
+                installer,
+                f"ceph config set mgr mgr/cephadm/agent_refresh_rate {CLAMPED_RATE}",
+            )
+            assert wait_for_agent_config_value(
+                installer, "agent_refresh_rate", FAST_RATE, timeout=180
+            ), f"Effective refresh rate was not clamped to {FAST_RATE}s"
+            assert wait_for_agent_json_value(
+                ceph_cluster,
+                installer,
+                hostname,
+                "refresh_period",
+                FAST_RATE,
+                timeout=180,
+            ), f"Agent did not adopt the clamped {FAST_RATE}s period"
+            log.info(f"PASS: {CLAMPED_RATE}s was clamped to {FAST_RATE}s")
+        else:
+            log.info(
+                f"Legacy pacing detected; setting refresh rate to {FAST_RATE}s "
+                "without the 20s clamp"
+            )
+            shell(
+                installer,
+                f"ceph config set mgr mgr/cephadm/agent_refresh_rate {FAST_RATE}",
+            )
+            assert wait_for_agent_config_value(
+                installer, "agent_refresh_rate", FAST_RATE, timeout=180
+            ), f"Legacy refresh rate did not change to {FAST_RATE}s"
+            assert wait_for_agent_json_value(
+                ceph_cluster,
+                installer,
+                hostname,
+                "refresh_period",
+                FAST_RATE,
+                timeout=180,
+            ), f"Agent did not adopt the legacy {FAST_RATE}s period"
 
-        log.info("Measuring post frequency at 10s rate")
-        journal_out, _ = target_node.exec_command(
-            sudo=True,
-            cmd=f"journalctl -u {service_name} --since '30 seconds ago' "
-            f"--no-pager 2>/dev/null | grep -c 'Successfully processed' || true",
-            check_ec=False,
-        )
-        posts_10s = int((journal_out.strip().splitlines() or ["0"])[-1])
-        log.info(f"Posts in 30s window at rate {NEW_RATE}s: {posts_10s}")
-        assert (
-            posts_10s >= 2
-        ), f"Expected at least 2 posts in 30s with {NEW_RATE}s rate, got {posts_10s}"
-
-        SLOW_RATE = 60
         log.info(f"Setting refresh rate to {SLOW_RATE}s")
         shell(
             installer,
             f"ceph config set mgr mgr/cephadm/agent_refresh_rate {SLOW_RATE}",
         )
-        time.sleep(SLOW_RATE + 10)
+        assert wait_for_agent_config_value(
+            installer, "agent_refresh_rate", SLOW_RATE, timeout=180
+        ), f"Effective refresh rate did not change to {SLOW_RATE}s"
+        assert wait_for_agent_json_value(
+            ceph_cluster,
+            installer,
+            hostname,
+            "refresh_period",
+            SLOW_RATE,
+            timeout=180,
+        ), f"Agent did not adopt the {SLOW_RATE}s period"
 
-        log.info("Measuring post frequency at 60s rate")
-        journal_out2, _ = target_node.exec_command(
-            sudo=True,
-            cmd=f"journalctl -u {service_name} --since '60 seconds ago' "
-            f"--no-pager 2>/dev/null | grep -c 'Successfully processed' || true",
-            check_ec=False,
+        # Measure a full window at the new rate.  Counting immediately would
+        # include reports from the previous rate and give a false pass.
+        log.info(f"Waiting {REPORT_WINDOW}s at {SLOW_RATE}s before counting")
+        time.sleep(REPORT_WINDOW)
+        posts_slow = _agent_report_count(target_node, service_name, REPORT_WINDOW)
+        log.info(f"Posts in {REPORT_WINDOW}s at {SLOW_RATE}s: {posts_slow}")
+
+        log.info(f"Setting refresh rate to {FAST_RATE}s")
+        shell(
+            installer,
+            f"ceph config set mgr mgr/cephadm/agent_refresh_rate {FAST_RATE}",
         )
-        posts_60s = int((journal_out2.strip().splitlines() or ["0"])[-1])
-        log.info(f"Posts in 60s window at rate {SLOW_RATE}s: {posts_60s}")
-        assert (
-            posts_60s <= 3
-        ), f"Expected <=3 posts in 60s with {SLOW_RATE}s rate, got {posts_60s}"
+        assert wait_for_agent_config_value(
+            installer, "agent_refresh_rate", FAST_RATE, timeout=180
+        ), f"Effective refresh rate did not change to {FAST_RATE}s"
+        assert wait_for_agent_json_value(
+            ceph_cluster,
+            installer,
+            hostname,
+            "refresh_period",
+            FAST_RATE,
+            timeout=180,
+        ), f"Agent did not adopt the {FAST_RATE}s period"
 
+        log.info(f"Waiting {REPORT_WINDOW}s at {FAST_RATE}s before counting")
+        time.sleep(REPORT_WINDOW)
+        posts_fast = _agent_report_count(target_node, service_name, REPORT_WINDOW)
+        log.info(f"Posts in {REPORT_WINDOW}s at {FAST_RATE}s: {posts_fast}")
+
+        assert posts_slow >= 1, (
+            f"No reports observed at {SLOW_RATE}s in 180s; agent may not be "
+            "reporting at all"
+        )
+        assert (
+            posts_fast >= 3
+        ), f"Expected at least 3 reports in 180s at {FAST_RATE}s, got {posts_fast}"
+        assert posts_fast > posts_slow, (
+            f"Report count did not increase with the faster rate: "
+            f"{posts_fast} posts at {FAST_RATE}s vs {posts_slow} at {SLOW_RATE}s"
+        )
         log.info(
-            f"Rate comparison: {posts_10s} posts/30s at 10s vs "
-            f"{posts_60s} posts/60s at 60s — confirms rate change effective"
+            f"Rate comparison: {posts_fast} posts/180s at {FAST_RATE}s vs "
+            f"{posts_slow} posts/180s at {SLOW_RATE}s — rate change effective"
         )
 
     finally:
-        log.info(f"Restoring refresh rate to {original_rate}")
+        restore_rate = original_rate
+        if restore_rate is None:
+            restore_rate = "-1" if adaptive else "20"
+        log.info(f"Restoring refresh rate to {restore_rate}")
         shell(
             installer,
-            f"ceph config set mgr mgr/cephadm/agent_refresh_rate {original_rate}",
+            f"ceph config set mgr mgr/cephadm/agent_refresh_rate {restore_rate}",
         )
-        time.sleep(int(original_rate) * 2)
+        # -1 is auto: wait for the effective value rather than sleeping a
+        # negative number of seconds.
+        assert wait_for_agent_config_value(
+            installer,
+            "agent_refresh_rate",
+            original_pacing["refresh"],
+            timeout=180,
+        ), "Effective refresh rate did not return to its original value"
+        wait_for_agent_json_value(
+            ceph_cluster,
+            installer,
+            hostname,
+            "refresh_period",
+            original_pacing["refresh"],
+            timeout=180,
+        )
 
     log.info("PASS: Refresh rate configuration changes take effect")
 
@@ -442,11 +574,12 @@ def run_down_multiplier_test(ceph_cluster, installer):
     fsid = get_fsid(installer)
     service_name = agent_service_name(fsid, hostname)
 
-    current_mult, _ = shell(
-        installer, "ceph config get mgr mgr/cephadm/agent_down_multiplier"
+    original_mult = get_agent_option(installer, "agent_down_multiplier")
+    pacing = get_agent_effective_pacing(installer)
+    log.info(
+        f"Current down multiplier: {original_mult}; effective pacing: "
+        f"R={pacing['refresh']}s J={pacing['jitter']}s"
     )
-    original_mult = current_mult.strip()
-    log.info(f"Current down multiplier: {original_mult}")
 
     try:
         AGGRESSIVE_MULT = 2.0
@@ -455,16 +588,25 @@ def run_down_multiplier_test(ceph_cluster, installer):
             installer,
             f"ceph config set mgr mgr/cephadm/agent_down_multiplier {AGGRESSIVE_MULT}",
         )
-        time.sleep(5)
+        assert wait_for_agent_config_value(
+            installer, "agent_down_multiplier", AGGRESSIVE_MULT, timeout=120
+        ), f"Down multiplier did not change to {AGGRESSIVE_MULT}"
 
         log.info(f"Stopping agent on {hostname}")
         target_node.exec_command(sudo=True, cmd=f"systemctl stop {service_name}")
 
-        expected_down_time = DEFAULT_AGENT_REFRESH * AGGRESSIVE_MULT
-        log.info(
-            f"Expected AGENT_DOWN within ~{expected_down_time}s "
-            f"(refresh={DEFAULT_AGENT_REFRESH} x multiplier={AGGRESSIVE_MULT})"
-        )
+        expected_down_time = get_agent_down_timeout(installer)
+        if pacing.get("adaptive", False):
+            formula = (
+                f"max(multiplier={AGGRESSIVE_MULT}, 1.5) × "
+                f"(R={pacing['refresh']}s + J={pacing['jitter']}s)"
+            )
+        else:
+            formula = (
+                f"multiplier={AGGRESSIVE_MULT} × refresh={pacing['refresh']}s "
+                "(legacy, no jitter)"
+            )
+        log.info(f"Expected AGENT_DOWN within ~{expected_down_time}s ({formula})")
 
         detected = wait_for_health_warning(
             installer,
@@ -484,10 +626,11 @@ def run_down_multiplier_test(ceph_cluster, installer):
         target_node.exec_command(
             sudo=True, cmd=f"systemctl start {service_name}", check_ec=False
         )
-        shell(
-            installer,
-            f"ceph config set mgr mgr/cephadm/agent_down_multiplier {original_mult}",
-        )
+        if original_mult is not None:
+            shell(
+                installer,
+                f"ceph config set mgr mgr/cephadm/agent_down_multiplier {original_mult}",
+            )
         wait_for_health_warning(
             installer,
             AGENT_HEALTH_WARNING,
@@ -500,79 +643,133 @@ def run_down_multiplier_test(ceph_cluster, installer):
     log.info("PASS: Down multiplier configuration affects detection timing")
 
 
+def _wait_for_mgr_active_change(installer, old_active, timeout=180, interval=5):
+    """Wait for the active mgr to change and return the new name (or None)."""
+    end = time.time() + timeout
+    while time.time() < end:
+        try:
+            mgr_stat, _ = shell(installer, "ceph mgr stat -f json")
+            active = json.loads(mgr_stat).get("active_name")
+        except Exception:
+            active = None
+        if active and active != old_active:
+            return active
+        time.sleep(interval)
+    return None
+
+
 def run_config_persistence_test(ceph_cluster, installer):
     log.info("=== TEST: Config persistence across MGR restart ===")
 
-    TEST_RATE = 30
-    TEST_PORT = 6000
-    TEST_MULT = 4.0
+    # Include the pacing options introduced by PR #64435 when the mgr exposes
+    # them.  Legacy builds (e.g. IBM Ceph 9.2) only have the original three
+    # options.  Changing any of these reconfigures the agents; -1 is auto.
+    adaptive = agent_supports_adaptive_pacing(installer)
+    TEST_VALUES = {
+        "agent_refresh_rate": "30",
+        "agent_starting_port": "6000",
+        "agent_down_multiplier": "4.0",
+    }
+    if adaptive:
+        TEST_VALUES.update(
+            {
+                "agent_jitter_seconds": "12",
+                "agent_initial_startup_delay_max": "15",
+                "agent_avg_concurrency": "4",
+            }
+        )
+    originals = {option: get_agent_option(installer, option) for option in TEST_VALUES}
+    log.info(f"Original agent options: {originals}")
 
-    log.info("Setting custom agent configurations")
-    shell(
-        installer,
-        f"ceph config set mgr mgr/cephadm/agent_refresh_rate {TEST_RATE}",
-    )
-    shell(
-        installer,
-        f"ceph config set mgr mgr/cephadm/agent_starting_port {TEST_PORT}",
-    )
-    shell(
-        installer,
-        f"ceph config set mgr mgr/cephadm/agent_down_multiplier {TEST_MULT}",
-    )
-    time.sleep(5)
+    agents = get_agent_daemons(installer)
+    assert agents, "No agent daemons found"
+    hostname = agents[0]["hostname"]
 
-    rate_before, _ = shell(
-        installer, "ceph config get mgr mgr/cephadm/agent_refresh_rate"
-    )
-    port_before, _ = shell(
-        installer, "ceph config get mgr mgr/cephadm/agent_starting_port"
-    )
-    mult_before, _ = shell(
-        installer, "ceph config get mgr mgr/cephadm/agent_down_multiplier"
-    )
-    log.info(
-        f"Before restart: rate={rate_before.strip()}, "
-        f"port={port_before.strip()}, mult={mult_before.strip()}"
-    )
-
+    active_options = []
     try:
-        log.info("Restarting active MGR daemon")
+        log.info("Setting custom agent configurations")
+        for option, value in TEST_VALUES.items():
+            if originals[option] is None:
+                log.warning(f"Option {option} is not available; skipping")
+                continue
+            shell(
+                installer,
+                f"ceph config set mgr mgr/cephadm/{option} {value}",
+            )
+            active_options.append(option)
+
+        assert wait_for_agent_config_value(
+            installer,
+            "agent_refresh_rate",
+            TEST_VALUES["agent_refresh_rate"],
+            timeout=180,
+        ), "Effective refresh rate did not change to the configured value"
+        for option in (
+            "agent_jitter_seconds",
+            "agent_initial_startup_delay_max",
+            "agent_avg_concurrency",
+        ):
+            if option in active_options:
+                assert wait_for_agent_config_value(
+                    installer, option, TEST_VALUES[option], timeout=180
+                ), f"Effective {option} did not change to the configured value"
+
+        for option in active_options:
+            value = get_agent_option(installer, option)
+            log.info(f"Before restart: {option}={value}")
+
+        log.info("Failing active MGR daemon")
         mgr_stat, _ = shell(installer, "ceph mgr stat -f json")
         active_mgr = json.loads(mgr_stat)["active_name"]
         shell(installer, f"ceph mgr fail {active_mgr}")
-        time.sleep(30)
+        new_active = _wait_for_mgr_active_change(installer, active_mgr)
+        assert new_active, f"Active mgr did not change from {active_mgr}"
+        log.info(f"MGR failover: {active_mgr} -> {new_active}")
 
-        rate_after, _ = shell(
-            installer, "ceph config get mgr mgr/cephadm/agent_refresh_rate"
-        )
-        port_after, _ = shell(
-            installer, "ceph config get mgr mgr/cephadm/agent_starting_port"
-        )
-        mult_after, _ = shell(
-            installer, "ceph config get mgr mgr/cephadm/agent_down_multiplier"
-        )
-        log.info(
-            f"After MGR failover: rate={rate_after.strip()}, "
-            f"port={port_after.strip()}, mult={mult_after.strip()}"
-        )
+        for option in active_options:
+            value = get_agent_option(installer, option)
+            expected = TEST_VALUES[option]
+            log.info(f"After MGR failover: {option}={value}")
+            if option == "agent_down_multiplier":
+                assert float(value) == float(
+                    expected
+                ), f"{option} not persisted: expected {expected}, got {value}"
+            else:
+                assert str(value) == str(
+                    expected
+                ), f"{option} not persisted: expected {expected}, got {value}"
 
-        assert rate_after.strip() == str(
-            TEST_RATE
-        ), f"Refresh rate not persisted: expected {TEST_RATE}, got {rate_after.strip()}"
-        assert port_after.strip() == str(
-            TEST_PORT
-        ), f"Starting port not persisted: expected {TEST_PORT}, got {port_after.strip()}"
-        assert (
-            float(mult_after.strip()) == TEST_MULT
-        ), f"Down multiplier not persisted: expected {TEST_MULT}, got {mult_after.strip()}"
+        # The new active mgr must expose the same effective values.
+        assert wait_for_agent_config_value(
+            installer,
+            "agent_refresh_rate",
+            TEST_VALUES["agent_refresh_rate"],
+            timeout=180,
+        ), "Effective refresh rate changed after mgr failover"
 
     finally:
-        log.info("Restoring default configurations")
-        shell(installer, "ceph config set mgr mgr/cephadm/agent_refresh_rate 20")
-        shell(installer, "ceph config set mgr mgr/cephadm/agent_starting_port 4721")
-        shell(installer, "ceph config set mgr mgr/cephadm/agent_down_multiplier 3.0")
-        time.sleep(DEFAULT_AGENT_REFRESH * 2)
+        log.info("Restoring original agent configurations")
+        for option, original in originals.items():
+            if original is not None:
+                shell(
+                    installer,
+                    f"ceph config set mgr mgr/cephadm/{option} {original}",
+                )
+            elif option in active_options:
+                # Restore the known default if the original could not be read.
+                defaults = {
+                    "agent_refresh_rate": "-1" if adaptive else "20",
+                    "agent_starting_port": "4721",
+                    "agent_down_multiplier": "3.0",
+                    "agent_jitter_seconds": "-1",
+                    "agent_initial_startup_delay_max": "-1",
+                    "agent_avg_concurrency": "-1",
+                }
+                shell(
+                    installer,
+                    f"ceph config set mgr mgr/cephadm/{option} {defaults[option]}",
+                )
+        wait_for_agent_running(installer, hostname, timeout=180)
 
     log.info("PASS: All agent configs persisted across MGR failover")
 

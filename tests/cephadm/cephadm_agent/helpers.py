@@ -10,8 +10,32 @@ log = Log(__name__)
 
 AGENT_SERVICE = "agent"
 AGENT_HEALTH_WARNING = "CEPHADM_AGENT_DOWN"
+
+# cephadm agent pacing (PR #64435).
+#
+# agent_refresh_rate defaults to -1 (auto) and explicit values below 20 s are
+# raised to 20 s.  In auto mode the effective period also grows with the host
+# count, so these are floors, not the values a large cluster will use.  The
+# dynamic helpers below read the effective values from the mgr.
 DEFAULT_AGENT_REFRESH = 20
-DEFAULT_AGENT_DOWN_TIMEOUT = DEFAULT_AGENT_REFRESH * 3
+DEFAULT_AGENT_JITTER = 10
+DEFAULT_AGENT_STARTUP_DELAY = 10
+DEFAULT_AGENT_DOWN_MULTIPLIER = 3.0
+DEFAULT_AGENT_REPORT_MAX = DEFAULT_AGENT_REFRESH + DEFAULT_AGENT_JITTER
+DEFAULT_AGENT_DOWN_TIMEOUT = int(
+    DEFAULT_AGENT_DOWN_MULTIPLIER * DEFAULT_AGENT_REPORT_MAX
+)
+
+AGENT_PACING_OPTIONS = (
+    "agent_refresh_rate",
+    "agent_avg_concurrency",
+    "agent_jitter_seconds",
+    "agent_initial_startup_delay_max",
+    "agent_report_timeout",
+    "agent_down_multiplier",
+    "agent_starting_port",
+)
+
 KNOWN_IGNORABLE_WARNINGS = {
     "CEPHADM_APPLY_SPEC_FAIL",
     "TOO_FEW_OSDS",
@@ -22,6 +46,243 @@ KNOWN_IGNORABLE_WARNINGS = {
 def shell(installer, cmd):
     """Run a cephadm shell command and return (stdout, stderr)."""
     return installer.exec_command(sudo=True, cmd=f"cephadm shell -- {cmd}")
+
+
+def get_agent_option(installer, option):
+    """Return a raw mgr/cephadm option value (or None when unavailable)."""
+    try:
+        out, _ = shell(installer, f"ceph config get mgr mgr/cephadm/{option}")
+        lines = [line.strip() for line in (out or "").splitlines() if line.strip()]
+        return lines[-1] if lines else None
+    except Exception:
+        return None
+
+
+def _agent_host_count(installer):
+    try:
+        out, _ = shell(installer, "ceph orch host ls -f json")
+        return len(json.loads(out))
+    except Exception:
+        return 0
+
+
+def _auto_pacing_for_hosts(host_count):
+    """Mirror the PR #64435 auto-pacing formulas for fallback use."""
+    n = max(1, int(host_count or 0))
+    concurrency = max(2, min(20, int(n**0.5 / 2)))
+    refresh = max(DEFAULT_AGENT_REFRESH, (n * 2) // concurrency)
+    jitter = max(2, refresh // 2)
+    startup_delay = max(DEFAULT_AGENT_STARTUP_DELAY, n // concurrency)
+    return {
+        "refresh": refresh,
+        "jitter": jitter,
+        "startup_delay": startup_delay,
+        "concurrency": concurrency,
+    }
+
+
+def get_agent_config(installer):
+    """
+    Return the effective agent pacing values as strings.
+
+    Preferred source is `ceph orch agent show-config` (PR #64435), which
+    reports the computed values the agents are actually using.  Fall back to
+    `ceph cephadm agent-stats -f json`, then to the raw mgr options for older
+    builds.
+    """
+    try:
+        out, _ = shell(installer, "ceph orch agent show-config")
+        cfg = json.loads(out)
+        if isinstance(cfg, dict) and cfg.get("agent_refresh_rate") is not None:
+            return {str(k): str(v) for k, v in cfg.items()}
+    except Exception:
+        pass
+
+    try:
+        out, _ = shell(installer, "ceph cephadm agent-stats -f json")
+        stats = json.loads(out)
+        pacing = stats.get("pacing") or {}
+        if pacing.get("refresh_period_s") is not None:
+            cfg = {
+                "agent_refresh_rate": pacing.get("refresh_period_s"),
+                "agent_avg_concurrency": pacing.get("avg_concurrency"),
+                "agent_jitter_seconds": pacing.get("jitter_seconds"),
+                "agent_initial_startup_delay_max": pacing.get(
+                    "initial_startup_delay_max_s"
+                ),
+            }
+            return {str(k): str(v) for k, v in cfg.items() if v is not None}
+    except Exception:
+        pass
+
+    cfg = {}
+    for option in AGENT_PACING_OPTIONS:
+        value = get_agent_option(installer, option)
+        if value is not None:
+            cfg[option] = value
+    return cfg
+
+
+def _cfg_supports_adaptive_pacing(cfg):
+    """True when the mgr exposes the PR #64435 pacing options."""
+    return all(
+        key in cfg
+        for key in (
+            "agent_jitter_seconds",
+            "agent_initial_startup_delay_max",
+            "agent_avg_concurrency",
+        )
+    )
+
+
+def agent_supports_adaptive_pacing(installer):
+    """Return True for PR #64435 pacing, False for legacy (e.g. 9.2)."""
+    return _cfg_supports_adaptive_pacing(get_agent_config(installer))
+
+
+def get_agent_effective_pacing(installer):
+    """
+    Return effective agent pacing as ints/floats.
+
+    The returned dict always contains refresh, jitter, startup_delay,
+    concurrency, down_multiplier, report_timeout, host_count and adaptive.
+    Values reported by show-config/agent-stats are already effective; when
+    only raw options are available, derive the auto values from the host
+    count.  Legacy builds without the PR #64435 options use a fixed refresh
+    and have no jitter/startup/concurrency model.
+    """
+    cfg = get_agent_config(installer)
+    host_count = _agent_host_count(installer)
+    auto = _auto_pacing_for_hosts(host_count)
+    adaptive = _cfg_supports_adaptive_pacing(cfg)
+
+    def _as_int(value, default=-1):
+        try:
+            return int(float(value))
+        except (TypeError, ValueError):
+            return default
+
+    def _as_float(value, default):
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            return default
+
+    down_multiplier = _as_float(
+        cfg.get("agent_down_multiplier"), DEFAULT_AGENT_DOWN_MULTIPLIER
+    )
+
+    if not adaptive:
+        # Legacy code (e.g. IBM Ceph 9.2): fixed refresh, no jitter or
+        # startup spread, and values below 20 s are accepted as-is.
+        refresh = _as_int(cfg.get("agent_refresh_rate"), DEFAULT_AGENT_REFRESH)
+        if refresh < 0:
+            refresh = DEFAULT_AGENT_REFRESH
+        return {
+            "refresh": refresh,
+            "jitter": 0,
+            "startup_delay": 0,
+            "concurrency": 1,
+            "down_multiplier": down_multiplier,
+            "report_timeout": refresh,
+            "host_count": host_count,
+            "adaptive": False,
+        }
+
+    refresh = _as_int(cfg.get("agent_refresh_rate"), -1)
+    if refresh < 0:
+        refresh = auto["refresh"]
+    else:
+        # PR #64435: explicit values below 20 s are raised to 20 s.
+        refresh = max(DEFAULT_AGENT_REFRESH, refresh)
+
+    jitter = _as_int(cfg.get("agent_jitter_seconds"), -1)
+    if jitter < 0:
+        jitter = auto["jitter"] if refresh == auto["refresh"] else max(2, refresh // 2)
+
+    startup_delay = _as_int(cfg.get("agent_initial_startup_delay_max"), -1)
+    if startup_delay < 0:
+        startup_delay = auto["startup_delay"]
+
+    concurrency = _as_int(cfg.get("agent_avg_concurrency"), -1)
+    if concurrency < 0:
+        concurrency = auto["concurrency"]
+
+    report_timeout = _as_int(cfg.get("agent_report_timeout"), refresh)
+
+    return {
+        "refresh": refresh,
+        "jitter": jitter,
+        "startup_delay": startup_delay,
+        "concurrency": concurrency,
+        "down_multiplier": down_multiplier,
+        "report_timeout": report_timeout,
+        "host_count": host_count,
+        "adaptive": True,
+    }
+
+
+def get_agent_down_timeout(installer):
+    """Return the effective CEPHADM_AGENT_DOWN threshold in seconds."""
+    pacing = get_agent_effective_pacing(installer)
+    multiplier = float(pacing["down_multiplier"])
+    if pacing["adaptive"]:
+        # PR #64435: max(multiplier, 1.5) * (R + J).
+        return int(max(multiplier, 1.5) * (pacing["refresh"] + pacing["jitter"]))
+    # Legacy: multiplier * refresh, no jitter.
+    return int(multiplier * pacing["refresh"])
+
+
+def wait_for_agent_config_value(installer, key, expected, timeout=180, interval=10):
+    """Poll show-config/agent-stats until key matches expected."""
+    end = time.time() + timeout
+    last = None
+    while time.time() < end:
+        cfg = get_agent_config(installer)
+        last = cfg.get(key)
+        try:
+            if last is not None and float(last) == float(expected):
+                return True
+        except (TypeError, ValueError):
+            if str(last) == str(expected):
+                return True
+        time.sleep(interval)
+    log.warning(f"Agent config {key}={last!r}, expected {expected!r}")
+    return False
+
+
+def get_agent_json(ceph_cluster, installer, hostname):
+    """Read and parse the agent.json for a host."""
+    node = get_node_for_host(ceph_cluster, hostname)
+    assert node is not None, f"No node found for host {hostname}"
+    fsid = get_fsid(installer)
+    path = f"/var/lib/ceph/{fsid}/agent.{hostname}/agent.json"
+    out, _ = node.exec_command(sudo=True, cmd=f"cat {path}")
+    return json.loads(out)
+
+
+def wait_for_agent_json_value(
+    ceph_cluster, installer, hostname, key, expected, timeout=180, interval=10
+):
+    """Poll the agent.json on a host until key matches expected."""
+    end = time.time() + timeout
+    last = None
+    while time.time() < end:
+        try:
+            cfg = get_agent_json(ceph_cluster, installer, hostname)
+        except Exception:
+            time.sleep(interval)
+            continue
+        last = cfg.get(key)
+        try:
+            if last is not None and float(last) == float(expected):
+                return True
+        except (TypeError, ValueError):
+            if str(last) == str(expected):
+                return True
+        time.sleep(interval)
+    log.warning(f"agent.json {hostname} {key}={last!r}, expected {expected!r}")
+    return False
 
 
 def get_agent_daemons(installer):
