@@ -1164,7 +1164,11 @@ def run_pool_rotate_key(ceph_cluster, config):
         verify_nfs_ganesha_service(installer, timeout=300)
         for export in exports:
             Ceph(client).nfs.export.create(
-                fs_name=fs_name, nfs_name=nfs_name, nfs_export=export, fs=fs_name
+                fs_name=fs_name,
+                nfs_name=nfs_name,
+                nfs_export=export,
+                fs=fs_name,
+                squash="none",
             )
         sleep(5)
         for export, mount in zip(exports, mounts):
