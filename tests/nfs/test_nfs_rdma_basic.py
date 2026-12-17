@@ -290,7 +290,11 @@ def _create_cluster(
 def _create_export(client, nfs_name, export_path, fs_name="cephfs", fs="cephfs"):
     """Create an NFS export backed by a CephFS subvolume."""
     Ceph(client).nfs.export.create(
-        fs_name=fs_name, nfs_name=nfs_name, nfs_export=export_path, fs=fs
+        fs_name=fs_name,
+        nfs_name=nfs_name,
+        nfs_export=export_path,
+        fs=fs,
+        squash="none",
     )
     sleep(2)
     log.info("Created export %s on cluster %s", export_path, nfs_name)

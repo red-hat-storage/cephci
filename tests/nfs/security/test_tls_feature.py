@@ -403,6 +403,7 @@ def op_tls_export_enforcement(client_node, nfs_node, config, nfs_name):
         nfs_name=nfs_name,
         nfs_export=plain_export,
         fs=fs_name,
+        squash="none",
     )
     wait_until_nfs_export_visible(client_node, nfs_name, plain_export)
 
@@ -429,6 +430,7 @@ def op_tls_export_enforcement(client_node, nfs_node, config, nfs_name):
         nfs_name=nfs_name,
         nfs_export=tls_export,
         fs=fs_name,
+        squash="none",
         xprtsec="tls",
     )
     wait_until_nfs_export_visible(client_node, nfs_name, tls_export)
@@ -994,6 +996,7 @@ def op_tls_negative_invalid_certs(installer, client_node, nfs_node, config, nfs_
         nfs_name=nfs_name,
         nfs_export=export_name,
         fs=fs_name,
+        squash="none",
         xprtsec="tls",
     )
     log.info("[Setup] Step 2/2: Wait until export is visible in ceph nfs export ls")
@@ -1056,6 +1059,7 @@ def _create_nfs_export_for_capture(
         nfs_name=nfs_name,
         nfs_export=export_path,
         fs=fs_name,
+        squash="none",
         **export_kwargs,
     )
     wait_until_nfs_export_visible(client_node, nfs_name, export_path)
