@@ -13,7 +13,7 @@
 #   TC-DEP-003    | port_conflict             | Port conflict handling
 #   TC-DEP-004    | systemd_validation        | Systemd & ephemeral container check
 #   TC-CFG-001    | agent_toggle              | Enable/Disable agent
-#   TC-CFG-002    | refresh_rate              | Refresh rate configuration (10s/60s)
+#   TC-CFG-002    | refresh_rate              | Adaptive (PR #64435) and legacy pacing
 #   TC-CFG-003    | down_multiplier           | Down multiplier detection timing
 #   TC-CFG-004    | config_persistence        | Config persistence across MGR restart
 #   TC-FUNC-001   | host_facts, daemon_status | Metadata collection validation
@@ -197,11 +197,11 @@ tests:
 
   - test:
       name: Agent Refresh Rate Test
-      desc: Verify changing refresh rate affects metadata posting frequency
+      desc: Verify auto pacing/clamp (PR #64435) or legacy 10s vs 60s frequency
       module: cephadm_agent.test_agent_config.py
       config:
         tests: refresh_rate
-      # TC-CFG-002: Refresh Rate Configuration (Including 60s for Scale)
+      # TC-CFG-002: Refresh Rate Configuration (PR #64435 auto pacing/clamp)
 
   - test:
       name: Agent Down Multiplier Test
