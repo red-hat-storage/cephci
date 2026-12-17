@@ -257,42 +257,47 @@ c.shutdown()
 
 def tc_blind_restore_same_cluster(ctx):
     """
-    TC-2.1 adapted to single cluster (copy without key).
+    TC-2.1 / upstream TestFSCryptBackup (ceph#71881): copy without master key.
 
-    Requires Backup client options:
-      client_fscrypt_as=false, client_alternate_name_visible=true
+    Backup mount options (separate remount):
+      client_fscrypt_as=false
+      client_alternate_name_visible=true
 
-    Export locked hashed dentries + ciphertext and copy xattrs:
+    Copy locked tree + xattrs to a *plain* destination (not a second
+    fscrypt-encrypted dir), matching qa/tasks/cephfs/test_fscrypt.py::
+    TestFSCryptBackup:
       ceph.fscrypt.auth, ceph.fscrypt.file, ceph.alternate_name
-    Then unlock target and compare cleartext tree + sha256.
 
-    Work dir uses a long name; discover it by inode after Backup remount.
+    Then restore Normal mode, unlock source (loads key), compare trees.
     """
     client = ctx["mnt_client"]
     src = ctx["src_enc"]
-    tgt = ctx["tgt_enc"]
+    mnt_pt = ctx["mnt_pt"]
     tag = secrets.token_hex(4)
-    staging = f"/tmp/fscrypt_blind_export_{tag}"
     src_tree = f"/tmp/src_tree_{tag}.txt"
     src_sha = f"/tmp/src_sha256_{tag}.txt"
+    # Long top dir so locked readdir shows a hashed dentry; find by inode.
     work_name = f"e2e_{tag}_" + ("W" * 180)
     work = f"{src}/{work_name}"
-    tgt_work = f"{tgt}/{work_name}"
+    # Upstream backup destination is a plain path (no fscrypt encrypt).
+    dst = f"{mnt_pt}/blind_dst_{tag}"
+    dst_work = f"{dst}/{work_name}"
     med = "M" * 100 + ".txt"
     exact255 = "E" * 251 + ".txt"
     longdir = "DIR" * 70
-    export_remote = f"/tmp/blind_export_{tag}.py"
-    import_remote = f"/tmp/blind_import_{tag}.py"
+    copy_remote = f"/tmp/blind_copy_{tag}.py"
 
-    # --- Create unlocked; snapshot cleartext tree/hashes for post-unlock compare ---
+    # --- Create unlocked; snapshot cleartext tree/hashes ---
     alt_utils.set_mode_and_remount(ctx, backup=False)
     if alt_utils.unlock_enc(ctx, src, ctx["src_params"]):
         log.error("unlock src failed before dataset create")
         return 1
-    client.exec_command(sudo=True, cmd=f"rm -rf '{staging}'")
     client.exec_command(
         sudo=True,
-        cmd=f"rm -rf '{work}'; ls -1d '{src}'/e2e_* 2>/dev/null | xargs -r rm -rf",
+        cmd=(
+            f"rm -rf '{work}' '{dst}'; "
+            f"ls -1d '{src}'/e2e_* 2>/dev/null | xargs -r rm -rf"
+        ),
         check_ec=False,
     )
     for cmd in (
@@ -316,9 +321,9 @@ def tc_blind_restore_same_cluster(ctx):
             f"find '{work}' -type f -print0 | xargs -0 sha256sum > {src_sha}"
         ),
     )
-    log.info("created work=%s ino=%s", work, work_ino)
+    log.info("created work=%s ino=%s dst=%s", work, work_ino, dst)
 
-    # --- Backup remount (no keys): fscrypt_as=false, alternate_name_visible=true ---
+    # --- Backup remount; discover locked work by inode; copy_tree ---
     alt_utils.set_mode_and_remount(ctx, backup=True)
     found, find_rc = alt_utils.exec_with_rc(
         client,
@@ -338,116 +343,56 @@ def tc_blind_restore_same_cluster(ctx):
         )
         return 1
 
-    export_script = f"""
-import os, json, shutil, base64
-enc = {src!r}
-root = {export_root!r}
-out = {staging!r}
-XATTRS = {FSCRYPT_XATTRS!r}
-os.system("rm -rf " + out)
-os.makedirs(out + "/data", exist_ok=True)
-print("export_root", root, "isdir", os.path.isdir(root), "ls", os.listdir(root)[:20])
-
-def read_xattrs(path):
-    xattrs = {{}}
-    for name in XATTRS:
+    # Same helper shape as upstream Mount.copy_tree (ceph#71881).
+    copy_script = f"""
+import os, shutil
+src_path = {export_root!r}
+dst_path = {dst!r}
+xattrs = {FSCRYPT_XATTRS!r}
+os.makedirs(dst_path, exist_ok=True)
+n = 0
+for dirpath, dirnames, filenames in os.walk(src_path):
+    rel_path = os.path.relpath(dirpath, src_path)
+    cur_dst = dst_path if rel_path == "." else os.path.join(dst_path, rel_path)
+    os.makedirs(cur_dst, exist_ok=True)
+    for xattr in xattrs:
         try:
-            xattrs[name] = base64.b64encode(os.getxattr(path, name)).decode()
+            os.setxattr(cur_dst, xattr, os.getxattr(dirpath, xattr))
         except OSError:
             pass
-    return xattrs
-
-meta = []
-n = 0
-work_rel = os.path.relpath(root, enc).replace(os.sep, "/")
-meta.append({{"rel": work_rel, "is_dir": True, "xattrs": read_xattrs(root)}})
-for dirpath, dirnames, filenames in os.walk(root):
-    rel = os.path.relpath(dirpath, enc).replace(os.sep, "/")
-    if rel != work_rel:
-        meta.append({{"rel": rel, "is_dir": True, "xattrs": read_xattrs(dirpath)}})
     for fn in filenames:
         sp = os.path.join(dirpath, fn)
-        rel_path = rel + "/" + fn
-        data_file = "data/%04d.bin" % n
+        dp = os.path.join(cur_dst, fn)
+        shutil.copy2(sp, dp)
         n += 1
-        shutil.copyfile(sp, os.path.join(out, data_file))
-        meta.append({{
-            "rel": rel_path,
-            "is_dir": False,
-            "data_file": data_file,
-            "xattrs": read_xattrs(sp),
-        }})
-open(os.path.join(out, "manifest.json"), "w").write(json.dumps(meta, indent=2))
-print("exported", len(meta))
-print("sample", [e["rel"][:80] for e in meta[:5]])
+        for xattr in xattrs:
+            try:
+                os.setxattr(dp, xattr, os.getxattr(sp, xattr))
+            except OSError:
+                pass
+print("copied_files", n)
+print("dst_ls", os.listdir(dst_path)[:10])
 """
     client.exec_command(
-        sudo=True, cmd=f"cat > {export_remote} << 'PYEOF'\n{export_script}\nPYEOF"
+        sudo=True, cmd=f"cat > {copy_remote} << 'PYEOF'\n{copy_script}\nPYEOF"
     )
     out, rc = alt_utils.exec_with_rc(
-        client, f"python3 {export_remote} 2>&1", check_ec=False
+        client, f"python3 {copy_remote} 2>&1", check_ec=False
     )
     log.info(out)
-    if rc != 0 or "exported" not in (out or ""):
-        log.error("Export failed rc=%s out=%s", rc, out)
+    if rc != 0 or "copied_files" not in (out or ""):
+        log.error("Backup copy_tree failed rc=%s out=%s", rc, out)
         return 1
     try:
-        n_export = int(
-            [ln for ln in out.splitlines() if ln.startswith("exported ")][0].split()[1]
+        n_files = int(
+            [ln for ln in out.splitlines() if ln.startswith("copied_files ")][
+                0
+            ].split()[1]
         )
     except (IndexError, ValueError):
-        n_export = 0
-    if n_export < 3:
-        log.error("Export too small (%s entries); locked walk likely failed", n_export)
-        return 1
-
-    # --- Locked Backup import: hashed names + ciphertext + all three xattrs ---
-    import_script = f"""
-import os, json, base64
-tgt_enc = {tgt!r}
-inp = {staging!r}
-XATTRS = {FSCRYPT_XATTRS!r}
-meta = json.load(open(os.path.join(inp, "manifest.json")))
-assert meta, "empty manifest"
-top = meta[0]["rel"].split("/")[0]
-os.system("rm -rf " + os.path.join(tgt_enc, top))
-
-def write_xattrs(path, xattrs):
-    for name in XATTRS:
-        b64 = xattrs.get(name)
-        if not b64:
-            continue
-        try:
-            os.setxattr(path, name, base64.b64decode(b64))
-        except OSError as ex:
-            print("setxattr warn", path, name, ex)
-
-for e in meta:
-    if not e["is_dir"]:
-        continue
-    path = os.path.join(tgt_enc, e["rel"])
-    os.makedirs(path, exist_ok=True)
-    write_xattrs(path, e.get("xattrs") or {{}})
-for e in meta:
-    if e["is_dir"]:
-        continue
-    path = os.path.join(tgt_enc, e["rel"])
-    parent = os.path.dirname(path)
-    if parent:
-        os.makedirs(parent, exist_ok=True)
-    open(path, "wb").write(open(os.path.join(inp, e["data_file"]), "rb").read())
-    write_xattrs(path, e.get("xattrs") or {{}})
-print("imported", len(meta))
-"""
-    client.exec_command(
-        sudo=True, cmd=f"cat > {import_remote} << 'PYEOF'\n{import_script}\nPYEOF"
-    )
-    out, rc = alt_utils.exec_with_rc(
-        client, f"python3 {import_remote} 2>&1", check_ec=False
-    )
-    log.info(out)
-    if rc != 0 or "imported" not in (out or ""):
-        log.error("Import failed rc=%s out=%s", rc, out)
+        n_files = 0
+    if n_files < 1:
+        log.error("Backup copy_tree copied no files")
         return 1
 
     tgt_tree = f"/tmp/tgt_tree_{tag}.txt"
@@ -457,43 +402,45 @@ print("imported", len(meta))
     src_h = f"/tmp/src_h_{tag}.txt"
     tgt_h = f"/tmp/tgt_h_{tag}.txt"
 
-    # --- Unlock target; ciphertext + xattrs should decrypt to cleartext ---
+    # --- Normal remount; unlock source (loads key for copied fscrypt.auth) ---
     alt_utils.set_mode_and_remount(ctx, backup=False)
-    # Imported fscrypt.auth comes from src; try src protector first, then tgt.
-    unlocked = False
-    probe = f"{tgt_work}/nest/{longdir}/sub/x.bin"
-    for label, params in (
-        ("src_params", ctx["src_params"]),
-        ("tgt_params", ctx["tgt_params"]),
-    ):
-        if alt_utils.unlock_enc(ctx, tgt, params):
-            log.warning("unlock via %s failed", label)
-            continue
-        _, probe_rc = alt_utils.exec_with_rc(
-            client, f"test -f '{probe}'", check_ec=False
-        )
-        if probe_rc == 0:
-            log.info("unlock via %s succeeded", label)
-            unlocked = True
-            break
-        log.warning("unlock via %s returned 0 but cleartext probe missing", label)
-    if not unlocked:
-        ls_out, _ = client.exec_command(
-            sudo=True, cmd=f"find '{tgt}' 2>/dev/null | head -50", check_ec=False
-        )
-        log.error(
-            "tgt cleartext tree missing after unlock; find=\n%s",
-            ls_out,
-        )
+    if alt_utils.unlock_enc(ctx, src, ctx["src_params"]):
+        log.error("unlock src failed after backup copy")
         return 1
+    # Upstream copies relative to export_root, so dst root *is* the work tree.
+    # With key loaded (unlock src), copied fscrypt.auth should decrypt names/data.
+    probe = f"{dst}/nest/{longdir}/sub/x.bin"
+    _, probe_rc = alt_utils.exec_with_rc(client, f"test -f '{probe}'", check_ec=False)
+    if probe_rc != 0:
+        # Fallback: work_name may appear if alternate_name restored a top dir.
+        alt_probe = f"{dst_work}/nest/{longdir}/sub/x.bin"
+        _, alt_rc = alt_utils.exec_with_rc(
+            client, f"test -f '{alt_probe}'", check_ec=False
+        )
+        if alt_rc == 0:
+            probe = alt_probe
+            compare_root = dst_work
+        else:
+            ls_out, _ = client.exec_command(
+                sudo=True, cmd=f"find '{dst}' 2>/dev/null | head -50", check_ec=False
+            )
+            log.error(
+                "dst cleartext missing after unlock; probes %s / %s; find=\n%s",
+                probe,
+                alt_probe,
+                ls_out,
+            )
+            return 1
+    else:
+        compare_root = dst
 
     out, rc = alt_utils.exec_with_rc(
         client,
         (
-            f"find '{tgt_work}' | sort > {tgt_tree}; "
-            f"find '{tgt_work}' -type f -print0 | xargs -0 sha256sum > {tgt_sha}; "
+            f"find '{compare_root}' | sort > {tgt_tree}; "
+            f"find '{compare_root}' -type f -print0 | xargs -0 sha256sum > {tgt_sha}; "
             f"sed 's|.*/{work_name}||' {src_tree} | sort > {src_rel}; "
-            f"sed 's|.*/{work_name}||' {tgt_tree} | sort > {tgt_rel}"
+            f"sed 's|^{compare_root}||' {tgt_tree} | sort > {tgt_rel}"
         ),
         check_ec=False,
     )
