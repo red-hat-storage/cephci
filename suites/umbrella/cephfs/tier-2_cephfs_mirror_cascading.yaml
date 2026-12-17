@@ -1,0 +1,250 @@
+#===============================================================================================
+# Tier-level: 2
+# Test-Suite: tier-2_cephfs_mirror_cascading.yaml
+# Test-Case: Module 3 — Cascading Topologies Site A → Site B → Site C (IBMCEPH-19218 / TC-CS-001)
+#
+# Cluster Configuration:
+#    conf/umbrella/cephfs/tier-2_cephfs_mirror_cascading.yaml
+#    No of Clusters : 3
+#    Site A (ceph1): origin — mirror daemon + client
+#    Site B (ceph2): dual-role intermediate — mirror daemon + client
+#    Site C (ceph3): sink — client only
+#===============================================================================================
+tests:
+  - test:
+      name: setup install pre-requisistes
+      desc: Setup phase to deploy the required pre-requisites for running the tests.
+      module: install_prereq.py
+      abort-on-fail: true
+
+  - test:
+      abort-on-fail: true
+      clusters:
+        ceph1:
+          config:
+            verify_cluster_health: true
+            steps:
+              - config:
+                  command: bootstrap
+                  service: cephadm
+                  args:
+                    registry-url: registry.redhat.io
+                    mon-ip: node1
+                    orphan-initial-daemons: true
+                    skip-monitoring-stack: true
+              - config:
+                  command: add_hosts
+                  service: host
+                  args:
+                    attach_ip_address: true
+                    labels: apply-all-labels
+              - config:
+                  command: apply
+                  service: mgr
+                  args:
+                    placement:
+                      label: mgr
+              - config:
+                  command: apply
+                  service: mon
+                  args:
+                    placement:
+                      label: mon
+              - config:
+                  command: apply
+                  service: osd
+                  args:
+                    all-available-devices: true
+              - config:
+                  command: shell
+                  args:
+                    - "ceph fs volume create cephfs"
+              - config:
+                  command: apply
+                  service: mds
+                  base_cmd_args:
+                    verbose: true
+                  pos_args:
+                    - cephfs
+                  args:
+                    placement:
+                      nodes:
+                        - node4
+                        - node5
+              - config:
+                  command: apply
+                  service: cephfs-mirror
+                  args:
+                    placement:
+                      nodes:
+                        - node6
+        ceph2:
+          config:
+            verify_cluster_health: true
+            steps:
+              - config:
+                  command: bootstrap
+                  service: cephadm
+                  args:
+                    registry-url: registry.redhat.io
+                    mon-ip: node1
+                    orphan-initial-daemons: true
+                    skip-monitoring-stack: true
+              - config:
+                  command: add_hosts
+                  service: host
+                  args:
+                    attach_ip_address: true
+                    labels: apply-all-labels
+              - config:
+                  command: apply
+                  service: mgr
+                  args:
+                    placement:
+                      label: mgr
+              - config:
+                  command: apply
+                  service: mon
+                  args:
+                    placement:
+                      label: mon
+              - config:
+                  command: apply
+                  service: osd
+                  args:
+                    all-available-devices: true
+              - config:
+                  command: shell
+                  args:
+                    - "ceph fs volume create cephfs"
+              - config:
+                  command: apply
+                  service: mds
+                  base_cmd_args:
+                    verbose: true
+                  pos_args:
+                    - cephfs
+                  args:
+                    placement:
+                      nodes:
+                        - node4
+                        - node5
+              - config:
+                  command: apply
+                  service: cephfs-mirror
+                  args:
+                    placement:
+                      nodes:
+                        - node6
+        ceph3:
+          config:
+            verify_cluster_health: true
+            steps:
+              - config:
+                  command: bootstrap
+                  service: cephadm
+                  args:
+                    registry-url: registry.redhat.io
+                    mon-ip: node1
+                    orphan-initial-daemons: true
+                    skip-monitoring-stack: true
+              - config:
+                  command: add_hosts
+                  service: host
+                  args:
+                    attach_ip_address: true
+                    labels: apply-all-labels
+              - config:
+                  command: apply
+                  service: mgr
+                  args:
+                    placement:
+                      label: mgr
+              - config:
+                  command: apply
+                  service: mon
+                  args:
+                    placement:
+                      label: mon
+              - config:
+                  command: apply
+                  service: osd
+                  args:
+                    all-available-devices: true
+              - config:
+                  command: shell
+                  args:
+                    - "ceph fs volume create cephfs"
+              - config:
+                  command: apply
+                  service: mds
+                  base_cmd_args:
+                    verbose: true
+                  pos_args:
+                    - cephfs
+                  args:
+                    placement:
+                      nodes:
+                        - node4
+                        - node5
+      desc: Deploy cascading CephFS mirror clusters (A, B, C) using cephadm
+      destroy-cluster: false
+      module: test_cephadm.py
+      name: deploy cephfs-mirror cascading clusters
+
+  - test:
+      abort-on-fail: true
+      clusters:
+        ceph1:
+          config:
+            command: add
+            copy_admin_keyring: true
+            id: client.1
+            install_packages:
+              - ceph-common
+              - ceph-fuse
+            node: node7
+        ceph2:
+          config:
+            command: add
+            copy_admin_keyring: true
+            id: client.1
+            install_packages:
+              - ceph-common
+              - ceph-fuse
+            node: node7
+        ceph3:
+          config:
+            command: add
+            copy_admin_keyring: true
+            id: client.1
+            install_packages:
+              - ceph-common
+              - ceph-fuse
+            node: node6
+      desc: Configure CephFS clients on Site A, B, and C
+      destroy-cluster: false
+      module: test_client.py
+      name: configure clients
+
+  - test:
+      abort-on-fail: false
+      desc: >
+        TC-CS-001 — 3-hop cascading pipeline: basic sync, rapid snaps,
+        downstream disconnect catch-up, dual-role restart (idle + mid-sync),
+        optional failover via peer_remove
+      module: cephfs_mirroring.test_cephfs_mirror_cascading_setup.py
+      name: Validate CephFS mirroring cascading A to B to C setup
+      polarion-id: ""
+      config:
+        rapid_snap_interval: 20
+        rapid_snap_count: 5
+        phase_c_snap_count: 3
+        # Phase D: D.1 idle restart sanity; D.2 lets A→B complete, then
+        # restarts Site B once B→C shows state=syncing / current_syncing_snap.
+        # Mid-sync workload is fixed at 10 GiB (do not shrink) so B→C takes time.
+        # Phase E peer_remove A→B is DESTRUCTIVE / topology-changing.
+        # Keep false for default runs. If enabled, teardown recreates A→B
+        # (phase_e_teardown_mode=recreate_peer) or requires cluster redeploy.
+        enable_phase_e_failover: false
+        phase_e_teardown_mode: recreate_peer
