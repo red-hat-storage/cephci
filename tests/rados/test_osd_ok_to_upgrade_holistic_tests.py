@@ -72,7 +72,8 @@ def run(ceph_cluster, **kw):
       ceph orch upgrade resume.
     """
     config = kw["config"]
-    log.info(f"config: {config}")
+    # Lazy args so SensitiveLogFilter can mask osp_cred / secrets by key.
+    log.info("config: %s", config)
     cephadm = CephAdmin(cluster=ceph_cluster, **config)
     rados_obj = RadosOrchestrator(node=cephadm)
     scenarios = config.get("scenarios", [])

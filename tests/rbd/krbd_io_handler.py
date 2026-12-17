@@ -44,7 +44,12 @@ def krbd_io_handler(**kw):
     else:
         rbd = Rbd(**kw)
     config = kw.get("config")
-    log.debug(f"Config received for execution: {config}")
+    # Avoid f-string of full config — may include osp_cred; filter cannot
+    # mask Python dict repr after interpolation.
+    log.debug(
+        "Config received for execution; keys: %s",
+        sorted((config or {}).keys()),
+    )
 
     operations = config["operations"]
     device_names = []

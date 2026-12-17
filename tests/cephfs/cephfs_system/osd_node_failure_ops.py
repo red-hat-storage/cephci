@@ -99,9 +99,7 @@ def run(ceph_cluster, **kw):
         osd_nodes = unique_objects
         clients = ceph_cluster.get_ceph_objects("client")
         config = kw.get("config")
-        osp_cred = config.get("osp_cred")
         build = config.get("build", config.get("rhbuild"))
-        print(osp_cred)
 
         fs_util_v1.prepare_clients(clients, build)
         fs_util_v1.auth_list(clients)

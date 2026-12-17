@@ -275,9 +275,15 @@ class SensitiveLogFilter(logging.Filter):
     excluded_words = [
         "access-key",
         "access_key",
+        "api-key",
+        "api_key",
         "keyring",
-        "password",
+        "osp_cred",
         "passwd",
+        "password",
+        "private_key_password",
+        "secret-key",
+        "secret_key",
         "token",
     ]
 
@@ -308,12 +314,28 @@ class SensitiveLogFilter(logging.Filter):
                 data[_key] = self.redact_str(data[_key])
 
     def redact_str(self, data):
-        """Redact strings containing sensitive keys."""
-        _words = "|".join(self.excluded_words)
+        """Redact strings containing sensitive keys.
+
+        Covers both keyword-adjacent forms (``password: value`` /
+        ``password=value``) and Python dict-repr forms
+        (``'password': 'value'``) that appear when f-strings stringify a
+        config dict before the filter runs.
+        """
+        _words = "|".join(re.escape(w) for w in self.excluded_words)
+        # Dict / JSON-style: 'password': 'secret' or "token": "secret"
+        # (f-strings stringify configs before the filter; this catches dict repr).
+        rtn = re.sub(
+            rf"""(['"]?)({_words})\1\s*:\s*(['"])([^'"]*)\3""",
+            r"\1\2\1: \3<masked>\3",
+            data,
+            flags=re.IGNORECASE,
+        )
+        # Keyword-adjacent (optional :/=): "password: value", "password=value",
+        # and legacy space-separated "password something" / "passwd x".
         rtn = re.sub(
             rf'({_words})\s*[:=]?\s*(["\']?)([^\s"\']+)(\2)(\s|$)',
             r"\1 <masked>\5",
-            data,
+            rtn,
             flags=re.IGNORECASE,
         )
         return rtn

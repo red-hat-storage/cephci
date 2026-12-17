@@ -20,6 +20,16 @@ polarion_default_url = (
 )
 
 
+def _without_osp_cred(data):
+    """Shallow-copy a mapping and drop osp_cred (and nested config.osp_cred)."""
+    if not isinstance(data, dict):
+        return data
+    safe = {k: v for k, v in data.items() if k != "osp_cred"}
+    if isinstance(safe.get("config"), dict):
+        safe["config"] = {k: v for k, v in safe["config"].items() if k != "osp_cred"}
+    return safe
+
+
 class MultiModuleFilter(logging.Filter):
     """Custom filter to log only messages from specific modules."""
 
@@ -49,7 +59,8 @@ def run(**kwargs):
         parallel_tcs = manager.list()
         max_time = kwargs.get("config", {}).get("max_time", None)
         cancel_pending = kwargs.get("config", {}).get("cancel_pending", False)
-        parallel_log.info(kwargs)
+        # Debug-only: keep kwargs dump for troubleshooting, but never log osp_cred.
+        parallel_log.debug("%s", _without_osp_cred(kwargs))
 
         with parallel(
             thread_pool=False,
@@ -151,7 +162,8 @@ def execute(test, args, results, parallel_tcs):
                 # Extract and merge the cluster-specific configurations into the root
                 if "config" in cluster_data:
                     test_config.update(cluster_data["config"])
-        test_logger.info(test_config)
+        # Debug-only: log merged config without osp_cred / cloud secrets.
+        test_logger.debug("%s", _without_osp_cred(test_config))
         tc["name"] = test.get("name")
         tc["desc"] = test.get("desc")
         tc["log-link"] = log_url
