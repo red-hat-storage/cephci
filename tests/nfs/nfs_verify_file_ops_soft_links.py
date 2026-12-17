@@ -51,7 +51,25 @@ def perform_lookups(client, mount_point, num_files):
 
 
 def verify_files_and_links(client, mount_point, file_count):
-    """Fail if any created file or soft-link is missing after concurrent IO."""
+    """Fail if any created file or soft-link is missing after concurrent IO.
+
+    The lookups thread and the file-creation thread run on different clients
+    sharing one export. A lookup that raced the create leaves a cached
+    negative dentry on the verifying client (held while the parent dir
+    attribute cache is valid), so a pre-check served from that cache reports
+    a file as missing even though it exists on the export. A same-client
+    create below updates the parent directory's change attribute and drops
+    those negative entries, so every subsequent test -f performs a real
+    LOOKUP against the server. A genuinely missing file still fails.
+    """
+    probe = f"{mount_point}/.visibility_probe"
+    try:
+        client.exec_command(cmd=f"touch {probe} && rm -f {probe}")
+    except Exception:
+        log.warning(
+            f"visibility probe create/remove failed under {mount_point}; "
+            "continuing with un-invalidated negative dentries"
+        )
     for i in range(1, file_count + 1):
         try:
             client.exec_command(
