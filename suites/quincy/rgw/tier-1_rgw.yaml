@@ -1,6 +1,6 @@
 # Tier-1: Downstream RGW test suite focusing on verifying the core features.
 
-# Config:  conf/pacific/rgw/tier-0_rgw.yaml
+# Config:  conf/quincy/rgw/tier-0_rgw.yaml
 
 tests:
   - test:
