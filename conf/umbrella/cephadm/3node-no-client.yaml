@@ -1,0 +1,28 @@
+# Three OSD hosts and no client.
+# Used by suites/umbrella/cephadm/tier1-cephadm-bootstrap-skip-ssh.yaml
+# so add_hosts adds node2 and node3, not only the installer.
+globals:
+  - ceph-cluster:
+      name: ceph
+      node1:
+        role:
+          - _admin
+          - installer
+          - mon
+          - mgr
+          - osd
+        no-of-volumes: 3
+        disk-size: 15
+      node2:
+        role:
+          - mon
+          - mgr
+          - osd
+        no-of-volumes: 3
+        disk-size: 15
+      node3:
+        role:
+          - mon
+          - osd
+        no-of-volumes: 3
+        disk-size: 15
