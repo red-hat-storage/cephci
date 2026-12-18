@@ -1,0 +1,60 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "cephci2"
+version = "0.1.0"
+description = "CephCI - declarative environment provisioning for Ceph"
+readme = "README.md"
+requires-python = ">=3.12"
+license = "MIT"
+authors = [
+    { name = "Ceph QE Team", email = "cephci@redhat.com" },
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+]
+dependencies = [
+    "ibm-cloud-sdk-core>=3.24.2,<=3.28.0",
+    "ibm-cloud-networking-services>=0.37.0",
+    "ibm-vpc>=0.36.1",
+    "kubernetes>=37.0.3",
+    "requests==2.34.2",
+    "pyyaml==6.0.4",
+]
+
+[project.scripts]
+cephci-provision = "v2.provision:main"
+
+[project.urls]
+Homepage = "https://github.com/red-hat-storage/cephci"
+
+[dependency-groups]
+test = [
+    "coverage",
+    "mock",
+    "pytest",
+    "tox",
+]
+lint = [
+    "black",
+    "flake8",
+    "isort",
+    "pylint",
+    "yamllint",
+]
+
+[tool.hatch.build.targets.wheel.force-include]
+"__init__.py" = "v2/__init__.py"
+"compute" = "v2/compute"
+"config.py" = "v2/config.py"
+"exceptions.py" = "v2/exceptions.py"
+"log.py" = "v2/log.py"
+"provision.py" = "v2/provision.py"
+"retry.py" = "v2/retry.py"
+"utils.py" = "v2/utils.py"
