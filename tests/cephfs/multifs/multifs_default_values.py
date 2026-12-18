@@ -25,6 +25,11 @@ def run(ceph_cluster, **kw):
     3. mount both the file systems and using fuse mount
     4. Run IOs on the FS
     """
+    fuse_mounting_dir_1 = None
+    fuse_mounting_dir_2 = None
+    fs_list = ["cephfs_df_fs_1", "cephfs_df_fs_2"]
+    client1 = None
+    fs_util = None
     try:
         test_data = kw.get("test_data")
         fs_util = FsUtils(ceph_cluster, test_data=test_data)
@@ -42,7 +47,6 @@ def run(ceph_cluster, **kw):
                 f"This test requires minimum 1 client nodes.This has only {len(clients)} clients"
             )
             return 1
-        fs_list = ["cephfs_df_fs_1", "cephfs_df_fs_2"]
         client1 = clients[0]
         host_list = mds_hostnames[:2]
         hosts = " ".join(host_list)
@@ -50,6 +54,9 @@ def run(ceph_cluster, **kw):
         host_list_1 = mds_hostnames[-2:]
         hosts_1 = " ".join(host_list_1)
         fs_host_list = [host_list, host_list_1]
+        client1.exec_command(
+            sudo=True, cmd="ceph fs flag set enable_multiple true", check_ec=False
+        )
         fs_util.create_fs(client1, vol_name=fs_list[0], placement=f"2 {hosts}")
         if not fs_util.wait_for_mds_process(client1, fs_list[0]):
             log.error(
@@ -94,22 +101,28 @@ def run(ceph_cluster, **kw):
         log.error(traceback.format_exc())
         return 1
     finally:
-        fs_util.client_clean_up(
-            "umount", fuse_clients=[client1], mounting_dir=fuse_mounting_dir_1
-        )
-        fs_util.client_clean_up(
-            "umount", fuse_clients=[client1], mounting_dir=fuse_mounting_dir_2
-        )
-        commands = [
-            "ceph config set mon mon_allow_pool_delete true",
-        ]
-        for command in commands:
-            client1.exec_command(sudo=True, cmd=command)
-        for fs in fs_list:
-            fs_util.remove_fs(client1, fs)
-            fs_util.validate_fs_services(
-                client1, service_name=f"mds.{fs}", is_present=False
+        if fs_util and client1:
+            if fuse_mounting_dir_1:
+                fs_util.client_clean_up(
+                    "umount", fuse_clients=[client1], mounting_dir=fuse_mounting_dir_1
+                )
+            if fuse_mounting_dir_2:
+                fs_util.client_clean_up(
+                    "umount", fuse_clients=[client1], mounting_dir=fuse_mounting_dir_2
+                )
+            client1.exec_command(
+                sudo=True,
+                cmd="ceph config set mon mon_allow_pool_delete true",
+                check_ec=False,
             )
+            for fs in fs_list:
+                try:
+                    fs_util.remove_fs(client1, fs, validate=False, check_ec=False)
+                    fs_util.validate_fs_services(
+                        client1, service_name=f"mds.{fs}", is_present=False
+                    )
+                except Exception as cleanup_err:
+                    log.warning(f"Cleanup for {fs} skipped/failed: {cleanup_err}")
 
 
 @retry(CommandFailed, tries=3, delay=60)

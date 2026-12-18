@@ -30,14 +30,15 @@ def run(ceph_cluster, **kw):
     try:
         log.info(f"MetaData Information {log.metadata} in {__name__}")
         test_data = kw.get("test_data")
+        config = kw.get("config")
         fs_util = FsUtils(ceph_cluster, test_data=test_data)
+        backends = FsUtils.get_client_backends(test_data, config)
         erasure = (
             FsUtils.get_custom_config_value(test_data, "erasure")
             if test_data
             else False
         )
 
-        config = kw.get("config")
         build = config.get("build", config.get("rhbuild"))
         clients = ceph_cluster.get_ceph_objects("client")
         version, rc = clients[0].exec_command(
@@ -46,6 +47,9 @@ def run(ceph_cluster, **kw):
         ceph_version = json.loads(version)
         nfs_mounting_dir = "/mnt/nfs/"
         dir_name = "dir"
+        fuse_mounting_dir = None
+        kernel_mounting_dir = None
+        nfs_server = None
         fs_util.prepare_clients(clients, build)
         fs_util.auth_list(clients)
         mounting_dir = "".join(
@@ -57,30 +61,30 @@ def run(ceph_cluster, **kw):
 
         if not fs_details:
             fs_util.create_fs(clients[0], fs_name)
-        fuse_mounting_dir = f"/mnt/cephfs_fuse{mounting_dir}/"
-        fs_util.fuse_mount(
-            [clients[0]], fuse_mounting_dir, extra_params=f" --client_fs {fs_name}"
-        )
+        if "fuse" in backends:
+            fuse_mounting_dir = f"/mnt/cephfs_fuse{mounting_dir}/"
+            fs_util.fuse_mount(
+                [clients[0]], fuse_mounting_dir, extra_params=f" --client_fs {fs_name}"
+            )
+            mount_test_case(
+                [clients[0]], fuse_mounting_dir, "fuse_dir", "fuse_test", config
+            )
 
-        mount_test_case(
-            [clients[0]], fuse_mounting_dir, "fuse_dir", "fuse_test", config
-        )
+        if "kernel" in backends:
+            kernel_mounting_dir = f"/mnt/cephfs_kernel{mounting_dir}/"
+            mon_node_ips = fs_util.get_mon_node_ips()
+            fs_util.kernel_mount(
+                [clients[0]],
+                kernel_mounting_dir,
+                ",".join(mon_node_ips),
+                extra_params=f",fs={fs_name}",
+            )
+            mount_test_case(
+                [clients[0]], kernel_mounting_dir, "kernel_dir", "kernel_test", config
+            )
 
-        kernel_mounting_dir = f"/mnt/cephfs_kernel{mounting_dir}/"
-        mon_node_ips = fs_util.get_mon_node_ips()
-        fs_util.kernel_mount(
-            [clients[0]],
-            kernel_mounting_dir,
-            ",".join(mon_node_ips),
-            extra_params=f",fs={fs_name}",
-        )
-
-        mount_test_case(
-            [clients[0]], kernel_mounting_dir, "kernel_dir", "kernel_test", config
-        )
-
-        if "nautilus" not in ceph_version["version"]:
-            nfs_server = ceph_cluster.get_ceph_objects("nfs")
+        nfs_server = ceph_cluster.get_ceph_objects("nfs")
+        if "nautilus" not in ceph_version["version"] and nfs_server:
             nfs_client = ceph_cluster.get_ceph_objects("client")
             fs_util.auth_list(nfs_client)
             nfs_name = "cephfs-nfs"
@@ -143,7 +147,12 @@ def run(ceph_cluster, **kw):
             mount_test_case(
                 [clients[0]], nfs_mounting_dir, "nfs_dir", "nfs_test", config
             )
-            return 0
+
+        if not fuse_mounting_dir and not kernel_mounting_dir and not nfs_server:
+            log.error("No client backends enabled for fs_basic_bash_cmds")
+            return 1
+        log.info("TEST PASSED: fs_basic_bash_cmds backends=%s", backends)
+        return 0
 
     except Exception as e:
         log.error(e)
@@ -151,14 +160,16 @@ def run(ceph_cluster, **kw):
         return 1
     finally:
         log.info("---clean up---------")
-        fs_util.client_clean_up(
-            "umount", fuse_clients=[clients[0]], mounting_dir=fuse_mounting_dir
-        )
-        fs_util.client_clean_up(
-            "umount",
-            kernel_clients=[clients[0]],
-            mounting_dir=kernel_mounting_dir,
-        )
+        if fuse_mounting_dir:
+            fs_util.client_clean_up(
+                "umount", fuse_clients=[clients[0]], mounting_dir=fuse_mounting_dir
+            )
+        if kernel_mounting_dir:
+            fs_util.client_clean_up(
+                "umount",
+                kernel_clients=[clients[0]],
+                mounting_dir=kernel_mounting_dir,
+            )
 
 
 def mount_test_case(clients, mounting_dir, dir_name, filename, config):

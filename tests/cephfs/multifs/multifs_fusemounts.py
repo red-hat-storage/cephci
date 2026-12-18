@@ -24,6 +24,11 @@ def run(ceph_cluster, **kw):
     3. reboot the node
     4. validate if the mount points are still present
     """
+    fuse_mounting_dir_1 = None
+    fuse_mounting_dir_2 = None
+    client1 = None
+    clients = []
+    fs_util = None
     try:
         test_data = kw.get("test_data")
         fs_util = FsUtils(ceph_cluster, test_data=test_data)
@@ -39,6 +44,9 @@ def run(ceph_cluster, **kw):
             )
             return 1
         client1 = clients[0]
+        client1.exec_command(
+            sudo=True, cmd="ceph fs flag set enable_multiple true", check_ec=False
+        )
         fs_util.create_fs(client1, vol_name="cephfs_new", check_ec=False)
 
         if not fs_util.wait_for_mds_process(client1, "cephfs_new"):
@@ -48,6 +56,7 @@ def run(ceph_cluster, **kw):
             log.error(
                 "We can't proceed with the test case as we are not able to create 2 filesystems"
             )
+            return 1
 
         fs_names = [fs["name"] for fs in total_fs]
         mounting_dir = "".join(
@@ -116,18 +125,30 @@ def run(ceph_cluster, **kw):
         log.info(traceback.format_exc())
         return 1
     finally:
-        fs_util.client_clean_up(
-            "umount", fuse_clients=[clients[0]], mounting_dir=fuse_mounting_dir_1
-        )
-        fs_util.client_clean_up(
-            "umount", fuse_clients=[clients[0]], mounting_dir=fuse_mounting_dir_2
-        )
-        commands = [
-            "ceph config set mon mon_allow_pool_delete true",
-            "ceph fs volume rm cephfs_new --yes-i-really-mean-it",
-        ]
-        for command in commands:
-            client1.exec_command(sudo=True, cmd=command)
-        client1.exec_command(
-            sudo=True, cmd="mv /etc/fstab.backup /etc/fstab", check_ec=False
-        )
+        if fs_util and clients:
+            if fuse_mounting_dir_1:
+                fs_util.client_clean_up(
+                    "umount",
+                    fuse_clients=[clients[0]],
+                    mounting_dir=fuse_mounting_dir_1,
+                )
+            if fuse_mounting_dir_2:
+                fs_util.client_clean_up(
+                    "umount",
+                    fuse_clients=[clients[0]],
+                    mounting_dir=fuse_mounting_dir_2,
+                )
+        if client1:
+            client1.exec_command(
+                sudo=True,
+                cmd="ceph config set mon mon_allow_pool_delete true",
+                check_ec=False,
+            )
+            client1.exec_command(
+                sudo=True,
+                cmd="ceph fs volume rm cephfs_new --yes-i-really-mean-it",
+                check_ec=False,
+            )
+            client1.exec_command(
+                sudo=True, cmd="mv /etc/fstab.backup /etc/fstab", check_ec=False
+            )
