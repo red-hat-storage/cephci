@@ -1,8 +1,11 @@
 # Cephadm agent scale regression — context
 
-This suite measures cephadm-agent behavior (host add, agent up, mgr failover
-retarget, restart, registry auth, monitoring, cert-store size) while the
-cluster is busy with **other protocols**. OSD count is intentionally modest.
+This document covers the cephadm-agent test modules in this directory:
+the tier2 functional suite (PR366 backport coverage, below) and the scale
+regression / single-burst suites (which measure agent behavior — host add,
+agent up, mgr failover retarget, restart, registry auth, monitoring,
+cert-store size — while the cluster is busy with **other protocols**;
+OSD count intentionally modest).
 
 ## Cluster shape
 
@@ -171,7 +174,6 @@ same collate helper as the regression
 suite (`agent_scale_timings*.json` / `.html`), including per-orch-op
 durations and mgr RSS summaries.
 
-
 ## Upgrade-then-expand path suite (591 nodes)
 
 `suites/<release>/scale/agent/tier3-cephadm-agent-scale-upgrade-591.yaml`
@@ -230,6 +232,56 @@ stages on the 9.2 baseline and upgrades to umbrella under IO:
   (YAML merge key at the top level; the suite loader reads only `tests:`)
   and overrides the counts in play, so `expected_hosts` grows
   108 → 528 → 543 across the suite.
+
+## Tier2 functional suite — PR366 backport coverage
+
+`suites/<release>/cephadm/tier2-cephadm-agent.yaml` (umbrella + tentacle)
+runs on the 4-node lab (conf
+`conf/<release>/cephadm/1admin-4node-1client-cluster.yaml`: node1-3 ceph
+hosts, node4 client). Besides the long-standing TC-DEP/CFG/FUNC/HA/SEC/KI
+cases (mapping table in the suite header), the tail of the suite carries
+the PR366 (ceph/ceph#366, upstream #73580) backport sign-off scenarios
+from the workspace doc `pr366_review_test_scenarios.md` §2.1:
+
+| Module | Subtests | PR366 scenario |
+|---|---|---|
+| `test_agent_spec.py` | spec_defaults_when_unset, spec_normalization, spec_validation_ssl_false, spec_validation_cert_source, spec_remove_refused, spec_apply_refused, spec_undelete_cancellation | A3 spec ownership / SpecStore.undelete; A5 listener-cred enforcement |
+| `test_agent_pacing.py` | pacing_show_config, persistence_skip, compression_toggle | A6 pacing formulas + agent.json adoption; A7 persistence-skip counters; A10 compression + 415/400 negatives |
+| `test_agent_deployment.py` | listener_exit_contract | A9 delta: exit-on-listener-failure + systemd start-limit (30min/5) |
+| `test_agent_hostadd.py` | mtu_check_default, failed_add_hygiene | A12 MTU default off; A13 failed-add hygiene (#71978) |
+| `test_agent_hostadd.py` | host_add_remove_cycle | A6 config-push fan-out gate + A14-lite per-host key cleanup |
+
+Pure logic lives in `cephadm_agent/utils/functional_ops.py` — the mgr-side
+`AgentEndpoint` auto-pacing formulas mirrored 1:1, a recursive agent-stats
+persistence-skip walker, a tolerant `show-config` parser and the agent
+spec YAML builder — with unit tests in
+`unittests/ceph/test_agent_functional_ops.py` (bracketing points of the
+scenario doc: N=16/21/100/200/305/1000, the N≈849 report-timeout cap, the
+concurrency cap at 20).
+
+Notes for whoever picks this up:
+
+- **Ordering:** `host_add_remove_cycle` runs LAST — it adds the client
+  node as a ceph host (an agent deploys there) and removes it again to
+  restore the shape. Its `finally` always removes the host and resets
+  `mgr/cephadm/check_mtu_on_host_add`.
+- **Build expectations:** `pacing_show_config` and the spec-validation
+  subtests hard-fail on builds without PR366 (`ceph orch agent
+  show-config`, agent.json pacing keys) — tier2 targets current umbrella
+  builds. The agent-stats consumers (persistence_skip, the compression
+  stats gate, the fan-out gate) tolerate a missing CLI and degrade to
+  report-only, matching the scale-suite policy.
+- **failed_add_hygiene** uses TEST-NET-1 addresses (192.0.2.x) so the
+  check-host failure is deterministic; each failed add takes ~60s+ to
+  time out (bounded by the per-check timeout, no overall batch timeout).
+- **Verified still unfixed:** IBMCEPH-16022 — the mgr /data handler
+  returns HTTP 200 with `Bad metadata: Got wrong keyring...` on a wrong
+  keyring, and the agent only logs the reply; `defect_auth_response`
+  stays disabled (evidence and code pointers in the suite header).
+- **`test_agent_upgrade.py`** (post-upgrade agent health) is referenced
+  by no suite on this branch: the upgrade-then-expand suite
+  (`tier3-cephadm-agent-scale-upgrade-591.yaml`) lives on the
+  `scale/cephadm-agent` branch. Wire it there as TC-U4c, after TC-U4b.
 
 ## Guest image
 
