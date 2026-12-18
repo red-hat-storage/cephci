@@ -37,6 +37,8 @@ class StretchMode:
         self.tiebreaker_mon_site_name = kwargs.get(
             "tiebreaker_mon_site_name", "tiebreaker"
         )
+        self.rhbuild = kwargs.get("rhbuild", None)
+        self.client_node = kwargs.get("client_node", None)
         self.tiebreaker_mon = self.get_tiebreaker_mon()
         self.pool_obj = kwargs.get("pool_obj")
         self.custom_crush_rule = {}
@@ -52,8 +54,6 @@ class StretchMode:
         self.site_1_name = None
         self.site_2_name = None
         self.segregate_hosts_based_on_stretch_bucket()
-
-        self.client_node = kwargs.get("client_node", None)
 
         self.site_1_mon_hosts = list()
         self.site_2_mon_hosts = list()
@@ -72,15 +72,25 @@ class StretchMode:
         Returns:
             str or None: The name of the tiebreaker monitor if found, otherwise None.
         """
-        mon_dump_cmd = "ceph mon dump"
-        mons = self.rados_obj.run_ceph_command(mon_dump_cmd)
         tiebreaker_mon = None
+        mons = self.rados_obj.run_ceph_command("ceph mon dump")
+        rhcs_version = float(self.rhbuild.split("-")[0])
         for mon in mons["mons"]:
-            if (
-                mon["crush_location"]
-                == "{datacenter=" + f"{self.tiebreaker_mon_site_name}" + "}"
-            ):
-                tiebreaker_mon = mon["name"]
+            crush_location = mon.get("crush_location")
+            if rhcs_version >= 9.0:
+                if (
+                    crush_location
+                    and crush_location[0].get("val") == self.tiebreaker_mon_site_name
+                ):
+                    tiebreaker_mon = mon["name"]
+                    break
+            else:
+                if (
+                    crush_location
+                    == "{datacenter=" + f"{self.tiebreaker_mon_site_name}" + "}"
+                ):
+                    tiebreaker_mon = mon["name"]
+                    break
         return tiebreaker_mon
 
     def enable_stretch_mode(self, tiebreaker_mon, crush_rule="stretch_rule"):
@@ -591,6 +601,7 @@ def simulate_netsplit_between_hosts(rados_obj, group1, group2):
         install_package(
             node=target_host_obj,
             packages=["iproute", "net-tools", "iptables-services"],
+            nogpgcheck=True,
         )
         debug_msg = f"Proceeding to add IPtables rules to block incoming - outgoing traffic to host {host1} "
         log.debug(debug_msg)
@@ -605,6 +616,7 @@ def simulate_netsplit_between_hosts(rados_obj, group1, group2):
             install_package(
                 node=source_host_obj,
                 packages=["iproute", "net-tools", "iptables-services"],
+                nogpgcheck=True,
             )
             if not source_host_obj:
                 err_msg = f"Source host : {host2} not found . Exiting..."
@@ -634,6 +646,7 @@ def flush_ip_table_rules_on_all_hosts(rados_obj, hosts):
         install_package(
             node=host,
             packages=["iproute", "net-tools", "iptables-services"],
+            nogpgcheck=True,
         )
         debug_msg = f"Proceeding to flush iptable rules on host : {host.hostname}"
         log.debug(debug_msg)
