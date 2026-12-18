@@ -4,6 +4,7 @@ are defined in this folder.
 
 | Folders | Description |
 | ------- | ----------- |
+| `deploy` | Ceph installation and deployment configuration templates for `run-deploy.py`. |
 | `inventory` | Definition of virtual system layout.|
 | `jewel` | Cluster layouts used for testing RHCS releases based on Jewel. |
 | `luminous` | Cluster layouts used for testing RHCS releases based on Luminous. |
