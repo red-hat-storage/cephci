@@ -484,6 +484,9 @@ class RadosOrchestrator:
             )
             if max_objs and verify_stats:
                 exp_objs = org_objs + max_objs
+                # exclude header object as it would be only extra for an empty pool
+                if org_objs > 0:
+                    exp_objs = exp_objs - 1
                 assert self.verify_pool_stats(pool_name=pool_name, exp_objs=exp_objs)
             else:
                 time.sleep(15)
@@ -651,6 +654,9 @@ class RadosOrchestrator:
             except Exception as err:
                 log.error(f"failed to initialize the RBD pool. Error: {err}")
                 return False
+
+        if kwargs.get("mon_max_pg_per_osd", True):
+            self.node.shell(["ceph config set osd mon_max_pg_per_osd 350"])
 
         time.sleep(5)
         log.info(f"Created pool {pool_name} successfully")

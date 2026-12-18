@@ -31,6 +31,12 @@
 # │ 13   │Jerasure│  4  │  2  │   64KB      │   256KB      │ osd (k+m=6 > 4)   │
 # └──────┴────────┴─────┴─────┴─────────────┴──────────────┴───────────────────┘
 #
+All 4 with ISA + Jerasure
+6+3
+10+4
+12+4
+16+4
+
 # Key Formulas:
 #   - stripe_width = k × stripe_unit (data bytes per stripe)
 #   - full_stripe  = (k + m) × stripe_unit (total bytes including parity)
