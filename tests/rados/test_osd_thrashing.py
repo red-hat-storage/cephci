@@ -289,7 +289,9 @@ from tests.rados.mds_thrash_helpers import kwargs_from_config as mds_kwargs_from
 from tests.rados.mds_thrash_helpers import (
     post_duration_slack as mds_post_duration_slack,
 )
-from tests.rados.mds_thrash_helpers import thrash_mds
+from tests.rados.mds_thrash_helpers import (
+    thrash_mds,
+)
 from tests.rados.monitor_configurations import MonConfigMethods, MonElectionStrategies
 from tests.rados.stretch_cluster import wait_for_clean_pg_sets
 from tests.rados.test_four_node_ecpool import create_comprehensive_test_objects
