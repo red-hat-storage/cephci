@@ -650,3 +650,81 @@ tests:
           port: 62051
           monitoring_port: 62551
           cluster_qos_port: 63051
+
+  - test:
+      name: NFS root reads allowed under root_squash
+      module: test_nfs_squash_matrix.py
+      desc: On a default (root_squash) export root can cat/ls/stat but not write
+      polarion-id: CEPH-83633580
+      abort-on-fail: false
+      config:
+        nfs_version: 4.1
+        clients: 1
+        # Case selector for test_nfs_squash_matrix.py
+        squash_case: root_reads_under_squash   # SQB1
+
+  - test:
+      name: NFS non-root user unaffected by root_squash
+      module: test_nfs_squash_matrix.py
+      desc: Non-root user can create, write, chown, chmod own files on a default export
+      polarion-id: CEPH-83633581
+      abort-on-fail: false
+      config:
+        nfs_version: 4.1
+        clients: 1
+        squash_case: non_root_unaffected   # SQB2
+
+  - test:
+      name: NFS files written by squashed root are nobody-owned
+      module: test_nfs_squash_matrix.py
+      desc: File written by squashed root shows anonymous uid/gid (65534)
+      polarion-id: CEPH-83633582
+      abort-on-fail: false
+      config:
+        nfs_version: 4.1
+        clients: 1
+        squash_case: squashed_writes_are_nobody   # SQB3
+
+  - test:
+      name: NFS ownership preserved across squash-mode change
+      module: test_nfs_squash_matrix.py
+      desc: File uid unchanged when export recreated with different squash; root writes switch to denied
+      polarion-id: CEPH-83633584
+      abort-on-fail: false
+      config:
+        nfs_version: 4.1
+        clients: 1
+        squash_case: ownership_survives_squash_toggle   # SQB4
+
+  - test:
+      name: NFS all_squash maps every user to anonymous
+      module: test_nfs_squash_matrix.py
+      desc: Files written by root and non-root both show anonymous ownership under all_squash
+      polarion-id: CEPH-83633585
+      abort-on-fail: false
+      config:
+        nfs_version: 4.1
+        clients: 1
+        squash_case: all_squash_maps_every_user   # SQC1
+
+  - test:
+      name: NFS readonly export overrides squash
+      module: test_nfs_squash_matrix.py
+      desc: --readonly --squash=none export denies writes for root and non-root (ROFS)
+      polarion-id: CEPH-83633583
+      abort-on-fail: false
+      config:
+        nfs_version: 4.1
+        clients: 1
+        squash_case: readonly_overrides_squash   # SQC2
+
+  - test:
+      name: NFS cross-user chown requires unsquashed export
+      module: test_nfs_squash_matrix.py
+      desc: Root chown between users works on squash=none and fails on default export
+      polarion-id: CEPH-83633586
+      abort-on-fail: false
+      config:
+        nfs_version: 4.1
+        clients: 1
+        squash_case: cross_user_chown_needs_none   # SQC4

@@ -649,6 +649,7 @@ def test_f_08(ctx):
         nfs_name=ctx.nfs_name,
         nfs_export=export_b,
         fs=ctx.fs_name,
+        squash="none",
     )
     ctx.extra_exports.append(export_b)
     mount_b = f"{ctx.nfs_mount}_b"
@@ -795,6 +796,7 @@ def test_a_04(ctx):
             nfs_name=ctx.nfs_name,
             nfs_export=export,
             fs=ctx.fs_name,
+            squash="none",
         )
         ctx.extra_exports.append(export)
     mount_a = f"{ctx.nfs_mount}_a"

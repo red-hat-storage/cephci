@@ -154,6 +154,9 @@ def run(ceph_cluster, **kw):
             nfs_name=nfs_name,
             nfs_export=nfs_export_squash,
             fs=fs_name,
+            # start unsquashed so root can chmod 777 before the test
+            # flips the export to rootsquash via the conf edit below
+            squash="none",
         )
         # Mount the volume with rootsquash enable on client 1 and 2
         for client in clients[:2]:
