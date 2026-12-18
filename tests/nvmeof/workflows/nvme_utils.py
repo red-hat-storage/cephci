@@ -24,6 +24,61 @@ from utility.utils import log_json_dump
 LOG = Log(__name__)
 
 
+def get_ceph_version_from_cluster(node):
+    """Probe cluster Ceph version for NVMeoF workflows.
+
+    Prefer ``ceph version -f json``; if the node has no usable ceph.conf /
+    client binary (common on installer/client without conf), fall back to
+    ``cephadm shell`` JSON then plain ``ceph version`` text. Never uses
+    ``utility.utils.get_ceph_version_from_cluster`` (that path json.loads
+    empty output and fails IBM RHEL 10 deploys).
+    """
+
+    def _version_from_raw(raw):
+        text = (raw or "").strip()
+        if not text:
+            return None
+        payload = None
+        try:
+            payload = json.loads(text)
+        except json.JSONDecodeError:
+            for line in text.splitlines():
+                line = line.strip()
+                if line.startswith("{"):
+                    try:
+                        payload = json.loads(line)
+                    except json.JSONDecodeError:
+                        payload = None
+                    break
+        version_string = None
+        if isinstance(payload, dict):
+            version_string = payload.get("version")
+        if not version_string:
+            version_string = text
+        match = re.search(r"ceph version (\S+)", version_string)
+        return match.group(1) if match else None
+
+    commands = (
+        "ceph version -f json",
+        "cephadm shell -- ceph version -f json",
+        "cephadm shell -- ceph version",
+        "ceph version",
+    )
+    last_out = ""
+    for cmd in commands:
+        out, _err = node.exec_command(sudo=True, cmd=cmd, check_ec=False)
+        last_out = out
+        version = _version_from_raw(out)
+        if version:
+            LOG.info("ceph version from %r: %s", cmd, version)
+            return version
+    LOG.info(last_out)
+    raise RuntimeError(
+        "ceph version returned empty or unparsable output on "
+        f"{getattr(node, 'hostname', node)}; cannot determine cluster version"
+    )
+
+
 class NVMeDeployArgumentError(Exception):
     pass
 
@@ -209,11 +264,20 @@ def apply_nvme_sdk_cli_support(ceph_cluster, config):
     )
     gw_group = config.get("gw_group")
 
+    # Probe once here so NVMeoF.apply never re-enters fragile utility.utils
+    # json.loads on empty installer ``ceph version -f json``.
+    version_nodes = ceph_cluster.get_nodes(role="installer") or ceph_cluster.get_nodes(
+        role="client"
+    )
+    ceph_version = get_ceph_version_from_cluster(version_nodes[0])
+    use_args_format = LooseVersion(ceph_version) >= LooseVersion("20.2.1")
+
     cfg = {
         "no_cluster_state": False,
         "config": {
             "command": "apply",
             "service": "nvmeof",
+            "ceph_version": ceph_version,
             "args": {"placement": {"nodes": [i.hostname for i in gw_nodes]}},
             "pos_args": [rbd_pool],
         },
@@ -224,6 +288,7 @@ def apply_nvme_sdk_cli_support(ceph_cluster, config):
             "config": {
                 "command": "apply_spec",
                 "service": "nvmeof",
+                "ceph_version": ceph_version,
                 "validate-spec-services": True,
                 "specs": [
                     {
@@ -251,16 +316,23 @@ def apply_nvme_sdk_cli_support(ceph_cluster, config):
         if is_spec_or_mtls:
             cfg["config"]["specs"][0]["service_id"] = f"{rbd_pool}.{gw_group}"
             cfg["config"]["specs"][0]["spec"]["group"] = gw_group
+            if use_args_format:
+                cfg["config"]["specs"][0]["spec"].pop("pool", None)
+        elif use_args_format:
+            # Ceph >= 20.2.1: --pool/--group instead of pos_args.
+            cfg["config"]["args"].update({"pool": rbd_pool, "group": gw_group})
+            cfg["config"].pop("pos_args", None)
         else:
             cfg["config"]["pos_args"].append(gw_group)
 
-        if config.get("rebalance_period", False):
+        if config.get("rebalance_period", False) and is_spec_or_mtls:
             cfg["config"]["specs"][0]["spec"]["rebalance_period_sec"] = config.get(
                 "rebalance_period_sec"
             )
         if is_spec_or_mtls:
             _merge_nvmeof_spec_into(cfg["config"]["specs"][0]["spec"], config)
         return cfg
+    return cfg
 
 
 def _merge_nvmeof_spec_into(spec_dict, config):

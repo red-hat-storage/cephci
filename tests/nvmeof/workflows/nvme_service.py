@@ -4,9 +4,11 @@ NVMe Service, Gateway Group, and Gateway classes for NVMeoF workflows.
 
 import json
 import time
+from copy import deepcopy
 
 from looseversion import LooseVersion
 
+from ceph.ceph_admin.apply import OrchApplyServiceFailure
 from ceph.ceph_admin.orch import Orch
 from ceph.nvmeof.cli.v1 import NVMeGWCLI
 from ceph.utils import get_nodes_by_ids
@@ -20,11 +22,11 @@ from tests.nvmeof.workflows.log_collect import (
 from tests.nvmeof.workflows.nvme_gateway import create_gateway
 from tests.nvmeof.workflows.nvme_utils import (
     check_and_enable_nvmeof_module,
+    get_ceph_version_from_cluster,
     nvme_gw_cli_version_adapter,
     setup_firewalld,
 )
 from utility.log import Log
-from utility.utils import get_ceph_version_from_cluster
 
 LOG = Log(__name__)
 
@@ -89,7 +91,10 @@ class NVMeService:
         bind_test_config(self.config)
 
     def _get_ceph_version(self):
-        return get_ceph_version_from_cluster(self.clients[0])
+        # Prefer installer: clients often lack a working ceph.conf / cephadm,
+        # which yields empty ``ceph version -f json`` and breaks apply format.
+        version_nodes = self.ceph_cluster.get_nodes(role="installer") or self.clients
+        return get_ceph_version_from_cluster(version_nodes[0])
 
     def _determine_nvme_metadata_pool(self):
         """
@@ -172,8 +177,17 @@ class NVMeService:
         # generate_nvmeof_spec understands. It creates the RSA key, copies it to
         # each gateway at /root/encryption.key, and writes the spec fields.
         # TLS-PSK sets the same flags, so it generates the key too.
+        #
+        # generate_nvmeof_spec only writes nested ``enable_encryption`` when
+        # encryption + enable_encryption + encryption_key_path are all set.
+        # Without the path flag it falls back to inline ``encryption_key`` and
+        # orch ls then reports enable_encryption=None (breaks TLS-PSK asserts).
+        # Always pair enable_encryption with encryption_key_path — not only for
+        # tls_psk — so mTLS+PSK and enable_encryption-only deploys stay honest.
         if self.config.get("enable_encryption", False) or self.tls_psk:
             spec["enable_encryption"] = True
+            if not self.config.get("encryption_key_path"):
+                spec["encryption_key_path"] = True
         if self.config.get("encryption_key_path", False):
             spec["encryption_key_path"] = True
         # A real path (not a boolean flag) is written straight into the spec.
@@ -188,14 +202,21 @@ class NVMeService:
             spec["spec"]["group"] = self.group
 
         if self.is_spec_or_mtls:
+            # apply_spec returns early below; bake skip into validate-spec-services
+            # so orch.py does not wait for running==size on intentional oversize.
+            validate_spec = (
+                False
+                if self._should_skip_service_verify()
+                else self.config.get("validate-spec-services", True)
+            )
             cfg = {
                 "no_cluster_state": False,
                 "config": {
                     "command": "apply_spec",
                     "service": "nvmeof",
-                    "validate-spec-services": self.config.get(
-                        "validate-spec-services", True
-                    ),
+                    # Passed through for consistency; apply_spec ignores it today.
+                    "ceph_version": self.ceph_version,
+                    "validate-spec-services": validate_spec,
                     "specs": [spec],
                 },
             }
@@ -246,6 +267,9 @@ class NVMeService:
                 "config": {
                     "command": "apply",
                     "service": "nvmeof",
+                    # Avoid re-probing via utility.utils (empty ceph JSON on
+                    # installer without client conf); NVMeoF.apply accepts this.
+                    "ceph_version": self.ceph_version,
                     "args": {
                         "placement": self._get_placement_config(
                             self.config, self.gw_nodes
@@ -256,11 +280,33 @@ class NVMeService:
             }
 
             if LooseVersion(self.ceph_version) >= LooseVersion("20.2.1"):
-                cfg["config"]["args"].update({"group": self.group})
-                # Delete pos_args key from cfg
+                # Convert legacy pos_args [pool, group] into --pool/--group.
+                # Dropping pool left apply as `--group` only and contributed to
+                # placement reconcile issues on scale-down/scale-up.
+                apply_args = {"group": self.group}
+                if self.nvme_metadata_pool:
+                    apply_args["pool"] = self.nvme_metadata_pool
+                cfg["config"]["args"].update(apply_args)
                 cfg["config"].pop("pos_args")
 
+        # Oversize / unbalanced applies (e.g. MaxGatewayGroupSize >8 GWs) must
+        # not block on orch running==size. apply_spec already honors
+        # validate-spec-services:false in orch.py; plain ``apply`` verification
+        # is skipped in ``deploy()`` via OrchApplyServiceFailure catch.
+        if self._should_skip_service_verify():
+            cfg["config"]["validate-spec-services"] = False
+        elif self.config.get("validate-spec-services") is not None:
+            cfg["config"]["validate-spec-services"] = self.config.get(
+                "validate-spec-services"
+            )
+
         return cfg
+
+    def _should_skip_service_verify(self):
+        """True when callers opt out of post-apply running==size checks."""
+        if self.config.get("skip_service_verify"):
+            return True
+        return self.config.get("validate-spec-services") in (False, "false", "False")
 
     def _merge_nvmeof_spec_keys(self, spec_dict):
         """Merge suite ``nvmeof_spec`` / ``cnc_spec`` into the orch service spec.
@@ -344,9 +390,24 @@ class NVMeService:
         ceph = Orch(self.ceph_cluster, **{})
         cmd = "ceph orch ls nvmeof --format json"
         out, _ = ceph.shell(args=[cmd])
-        services = json.loads(out)
+        try:
+            services = json.loads(out) if (out or "").strip() else []
+        except (TypeError, json.JSONDecodeError):
+            # Teardown after a failed/partial deploy or SSH blip can return
+            # empty or non-JSON orch output; skip discovery rather than crash.
+            LOG.warning(
+                "Could not parse nvmeof orch ls during service discovery: %r",
+                (out or "")[:200],
+            )
+            return
+        if not isinstance(services, list):
+            LOG.warning(
+                "Unexpected nvmeof orch ls payload type %s during discovery",
+                type(services).__name__,
+            )
+            return
         for service in services:
-            if "nvmeof" not in service["service_name"]:
+            if "nvmeof" not in service.get("service_name", ""):
                 continue
             if self.group:
                 if not service["service_name"].endswith(f".{self.group}"):
@@ -359,6 +420,62 @@ class NVMeService:
                 self.service_id,
             )
             return
+
+    def _remove_orphaned_nvmeof_daemons(self):
+        """Remove NVMeoF daemons whose hosts are outside the current placement.
+
+        Orch scale-down often updates ``size`` while leaving extra daemons
+        running (``running > size``, e.g. 2/1 or 9/8). That makes
+        ``check_service_exists`` time out and cascades into later suite tests.
+        Force-remove daemons on hosts that are no longer in ``gw_nodes``.
+        """
+        if not self.gw_nodes:
+            return
+        expected = {node.hostname for node in self.gw_nodes}
+        orch = Orch(self.ceph_cluster, **{})
+        out, _ = orch.shell(
+            args=["ceph", "orch", "ps", "--daemon_type", "nvmeof", "--format", "json"]
+        )
+        try:
+            daemons = json.loads(out) if out else []
+        except (TypeError, json.JSONDecodeError):
+            LOG.warning("Could not parse nvmeof orch ps for orphan cleanup: %s", out)
+            return
+        if not isinstance(daemons, list):
+            return
+
+        removed = False
+        for daemon in daemons:
+            service_name = daemon.get("service_name") or ""
+            daemon_name = daemon.get("daemon_name") or ""
+            hostname = daemon.get("hostname") or ""
+            if (
+                self.group
+                and self.group not in service_name
+                and self.group not in daemon_name
+            ):
+                continue
+            if hostname in expected:
+                continue
+            if not daemon_name:
+                continue
+            LOG.warning(
+                "Removing orphaned NVMeoF daemon %s on %s (not in placement %s)",
+                daemon_name,
+                hostname,
+                sorted(expected),
+            )
+            try:
+                orch.shell(
+                    args=["ceph", "orch", "daemon", "rm", daemon_name, "--force"]
+                )
+                removed = True
+            except Exception as exc:
+                LOG.error("Failed to remove orphaned daemon %s: %s", daemon_name, exc)
+        # Give orch a moment to drop removed daemons so check_service_exists
+        # does not keep seeing running > size.
+        if removed:
+            time.sleep(5)
 
     def deploy(self):
         """
@@ -374,9 +491,39 @@ class NVMeService:
             ceph_cluster=self.ceph_cluster, ceph_version=self.ceph_version
         )
 
+        # Drop daemons left behind by a previous larger placement before apply
+        # so check_service_exists does not sit on running > size.
+        self._remove_orphaned_nvmeof_daemons()
+
         deploy_config = self._create_spec_deployment_config()
         if deploy_config:
-            test_nvmeof.run(self.ceph_cluster, **deploy_config)
+            skip_verify = self._should_skip_service_verify()
+            try:
+                # deepcopy: test_nvmeof.run pops config["command"]
+                test_nvmeof.run(self.ceph_cluster, **deepcopy(deploy_config))
+            except Exception as exc:
+                if skip_verify and isinstance(exc, OrchApplyServiceFailure):
+                    # Intentional oversize placement: orch may keep running > size
+                    # after product caps ``size``. Apply already scheduled.
+                    LOG.warning(
+                        "skip_service_verify: ignoring apply health-check "
+                        "failure after schedule: %s",
+                        exc,
+                    )
+                else:
+                    # Placement shrink can still race; scrub orphans and retry once.
+                    self._remove_orphaned_nvmeof_daemons()
+                    try:
+                        test_nvmeof.run(self.ceph_cluster, **deepcopy(deploy_config))
+                    except OrchApplyServiceFailure as retry_exc:
+                        if skip_verify:
+                            LOG.warning(
+                                "skip_service_verify: ignoring apply health-check "
+                                "failure after retry: %s",
+                                retry_exc,
+                            )
+                        else:
+                            raise
 
         self._discover_service_name()
 

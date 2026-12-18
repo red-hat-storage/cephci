@@ -47,6 +47,7 @@ Full procedure (in order)
         --trsvcid 4420 --nqn SUBSYSTEM_NQN --tls
 """
 
+import json
 import time
 
 from ceph.ceph import CommandFailed
@@ -303,16 +304,77 @@ def setup_initiator_tls_psk(initiator_node, subsysnqn):
 # ---------------------------------------------------------------------------
 
 
-def add_secure_listener(gateway, nqn, traddr, trsvcid, host_name):
+# Peer CLI can return this before OMAP has the subsystem created on GW0.
+_SUBSYSTEM_NOT_FOUND_MARKERS = (
+    "can't find subsystem",
+    "cannot find subsystem",
+    "could not find subsystem",
+)
+
+# Wait for peer OMAP sync when listener add is aimed at a peer GW.
+_LISTENER_SYNC_RETRIES = 18
+_LISTENER_SYNC_INTERVAL_SEC = 5
+
+
+def listener_already_present(exc):
+    """True when listener add failed because a listener already exists.
+
+    On Ceph >= 20.2.1, ``subsystem add --network_mask`` (optionally with
+    ``--secure_listeners``) creates listeners for every GW address in the
+    mask. A later manual ``listener add`` then fails with
+    ``Subsystem already listens on address``, or with the mask/manual
+    mutual-exclusion error — treat both as success.
+    """
+    err = str(exc).lower()
+    if "already exists" in err or "already listens" in err:
+        return True
+    return "network mask configured" in err and "manual listeners" in err
+
+
+def _subsystem_not_on_gateway(exc):
+    """True when the CLI target has not yet learned the subsystem from peers."""
+    err = str(exc).lower()
+    return any(marker in err for marker in _SUBSYSTEM_NOT_FOUND_MARKERS)
+
+
+def add_secure_listeners(cli_gateway, gateways, nqn, trsvcid):
+    """Add a secure listener for every gateway via *cli_gateway*.
+
+    Always route the CLI through the gateway that already has the subsystem
+    (usually ``gateways[0]``). Aiming ``--server_address`` at a peer before
+    OMAP sync finishes returns ``can't find subsystem`` — especially with
+    ``state_update_notify=false``.
+    """
+    for target in gateways:
+        add_secure_listener(
+            cli_gateway,
+            nqn,
+            target.node.ip_address,
+            trsvcid,
+            target.node.hostname,
+        )
+
+
+def add_secure_listener(
+    gateway,
+    nqn,
+    traddr,
+    trsvcid,
+    host_name,
+    sync_retries=_LISTENER_SYNC_RETRIES,
+    sync_interval=_LISTENER_SYNC_INTERVAL_SEC,
+):
     """Add a TLS-secure listener to a subsystem.
 
-    Idempotent: silently skips if a secure listener already exists at the same
-    address:port. That happens when leftover OMAP is still present, and on
-    20.2.1+ when ``subsystem add --secure_listeners --network_mask`` already
-    created the listener. The gateway then returns ``Subsystem already listens
-    on address``. Raises if the clash is with an *insecure* listener — that
-    indicates a YAML misconfiguration (``secure_listener: true`` missing from
-    the subsystem block).
+    Idempotent: silently skips when a secure listener already exists at the
+    same address:port (leftover OMAP or a prior successful add; see
+    :func:`listener_already_present`). Raises if the clash is with an
+    *insecure* listener — that indicates a YAML misconfiguration
+    (``secure_listener: true`` missing from the subsystem block).
+
+    Retries when the CLI target has not yet synced the subsystem from a peer
+    (``can't find subsystem``). Prefer :func:`add_secure_listeners` so peer
+    listeners are created through the primary gateway instead.
 
     Doc step::
 
@@ -326,6 +388,8 @@ def add_secure_listener(gateway, nqn, traddr, trsvcid, host_name):
         traddr (str): Gateway IP address.
         trsvcid (int|str): Listener port (default 4420).
         host_name (str): Gateway hostname.
+        sync_retries (int): Attempts when the peer lacks the subsystem.
+        sync_interval (int|float): Seconds between sync retries.
     """
     LOG.info(
         "add_secure_listener: nqn=%s traddr=%s trsvcid=%s secure=True",
@@ -333,42 +397,119 @@ def add_secure_listener(gateway, nqn, traddr, trsvcid, host_name):
         traddr,
         trsvcid,
     )
-    try:
-        gateway.listener.add(
-            **{
-                "args": {
-                    "subsystem": nqn,
-                    "traddr": traddr,
-                    "trsvcid": trsvcid,
-                    "host-name": host_name,
-                    "secure": True,
+    last_exc = None
+    for attempt in range(1, sync_retries + 1):
+        try:
+            gateway.listener.add(
+                **{
+                    "args": {
+                        "subsystem": nqn,
+                        "traddr": traddr,
+                        "trsvcid": trsvcid,
+                        "host-name": host_name,
+                        "secure": True,
+                    }
                 }
-            }
-        )
-    except Exception as exc:
-        err_str = str(exc)
-        err_lower = err_str.lower()
-        if "already exists" in err_lower or "already listens" in err_lower:
-            # Listener already present from --secure_listeners/--network_mask
-            # or leftover OMAP. Treat as success.
-            LOG.info(
-                "add_secure_listener: listener %s:%s already present on %s — skipping",
-                traddr,
-                trsvcid,
-                nqn,
             )
-        elif "clashes with the existing insecure listener" in err_str:
-            # Insecure listener clash — this is a YAML misconfiguration: the subsystem
-            # was added without --secure_listeners, which auto-created an insecure listener.
-            # The subsystem block must have secure_listener: true in the YAML.
-            raise RuntimeError(
-                f"add_secure_listener: INSECURE listener clash on {nqn} at {traddr}:{trsvcid}. "
-                f"Ensure 'secure_listener: true' is set in the subsystem config block so that "
-                f"'subsystem add --secure_listeners True' is used (not the default insecure add). "
-                f"Original error: {exc}"
-            ) from exc
-        else:
+            return
+        except Exception as exc:
+            last_exc = exc
+            err_str = str(exc)
+            if listener_already_present(exc):
+                LOG.info(
+                    "add_secure_listener: listener %s:%s already present on %s — skipping",
+                    traddr,
+                    trsvcid,
+                    nqn,
+                )
+                return
+            if "clashes with the existing insecure listener" in err_str:
+                raise RuntimeError(
+                    f"add_secure_listener: INSECURE listener clash on {nqn} at "
+                    f"{traddr}:{trsvcid}. Ensure 'secure_listener: true' is set in "
+                    f"the subsystem config block so that "
+                    f"'subsystem add --secure_listeners True' is used (not the "
+                    f"default insecure add). Original error: {exc}"
+                ) from exc
+            if _subsystem_not_on_gateway(exc) and attempt < sync_retries:
+                LOG.info(
+                    "add_secure_listener: subsystem %s not yet on CLI target "
+                    "(attempt %s/%s); waiting %ss for peer sync",
+                    nqn,
+                    attempt,
+                    sync_retries,
+                    sync_interval,
+                )
+                time.sleep(sync_interval)
+                continue
             raise
+    if last_exc:
+        raise last_exc
+
+
+def add_plain_listener(
+    gateway,
+    nqn,
+    traddr,
+    trsvcid,
+    host_name,
+    sync_retries=_LISTENER_SYNC_RETRIES,
+    sync_interval=_LISTENER_SYNC_INTERVAL_SEC,
+):
+    """Add a plaintext listener, skipping if one already exists.
+
+    Non-TLS suites on Ceph >= 20.2.1 often create listeners via
+    ``subsystem add --network_mask``. Manual add then fails with the
+    mask/manual mutual-exclusion error — treat that as already present.
+    (TLS-PSK skips ``--network_mask`` and uses :func:`add_secure_listener`.)
+
+    Retries on peer ``can't find subsystem`` the same way as
+    :func:`add_secure_listener`.
+    """
+    LOG.info(
+        "add_plain_listener: nqn=%s traddr=%s trsvcid=%s",
+        nqn,
+        traddr,
+        trsvcid,
+    )
+    last_exc = None
+    for attempt in range(1, sync_retries + 1):
+        try:
+            gateway.listener.add(
+                **{
+                    "args": {
+                        "subsystem": nqn,
+                        "traddr": traddr,
+                        "trsvcid": trsvcid,
+                        "host-name": host_name,
+                    }
+                }
+            )
+            return
+        except Exception as exc:
+            last_exc = exc
+            if listener_already_present(exc):
+                LOG.info(
+                    "add_plain_listener: listener %s:%s already present on %s — skipping",
+                    traddr,
+                    trsvcid,
+                    nqn,
+                )
+                return
+            if _subsystem_not_on_gateway(exc) and attempt < sync_retries:
+                LOG.info(
+                    "add_plain_listener: subsystem %s not yet on CLI target "
+                    "(attempt %s/%s); waiting %ss for peer sync",
+                    nqn,
+                    attempt,
+                    sync_retries,
+                    sync_interval,
+                )
+                time.sleep(sync_interval)
+                continue
+            raise
+    if last_exc:
+        raise last_exc
 
 
 # ---------------------------------------------------------------------------
@@ -426,12 +567,14 @@ def add_host_with_psk(gateway, nqn, hostnqn, key_data, dhchap_key=None):
                 hostnqn,
                 nqn,
             )
-            # Delete the stale host entry, then add fresh with current PSK
+            # force=True: host may be in a namespace grant / netmask (TS-12),
+            # which rejects a plain host del.
             gateway.host.delete(
                 **{
                     "args": {
                         "subsystem": nqn,
                         "host": hostnqn,
+                        "force": True,
                     }
                 }
             )
@@ -443,9 +586,262 @@ def add_host_with_psk(gateway, nqn, hostnqn, key_data, dhchap_key=None):
             raise
 
 
+def _gateway_label(gateway):
+    """Hostname for logs; fall back to the listener IP."""
+    node = getattr(gateway, "node", None)
+    if node is None:
+        return str(gateway)
+    return getattr(node, "hostname", None) or getattr(node, "ip_address", str(gateway))
+
+
+def _peer_gateways(primary, gateways):
+    """Gateways other than *primary* (matched by listener IP)."""
+    primary_ip = getattr(getattr(primary, "node", None), "ip_address", None)
+    peers = []
+    for gw in gateways or []:
+        if gw is primary:
+            continue
+        gw_ip = getattr(getattr(gw, "node", None), "ip_address", None)
+        if primary_ip and gw_ip and gw_ip == primary_ip:
+            continue
+        peers.append(gw)
+    return peers
+
+
+def gateway_has_subsystem(gateway, nqn):
+    """Return True when *gateway*'s SPDK/CLI view lists subsystem *nqn*."""
+    try:
+        out, _ = gateway.subsystem.list(**{"base_cmd_args": {"format": "json"}})
+        data = json.loads(out) if out else {}
+        return any(sub.get("nqn") == nqn for sub in data.get("subsystems", []))
+    except Exception as exc:
+        LOG.debug(
+            "gateway_has_subsystem: %s nqn=%s failed: %s",
+            _gateway_label(gateway),
+            nqn,
+            exc,
+        )
+        return False
+
+
+def gateway_has_host(gateway, nqn, hostnqn):
+    """Return True when *gateway*'s host list includes *hostnqn* on *nqn*.
+
+    ``host list`` reflects the SPDK-side host (and its PSK keyring entry), not
+    merely the OMAP local cache. That distinction matters with
+    ``state_update_notify=false``: a bulk OMAP catch-up can absorb a ``host_``
+    key into local state without ever calling ``add_host`` / ``Added PSK``.
+    """
+    try:
+        out, _ = gateway.host.list(
+            **{
+                "base_cmd_args": {"format": "json"},
+                "args": {"subsystem": nqn},
+            }
+        )
+        data = json.loads(out) if out else {}
+        return any(host.get("nqn") == hostnqn for host in data.get("hosts", []))
+    except Exception as exc:
+        LOG.debug(
+            "gateway_has_host: %s nqn=%s host=%s failed: %s",
+            _gateway_label(gateway),
+            nqn,
+            hostnqn,
+            exc,
+        )
+        return False
+
+
+def wait_for_subsystem_on_gateways(gateways, nqn, timeout=150, interval=5):
+    """Block until every gateway lists *nqn* (OMAP peer catch-up).
+
+    Raises:
+        AssertionError: A gateway still lacks the subsystem after *timeout*.
+    """
+    pending = list(gateways or [])
+    if not pending:
+        return
+    deadline = time.monotonic() + timeout
+    while pending:
+        still = [gw for gw in pending if not gateway_has_subsystem(gw, nqn)]
+        if not still:
+            LOG.info(
+                "wait_for_subsystem_on_gateways: all gateways have %s",
+                nqn,
+            )
+            return
+        if time.monotonic() >= deadline:
+            missing = [_gateway_label(gw) for gw in still]
+            raise AssertionError(
+                f"Gateways still missing subsystem {nqn} after {timeout}s: {missing}"
+            )
+        LOG.info(
+            "wait_for_subsystem_on_gateways: waiting on %s for %s",
+            [_gateway_label(gw) for gw in still],
+            nqn,
+        )
+        pending = still
+        time.sleep(interval)
+
+
+def wait_for_host_on_gateways(gateways, nqn, hostnqn, timeout=150, interval=5):
+    """Block until every gateway's host list includes *hostnqn* on *nqn*.
+
+    Returns:
+        list: Gateways still missing the host (empty on success).
+    """
+    pending = list(gateways or [])
+    if not pending:
+        return []
+    deadline = time.monotonic() + timeout
+    while pending:
+        still = [gw for gw in pending if not gateway_has_host(gw, nqn, hostnqn)]
+        if not still:
+            LOG.info(
+                "wait_for_host_on_gateways: all gateways have host %s on %s",
+                hostnqn,
+                nqn,
+            )
+            return []
+        if time.monotonic() >= deadline:
+            return still
+        LOG.info(
+            "wait_for_host_on_gateways: waiting on %s for host %s on %s",
+            [_gateway_label(gw) for gw in still],
+            hostnqn,
+            nqn,
+        )
+        pending = still
+        time.sleep(interval)
+    return pending
+
+
+def _force_readd_host_with_psk(gateway, nqn, hostnqn, key_data, dhchap_key=None):
+    """Delete then re-add the host so peers see a fresh OMAP host delta."""
+    LOG.warning(
+        "force re-add host %s on %s — peer SPDK never installed the PSK "
+        "(bulk OMAP catch-up under state_update_notify=false)",
+        hostnqn,
+        nqn,
+    )
+    try:
+        gateway.host.delete(
+            **{
+                "args": {
+                    "subsystem": nqn,
+                    "host": hostnqn,
+                    "force": True,
+                }
+            }
+        )
+    except Exception as exc:
+        LOG.warning(
+            "force re-add: host delete on %s returned %s — continuing with add",
+            nqn,
+            exc,
+        )
+    time.sleep(2)
+    add_host_with_psk(gateway, nqn, hostnqn, key_data, dhchap_key=dhchap_key)
+
+
+def ensure_host_psk_replicated(
+    primary,
+    gateways,
+    nqn,
+    hostnqn,
+    key_data,
+    dhchap_key=None,
+    sync_timeout=150,
+    interval=5,
+):
+    """Add host+PSK on *primary* only after peers already have the subsystem.
+
+    With ``state_update_notify=false``, a peer that catches up a large OMAP
+    delta (subsystem + NS + listeners + host in one poll) can
+    ``local.reset`` the ``host_`` key into its cache without ever running
+    ``add_host`` / ``Added PSK`` (HLZ9QV: peer update 7→16). Later
+    ``update-trigger`` versions are no-ops, so ``nvme connect --tls`` to that
+    peer fails with ``Could not find PSK for identity`` for the whole retry
+    budget.
+
+    Waiting until peers already list the subsystem makes the host write a
+    small incremental OMAP update. After add, ``host list`` on each peer is
+    checked (SPDK view). If a peer still lacks the host, force delete+add on
+    *primary* once so a fresh host delta is published.
+
+    Mid-test rotations that must keep the OMAP keep_connections race intact
+    should keep calling :func:`add_host_with_psk` on a single gateway instead.
+
+    Args:
+        primary: Gateway that receives ``host add`` (usually gateways[0]).
+        gateways (list): All gateways in the group (primary + peers).
+        nqn (str): Subsystem NQN.
+        hostnqn (str): Initiator host NQN.
+        key_data (str): TLS PSK from nvme gen-tls-key.
+        dhchap_key (str|None): Host DHCHAP key when the subsystem has one.
+        sync_timeout (int): Seconds to wait for subsystem / host on peers.
+        interval (int): Poll interval in seconds.
+    """
+    peers = _peer_gateways(primary, gateways)
+    # Include primary so we do not host-add before its own CLI sees the NQN.
+    wait_for_subsystem_on_gateways(
+        list(gateways or [primary]),
+        nqn,
+        timeout=sync_timeout,
+        interval=interval,
+    )
+    add_host_with_psk(primary, nqn, hostnqn, key_data, dhchap_key=dhchap_key)
+    if not peers:
+        return
+
+    missing = wait_for_host_on_gateways(
+        peers, nqn, hostnqn, timeout=sync_timeout, interval=interval
+    )
+    if not missing:
+        return
+
+    LOG.warning(
+        "ensure_host_psk_replicated: peers %s still missing host %s on %s "
+        "after %ss — forcing primary host delete+add",
+        [_gateway_label(gw) for gw in missing],
+        hostnqn,
+        nqn,
+        sync_timeout,
+    )
+    _force_readd_host_with_psk(primary, nqn, hostnqn, key_data, dhchap_key=dhchap_key)
+    missing = wait_for_host_on_gateways(
+        peers, nqn, hostnqn, timeout=sync_timeout, interval=interval
+    )
+    if missing:
+        raise AssertionError(
+            "Peers still missing host PSK after force re-add: "
+            f"{[_gateway_label(gw) for gw in missing]} (nqn={nqn}, host={hostnqn})"
+        )
+
+
 # ---------------------------------------------------------------------------
 # Phase 6 — Connect from initiator with --tls
 # ---------------------------------------------------------------------------
+
+
+def psk_peer_sync_timeout(config):
+    """Seconds to wait for a peer GW to learn a host PSK from OMAP.
+
+    With ``state_update_notify=false``, a ``host add`` that lands just after a
+    poll can leave peers without the key for nearly two full
+    ``state_update_interval_sec`` windows. Suite YAML may override via
+    ``peer_sync_wait_sec``.
+
+    Args:
+        config (dict): Suite / test config.
+
+    Returns:
+        int: Retry budget for ``connect_with_tls_until`` /
+        :func:`ensure_host_psk_replicated`.
+    """
+    interval = int(config.get("state_update_interval_sec", 30))
+    default = (2 * interval) + 30
+    return int(config.get("peer_sync_wait_sec", default))
 
 
 def nvme_connect_command(
@@ -458,6 +854,7 @@ def nvme_connect_command(
     ctrl_loss_tmo=None,
     reconnect_delay=None,
     hostnqn=None,
+    duplicate_connect=False,
 ):
     """Build one ``nvme connect`` command.
 
@@ -465,6 +862,8 @@ def nvme_connect_command(
     ``--tls`` and ``--dhchap-secret`` only when that case needs them.
     ``hostnqn`` presents a specific host identity; omit it to use the
     initiator's own ``/etc/nvme/hostnqn``.
+    ``duplicate_connect`` is required when adding another path to an NQN that
+    already has a live controller (multi-listener / ANA setups).
     """
     cmd = (
         f"nvme connect --transport tcp "
@@ -483,6 +882,8 @@ def nvme_connect_command(
         cmd += f" --ctrl-loss-tmo {ctrl_loss_tmo}"
     if reconnect_delay is not None:
         cmd += f" --reconnect-delay {reconnect_delay}"
+    if duplicate_connect:
+        cmd += " --duplicate-connect"
     return cmd
 
 
@@ -498,6 +899,7 @@ def connect_with_tls(
     dhchap_secret=None,
     tls=True,
     hostnqn=None,
+    duplicate_connect=False,
 ):
     """Connect to the NVMe-oF target using TLS.
 
@@ -527,6 +929,8 @@ def connect_with_tls(
         tls (bool): Include ``--tls``. The DHCHAP-only negative leaves this false.
         hostnqn (str|None): Host NQN to present as ``--hostnqn``. None uses the
             initiator's own host NQN.
+        duplicate_connect (bool): Pass ``--duplicate-connect`` so a second path
+            to an already-connected NQN is accepted.
 
     Returns:
         tuple: (stdout, stderr) on success; (None, str(exc)) on expected failure.
@@ -544,6 +948,7 @@ def connect_with_tls(
         ctrl_loss_tmo=ctrl_loss_tmo,
         reconnect_delay=reconnect_delay,
         hostnqn=hostnqn,
+        duplicate_connect=duplicate_connect,
     )
     LOG.info("connect_with_tls: %s (expect_failure=%s)", cmd, expect_failure)
     try:
@@ -624,6 +1029,55 @@ def connect_with_tls_until(
                 timeout,
             )
             time.sleep(interval)
+
+
+def connect_tls_listeners(
+    initiator_node,
+    addrs,
+    trsvcid,
+    nqn,
+    timeout,
+    **connect_kwargs,
+):
+    """Connect ``--tls`` to every listener, with multipath-safe extras.
+
+    The first address is connected normally (it is usually the GW that just
+    took ``host add`` and already has the PSK). Later addresses use
+    ``--duplicate-connect`` so the kernel accepts another path to the same
+    NQN, and ``connect_with_tls_until`` so peers that still lack the OMAP-
+    replicated host PSK are retried.
+
+    Args:
+        initiator_node: CephNode for the initiator.
+        addrs (list): Gateway listener IP addresses.
+        trsvcid (int|str): Listener port.
+        nqn (str): Subsystem NQN.
+        timeout (int): Peer PSK sync retry budget in seconds.
+        connect_kwargs: Forwarded to ``connect_with_tls`` /
+            ``connect_with_tls_until`` (for example ``hostnqn``).
+    """
+    for index, addr in enumerate(addrs):
+        kwargs = dict(connect_kwargs)
+        if index > 0:
+            kwargs["duplicate_connect"] = True
+        if timeout:
+            connect_with_tls_until(
+                initiator_node,
+                addr,
+                trsvcid,
+                nqn,
+                timeout=timeout,
+                **kwargs,
+            )
+        else:
+            connect_with_tls(
+                initiator_node,
+                addr,
+                trsvcid,
+                nqn,
+                expect_failure=False,
+                **kwargs,
+            )
 
 
 def nvmeof_daemons_serving(daemons):
@@ -731,6 +1185,14 @@ def assert_plain_connect_refused(initiator_node, traddr, trsvcid, nqn, context="
     try:
         initiator_node.exec_command(cmd=cmd, sudo=True)
     except CommandFailed as exc:
+        err = str(exc).lower()
+        # Still attached via --tls: a second connect reports "already connected"
+        # and is not evidence that a plain session was refused (D5A1N4 HA).
+        if "already connected" in err or "already exist" in err:
+            raise AssertionError(
+                f"{label}plain connect inconclusive — initiator is still "
+                f"connected to {nqn}; disconnect before checking TLS refusal: {exc}"
+            ) from exc
         if connect_failure_is_listener_down(exc):
             raise AssertionError(
                 f"{label}plain connect failed because the listener is down, "

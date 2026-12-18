@@ -4,8 +4,13 @@ NVMe High Availability Module.
 
 import json
 import re
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+
+from ibm_cloud_sdk_core.api_exception import ApiException
+from requests.exceptions import ConnectionError, RequestException
+from urllib3.exceptions import ProtocolError
 
 from ceph.ceph import CommandFailed
 from ceph.ceph_admin.daemon import Daemon
@@ -14,6 +19,7 @@ from ceph.ceph_admin.orch import Orch
 from ceph.parallel import parallel
 from ceph.utils import find_vm_node_by_hostname, get_openstack_driver
 from ceph.waiter import WaitUntil
+from compute.ibm_vpc import get_ibm_service, retry_on_rate_limit
 from tests.nvmeof.workflows.gateway_entities import fetch_namespaces
 from tests.nvmeof.workflows.initiator import (
     compare_client_namespace,
@@ -36,9 +42,244 @@ LOG = Log(__name__)
 NSEC_TO_SEC = 1e-9  # 1 nanosecond = 1e-9 seconds
 USEC_TO_SEC = 1e-6  # 1 microsecond = 1e-6 seconds
 
+# Parallel n-1 power cycles slam the IBM VPC edge; ConnectionResetError is
+# common and transient. Keep retries / pacing in the NVMeoF HA path so shared
+# compute helpers (NFS/rados soft stop) stay unchanged.
+_IBMC_TRANSIENT_ERRORS = (ConnectionError, ProtocolError, RequestException, OSError)
+_IBMC_ACTION_TRIES = 8
+_IBMC_ACTION_BACKOFF_SEC = 3
+_IBMC_ACTION_GAP_SEC = 1.0
+_IBMC_ACTION_LOCK = threading.Lock()
+_IBMC_LAST_ACTION_AT = 0.0
+
 
 def get_current_timestamp():
     return time.perf_counter(), time.asctime()
+
+
+def _retry_ibmc_instance_action(service, node_id, **action_kwargs):
+    """Call ``create_instance_action`` with rate-limit and connection retries.
+
+    ``retry_on_rate_limit`` only absorbs HTTP 429. Parallel HA force-stops also
+    see ``Connection reset by peer`` / aborted TLS; retry those here and pace
+    submissions so seven workers do not open the action at the same instant.
+    """
+    global _IBMC_LAST_ACTION_AT
+    backoff = _IBMC_ACTION_BACKOFF_SEC
+    action = action_kwargs.get("type", "action")
+    last_exc = None
+    for attempt in range(1, _IBMC_ACTION_TRIES + 1):
+        try:
+            with _IBMC_ACTION_LOCK:
+                gap = _IBMC_ACTION_GAP_SEC - (time.monotonic() - _IBMC_LAST_ACTION_AT)
+                if gap > 0:
+                    time.sleep(gap)
+                try:
+                    return retry_on_rate_limit(
+                        service.create_instance_action,
+                        node_id,
+                        **action_kwargs,
+                    )
+                finally:
+                    _IBMC_LAST_ACTION_AT = time.monotonic()
+        except _IBMC_TRANSIENT_ERRORS as exc:
+            last_exc = exc
+            if attempt >= _IBMC_ACTION_TRIES:
+                break
+            LOG.warning(
+                "IBM %s on %s failed (attempt %s/%s): %s; retry in %ss",
+                action,
+                node_id,
+                attempt,
+                _IBMC_ACTION_TRIES,
+                exc,
+                backoff,
+            )
+            time.sleep(backoff)
+            backoff = min(backoff * 2, 30)
+    raise Exception(
+        f"IBM {action} on {node_id} failed after {_IBMC_ACTION_TRIES} attempts: "
+        f"{last_exc}"
+    ) from last_exc
+
+
+def _ibmc_api_needs_soft_stop_first(exc):
+    """True when VPC rejects force-stop until a soft stop was requested."""
+    return isinstance(exc, ApiException) and (
+        exc.code == 400 and "non-force stop must first be requested" in str(exc).lower()
+    )
+
+
+def _ibmc_force_stop_and_wait(vm_node, hostname):
+    """Force-stop an IBM Cloud VM and wait until it is stopped.
+
+    Kept in the NVMeoF HA path (not ``compute/ibm_vpc.py``) so NFS/rados soft
+    shutdown callers stay unchanged.
+
+    IBM VPC rejects ``force=True`` until a non-force stop was requested
+    (HTTP 400: "a non-force stop must first be requested"). Soft-stop first,
+    then force-stop so SPDK/ACPI under load cannot hang the fault-injection
+    window. Retries rate limits and transient VPC connection drops for
+    parallel n-1 power cycles.
+    """
+    if not getattr(vm_node, "node", None):
+        raise Exception(f"[ {hostname} ]: IBM vm_node has no instance handle")
+    node_id = vm_node.node["id"]
+    creds = vm_node._os_cred_ibm
+    LOG.info(
+        "IBM soft-then-force stop %s (ID: %s) for NVMeoF HA fault injection",
+        hostname,
+        node_id,
+    )
+    service = get_ibm_service(
+        access_key=creds["accesskey"],
+        service_url=creds["service_url"],
+    )
+    # ``_wait_until_vm_state`` polls via ``self.service``.
+    vm_node.service = service
+
+    # Soft stop first — required by the VPC API before force is accepted.
+    try:
+        _retry_ibmc_instance_action(service, node_id, type="stop")
+    except ApiException as exc:
+        if exc.code != 400:
+            raise
+        # Already stopping/stopped from a prior attempt — continue to force.
+        LOG.warning(
+            "IBM soft-stop %s returned 400 (%s); continuing to force-stop",
+            hostname,
+            exc,
+        )
+
+    try:
+        _retry_ibmc_instance_action(service, node_id, type="stop", force=True)
+    except ApiException as exc:
+        if _ibmc_api_needs_soft_stop_first(exc):
+            # Soft stop may have been lost on a connection reset; repeat the
+            # required sequence once more before waiting on state.
+            LOG.warning(
+                "IBM force-stop %s rejected (%s); reissuing soft-then-force",
+                hostname,
+                exc,
+            )
+            _retry_ibmc_instance_action(service, node_id, type="stop")
+            _retry_ibmc_instance_action(service, node_id, type="stop", force=True)
+        elif exc.code == 400:
+            # Already stopping / stopped after soft stop — wait it out.
+            LOG.warning(
+                "IBM force-stop %s returned 400 (%s); waiting for stopped state",
+                hostname,
+                exc,
+            )
+        else:
+            raise
+
+    _ibmc_wait_until_vm_state(vm_node, node_id, "stopped", hostname)
+
+
+def _ibmc_wait_until_vm_state(vm_node, node_id, target_state, hostname, timeout=1200):
+    """Poll IBM VSI state; retry transient VPC connection drops between polls.
+
+    ``retry_on_rate_limit`` only absorbs HTTP 429. Parallel n-1 failback also
+    hits ``Connection reset by peer`` on ``get_instance``; without retries that
+    aborts HA after stop already succeeded.
+    """
+    start = time.monotonic()
+    backoff = _IBMC_ACTION_BACKOFF_SEC
+    consecutive_transient = 0
+    node_details = None
+    while time.monotonic() - start < timeout:
+        try:
+            resp = retry_on_rate_limit(vm_node.service.get_instance, node_id)
+            consecutive_transient = 0
+            backoff = _IBMC_ACTION_BACKOFF_SEC
+        except _IBMC_TRANSIENT_ERRORS as exc:
+            consecutive_transient += 1
+            if consecutive_transient >= _IBMC_ACTION_TRIES:
+                raise Exception(
+                    f"[ {hostname} ]: IBM get_instance failed after "
+                    f"{_IBMC_ACTION_TRIES} consecutive transient errors while "
+                    f"waiting for {target_state}: {exc}"
+                ) from exc
+            LOG.warning(
+                "IBM get_instance %s while waiting for %s failed (transient %s/%s): "
+                "%s; retry in %ss",
+                node_id,
+                target_state,
+                consecutive_transient,
+                _IBMC_ACTION_TRIES,
+                exc,
+                backoff,
+            )
+            time.sleep(backoff)
+            backoff = min(backoff * 2, 30)
+            continue
+
+        if resp.get_status_code() != 200:
+            time.sleep(5)
+            continue
+
+        node_details = resp.get_result()
+        status = node_details.get("status")
+        if status == target_state:
+            duration = int(time.monotonic() - start)
+            LOG.info(
+                "%s moved to %s state in %d seconds.",
+                node_details.get("name", hostname),
+                target_state,
+                duration,
+            )
+            return
+        if status == "failed":
+            raise Exception(
+                f"[ {hostname} ]: IBM VM entered failed state: "
+                f"{node_details.get('status_reasons')}"
+            )
+        time.sleep(5)
+
+    name = (node_details or {}).get("name", hostname)
+    status = (node_details or {}).get("status", "unknown")
+    raise Exception(
+        f"[ {hostname} ]: timed out waiting for IBM VM {name} to reach "
+        f"{target_state} (last status={status})"
+    )
+
+
+def _ibmc_start_and_wait(vm_node, hostname):
+    """Start an IBM Cloud VM and wait until it is running.
+
+    Mirrors ``_ibmc_force_stop_and_wait`` retry/pacing for parallel n-1
+    failback power-on. Shared ``ibm_vpc.CephVMNodeVPC.power_on`` stays
+    unchanged for NFS/rados callers.
+    """
+    if not getattr(vm_node, "node", None):
+        raise Exception(f"[ {hostname} ]: IBM vm_node has no instance handle")
+    node_id = vm_node.node["id"]
+    creds = vm_node._os_cred_ibm
+    LOG.info(
+        "IBM start %s (ID: %s) for NVMeoF HA failback",
+        hostname,
+        node_id,
+    )
+    service = get_ibm_service(
+        access_key=creds["accesskey"],
+        service_url=creds["service_url"],
+    )
+    vm_node.service = service
+
+    try:
+        _retry_ibmc_instance_action(service, node_id, type="start")
+    except ApiException as exc:
+        if exc.code != 400:
+            raise
+        # Already starting/running from a prior attempt — wait it out.
+        LOG.warning(
+            "IBM start %s returned 400 (%s); waiting for running state",
+            hostname,
+            exc,
+        )
+
+    _ibmc_wait_until_vm_state(vm_node, node_id, "running", hostname)
 
 
 class HighAvailability:
@@ -361,12 +602,16 @@ class HighAvailability:
         Returns:
             Boolean
         """
-        # check if cloud_type is openstack then power on/off the node
-        if self.config.get("cloud-type") == "openstack":
-            LOG.info(
-                f"Powering on/off {gateway.node.hostname} node in "
-                f"environment {self.config.get('cloud-type')} in {action} mode"
-            )
+        cloud_type = self.config.get("cloud-type")
+        hostname = gateway.node.hostname
+        LOG.info(
+            "Powering on/off %s node in environment %s in %s mode",
+            hostname,
+            cloud_type,
+            action,
+        )
+
+        if cloud_type == "openstack":
             osp_cred = self.config.get("osp_cred")
             driver = get_openstack_driver(osp_cred)
             ops = {
@@ -374,7 +619,7 @@ class HighAvailability:
                 "stop": driver.ex_stop_node,
                 "is-active": self.is_node_active,
             }
-            nodename = gateway.node.hostname.lower().replace("-", "_")
+            nodename = hostname.lower().replace("-", "_")
             driver_node = next(
                 (
                     node
@@ -383,12 +628,16 @@ class HighAvailability:
                 ),
                 None,
             )
+            if driver_node is None:
+                raise Exception(
+                    f"[ {hostname} ]: OpenStack node not found for power {action}"
+                )
 
             op = ops[action]
             op(driver_node)
 
             if wait_for_active_state is None:
-                return
+                return True
 
             is_active = ops["is-active"]
             for w in WaitUntil(timeout=300):
@@ -404,19 +653,54 @@ class HighAvailability:
                 LOG.error(f"[ {nodename} ] {action} failed even after 300s timeout..")
 
             return False
-        elif self.config.get("cloud-type") == "ibmc":
-            LOG.info(
-                f"Powering on/off {gateway.node.hostname} node in "
-                f"environment {self.config.get('cloud-type')} in {action} mode"
-            )
-            vm_node = find_vm_node_by_hostname(self.cluster, gateway.node.hostname)
+
+        if cloud_type == "ibmc":
+            vm_node = find_vm_node_by_hostname(self.cluster, hostname)
+            if vm_node is None:
+                raise Exception(
+                    f"[ {hostname} ]: IBM Cloud vm_node not found for power {action}"
+                )
+            if action == "stop":
+                _ibmc_force_stop_and_wait(vm_node, hostname)
+                return True
             if action == "start":
-                vm_node.power_on()
+                # Retried/paced start — bare power_on() drops ConnectionReset
+                # under parallel n-1 failback (same class of IBM edge errors
+                # already handled on the stop path).
+                _ibmc_start_and_wait(vm_node, hostname)
+                # VPC "running" is not SSH-ready; reconnect before failback
+                # touches the gateway (same pattern as NFS poweroff failover).
+                last_exc = None
+                for attempt in range(1, 13):
+                    try:
+                        gateway.node.reconnect()
+                        LOG.info(
+                            "[ %s ] SSH reconnect after power_on succeeded (attempt %s)",
+                            hostname,
+                            attempt,
+                        )
+                        last_exc = None
+                        break
+                    except Exception as exc:
+                        last_exc = exc
+                        LOG.warning(
+                            "[ %s ] SSH reconnect after power_on attempt %s failed: %s",
+                            hostname,
+                            attempt,
+                            exc,
+                        )
+                        time.sleep(10)
+                if last_exc is not None:
+                    raise Exception(
+                        f"[ {hostname} ]: SSH reconnect failed after power_on: {last_exc}"
+                    ) from last_exc
                 return True
-            elif action == "stop":
-                vm_node.shutdown(wait=True)
-                return True
-            return False
+            raise Exception(f"[ {hostname} ]: Unsupported power action {action!r}")
+
+        raise Exception(
+            f"[ {hostname} ]: power_on_off unsupported for cloud-type={cloud_type!r}; "
+            "expected 'openstack' or 'ibmc'"
+        )
 
     def failover(self, gateway, fail_tool):
         """HA Failover on the NVMeoF Gateways.
@@ -731,11 +1015,16 @@ class HighAvailability:
                             else:
                                 p.spawn(self.failover, gw, fail_tool)
                         for result in p:
+                            # parallel() yields the exception object instead of
+                            # re-raising; surface it so IBM/API errors are not
+                            # collapsed to a bare "Failover failed".
+                            if isinstance(result, BaseException):
+                                raise result
                             if not isinstance(result, dict):
-                                raise Exception("Failover failed")
+                                raise Exception(f"Failover failed: {result!r}")
                             failed_gw = result.pop("failed-gw", None)
                             if not failed_gw:
-                                raise Exception("Failover failed")
+                                raise Exception(f"Failover failed: {result!r}")
                         LOG.info("Failover Completed")
 
                         LOG.info("Validating IO after failover")
@@ -798,78 +1087,95 @@ class HighAvailability:
 
                     # Fail Back
                     if fail_tool != "daemon_redeploy":
-                        with parallel() as p:
-                            initiators = self.config["initiators"]
-                            io_tasks = []
-                            if len(namespaces) >= 1:
-                                max_workers = (
-                                    len(initiators) * len(namespaces)
-                                    if initiators
-                                    else len(namespaces)
-                                )  # 20 devices + 10 buffer per initiator
-                                executor = ThreadPoolExecutor(
-                                    max_workers=max_workers,
-                                )
-                            else:
-                                executor = ThreadPoolExecutor()
+                        initiators = self.config["initiators"]
+                        io_tasks = []
+                        if len(namespaces) >= 1:
+                            max_workers = (
+                                len(initiators) * len(namespaces)
+                                if initiators
+                                else len(namespaces)
+                            )  # 20 devices + 10 buffer per initiator
+                            executor = ThreadPoolExecutor(
+                                max_workers=max_workers,
+                            )
+                        else:
+                            executor = ThreadPoolExecutor()
 
-                            # Start IO Execution
-                            LOG.info("Starting IO Execution for failback")
+                        # Start IO Execution
+                        LOG.info("Starting IO Execution for failback")
+                        for initiator in self.clients:
+                            io_tasks.append(
+                                executor.submit(
+                                    initiator.start_fio, "100%", iodepth=iodepth
+                                )
+                            )
+                        time.sleep(20)  # time sleep for IO to Kick-in
+
+                        LOG.info("Validating IO before failback")
+                        validate_io(self.orch, namespaces_for_io)
+
+                        LOG.info("Failback started")
+                        # Parallel IBM power-on of n-1 gateways still trips VPC
+                        # ConnectionReset under load even with paced retries
+                        # (_ibmc_start_and_wait). Restore one GW at a time for
+                        # power_on_off; keep parallel failback for daemon/systemctl.
+                        if fail_tool == "power_on_off":
+                            LOG.info(
+                                "Serializing power_on_off failback across %s gateways",
+                                len(fail_gws),
+                            )
+                            failback_results = [
+                                self.failback(gw, fail_tool) for gw in fail_gws
+                            ]
+                        else:
+                            with parallel() as p:
+                                for gw in fail_gws:
+                                    p.spawn(self.failback, gw, fail_tool)
+                                failback_results = list(p)
+
+                        for result in failback_results:
+                            if isinstance(result, BaseException):
+                                raise result
+                            if not isinstance(result, dict):
+                                raise Exception(f"Failback failed: {result!r}")
+                            failed_gw = result.pop("failed-gw", None)
+                            LOG.info(log_json_dump(result))
+                            if not failed_gw:
+                                raise Exception(f"Failback failed: {result!r}")
+                            namespaces_gw = fetch_namespaces(
+                                failed_gw, [failed_gw.ana_group_id], get_list=True
+                            )
+                            ns_list = [ns.get("list") for ns in namespaces_gw]
+                            LOG.info(
+                                f"Namespaces for failed gateway {failed_gw.node.ip_address} after \
+                                    failback are {ns_list}"
+                            )
+                            LOG.info(
+                                f"Active gateway after failback is {failed_gw.node.ip_address}"
+                            )
+                            validate_initiator(self.clients, failed_gw, ns_list)
+                        LOG.info("Failback completed")
+
+                        LOG.info("Validating IO after failback")
+                        validate_io(self.orch, namespaces_for_io)
+                        # Stop FIO and collect outputs (same pattern as failover).
+                        fio_outputs = []
+                        if io_tasks:
+                            LOG.info(
+                                "Stopping IO on all initiator nodes before executor shutdown."
+                            )
                             for initiator in self.clients:
-                                io_tasks.append(
-                                    executor.submit(
-                                        initiator.start_fio, "100%", iodepth=iodepth
-                                    )
-                                )
-                            time.sleep(20)  # time sleep for IO to Kick-in
+                                initiator.stop_fio()
+                            LOG.info("Shutting down IO executor.")
+                            executor.shutdown(wait=True, cancel_futures=True)
 
-                            LOG.info("Validating IO before failback")
-                            validate_io(self.orch, namespaces_for_io)
+                            for task in io_tasks:
+                                try:
+                                    fio_outputs.append(task.result())
+                                except Exception as e:
+                                    LOG.error(f"FIO execution failed: {e}")
 
-                            LOG.info("Failback started")
-                            for gw in fail_gws:
-                                p.spawn(self.failback, gw, fail_tool)
-                            for result in p:
-                                if not isinstance(result, dict):
-                                    raise Exception("Failback failed")
-                                failed_gw = result.pop("failed-gw", None)
-                                LOG.info(log_json_dump(result))
-                                if not failed_gw:
-                                    raise Exception("Failback failed")
-                                namespaces_gw = fetch_namespaces(
-                                    failed_gw, [failed_gw.ana_group_id], get_list=True
-                                )
-                                ns_list = [ns.get("list") for ns in namespaces_gw]
-                                LOG.info(
-                                    f"Namespaces for failed gateway {failed_gw.node.ip_address} after \
-                                        failback are {ns_list}"
-                                )
-                                LOG.info(
-                                    f"Active gateway after failback is {failed_gw.node.ip_address}"
-                                )
-                                validate_initiator(self.clients, failed_gw, ns_list)
-                            LOG.info("Failback completed")
-
-                            LOG.info("Validating IO after failback")
-                            validate_io(self.orch, namespaces_for_io)
-                            # Stop FIO and collect outputs (same pattern as failover).
-                            fio_outputs = []
-                            if io_tasks:
-                                LOG.info(
-                                    "Stopping IO on all initiator nodes before executor shutdown."
-                                )
-                                for initiator in self.clients:
-                                    initiator.stop_fio()
-                                LOG.info("Shutting down IO executor.")
-                                executor.shutdown(wait=True, cancel_futures=True)
-
-                                for task in io_tasks:
-                                    try:
-                                        fio_outputs.append(task.result())
-                                    except Exception as e:
-                                        LOG.error(f"FIO execution failed: {e}")
-
-                            self.calculate_max_clat_time(fio_outputs)
+                        self.calculate_max_clat_time(fio_outputs)
 
                         time.sleep(20)
         except BaseException as err:  # noqa

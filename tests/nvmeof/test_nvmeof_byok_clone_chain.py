@@ -60,7 +60,7 @@ from tests.nvmeof.workflows.nvme_service import NVMeService
 from tests.nvmeof.workflows.nvme_utils import check_and_set_nvme_cli_image
 from tests.rbd.rbd_utils import initial_rbd_config
 from utility.log import Log
-from utility.utils import generate_unique_id, get_ceph_version_from_cluster
+from utility.utils import generate_unique_id
 
 LOG = Log(__name__)
 
@@ -473,9 +473,7 @@ def run_byok_clone_chain_e2e(ceph_cluster, config, nvme_service, rbd_obj, custom
     listener_port = config.get("listener_port", 4420)
     gw = nvme_service.gateways[0]
 
-    ceph_version = get_ceph_version_from_cluster(
-        ceph_cluster.get_nodes(role="client")[0]
-    )
+    ceph_version = nvme_service.ceph_version
 
     # ── KMIP setup ────────────────────────────────────────────────────────────
     # The dummy KMIP server is started via the normal path; the clone-chain

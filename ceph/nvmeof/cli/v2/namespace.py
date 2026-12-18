@@ -2,6 +2,45 @@ from ceph.nvmeof.cli.v2.base_cli import BaseCLI
 
 from .common import substitute_keys
 
+
+def _normalize_auto_visible_args(args: dict) -> dict:
+    """Rewrite legacy auto-visible values to CephBool equals form.
+
+    Suite YAML and older callers pass ``auto-visible: yes|no``,
+    ``auto_visible: true|false``, or ``auto-visible-true/false`` flags.
+    The CLI rejects a separate token after ``--auto_visible``
+    (``Duplicate argument 'nsid'`` / ``Unexpected argument 'false'``).
+    Emit a key that ``config_dict_to_string`` renders as
+    ``--auto-visible=true|false``.
+    """
+    out = dict(args)
+    visible = None
+    for key in (
+        "auto-visible",
+        "auto_visible",
+        "auto-visible-true",
+        "auto-visible-false",
+        "auto_visible-true",
+        "auto_visible-false",
+        "auto-visible=true",
+        "auto-visible=false",
+    ):
+        if key not in out:
+            continue
+        value = out.pop(key)
+        if key.endswith("=true") or key.endswith("-true"):
+            visible = True
+        elif key.endswith("=false") or key.endswith("-false"):
+            visible = False
+        elif isinstance(value, bool):
+            visible = value
+        else:
+            visible = str(value).strip().lower() in ("yes", "true", "1")
+    if visible is not None:
+        out["auto-visible=true" if visible else "auto-visible=false"] = True
+    return out
+
+
 KEY_MAP = {
     "size": "rbd_image_size",
     # TODO : Fix this once BZ is resolved https://bugzilla.redhat.com/show_bug.cgi?id=2402045
@@ -44,7 +83,14 @@ class Namespace:
 
     @substitute_keys(FORCE_KEY_MAP)
     def change_visibility(self, **kwargs):
-        """Change visibility for namespace under subsystem."""
+        """Change visibility for namespace under subsystem.
+
+        Normalizes legacy ``auto-visible`` / ``auto_visible`` yes|no|true|false
+        values to ``--auto-visible=true|false`` before the CLI call.
+        """
+        args = kwargs.get("args")
+        if isinstance(args, dict):
+            kwargs["args"] = _normalize_auto_visible_args(args)
         return self.base.run_nvme_cli(self.name, "change_visibility", **kwargs)
 
     @substitute_keys(FORCE_KEY_MAP)

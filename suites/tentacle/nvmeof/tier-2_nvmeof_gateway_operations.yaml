@@ -852,7 +852,7 @@ tests:
               args:
                 subsystem: nqn.2016-06.io.spdk:cnode1.gw-group1
                 nsid: 3
-                auto-visible: 'yes'
+                auto-visible-true: true
                 force: true
           - config:
               service: namespace
@@ -860,14 +860,14 @@ tests:
               args:
                 subsystem: nqn.2016-06.io.spdk:cnode1.gw-group1
                 nsid: 4
-                auto-visible: 'yes'
+                auto-visible-true: true
           - config:
               service: namespace
               command: change_visibility              # Namespace change_visibility with --force
               args:
                 subsystem: nqn.2016-06.io.spdk:cnode1.gw-group1
                 nsid: 1
-                auto-visible: 'no'
+                auto-visible-false: true
                 force: true
           - config:
               service: namespace
@@ -875,7 +875,7 @@ tests:
               args:
                 subsystem: nqn.2016-06.io.spdk:cnode1.gw-group1
                 nsid: 2
-                auto-visible: 'no'
+                auto-visible-false: true
           - config:
               service: namespace
               command: list             # namespace list

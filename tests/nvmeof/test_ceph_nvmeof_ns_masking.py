@@ -18,7 +18,7 @@ from tests.nvmeof.workflows.nvme_service import NVMeService
 from tests.nvmeof.workflows.nvme_utils import check_and_set_nvme_cli_image
 from tests.rbd.rbd_utils import initial_rbd_config
 from utility.log import Log
-from utility.utils import generate_unique_id, get_ceph_version_from_cluster
+from utility.utils import generate_unique_id
 
 LOG = Log(__name__)
 
@@ -280,11 +280,28 @@ def change_visibility(config, command, init_nodes, hostnqn_dict, nvmegwcli, ns_m
     subsystems = config["args"].pop("subsystems")
     namespaces = config["args"].pop("namespaces")
     validate_initiators = config["args"].pop("validate_ns_masking_initiators", None)
-    auto_visible = config["args"].pop("auto-visible")
+    args = config["args"]
+    if "auto-visible-true" in args:
+        args.pop("auto-visible-true")
+        expected_visibility = True
+        visibility_args = {"auto-visible-true": True}
+    elif "auto-visible-false" in args:
+        args.pop("auto-visible-false")
+        expected_visibility = False
+        visibility_args = {"auto-visible-false": True}
+    elif "auto-visible" in args:
+        # Legacy suite form: auto-visible: yes|no
+        auto_visible = args.pop("auto-visible")
+        expected_visibility = auto_visible == "yes"
+        visibility_args = {"auto-visible": auto_visible}
+    else:
+        raise ValueError(
+            "change_visibility requires auto-visible-true, auto-visible-false, "
+            "or auto-visible"
+        )
     namespaces_sub = int(namespaces / subsystems)
     base_cmd_args = {"format": "json"}
     subnqn_template = "nqn.2016-06.io.spdk:cnode{}"
-    expected_visibility = True if auto_visible == "yes" else False
     rbd_images_subsys = []
 
     for sub_num in range(1, subsystems + 1):
@@ -298,7 +315,7 @@ def change_visibility(config, command, init_nodes, hostnqn_dict, nvmegwcli, ns_m
                 "args": {
                     "nsid": num,
                     "subsystem": subnqn,
-                    "auto-visible": auto_visible,
+                    **visibility_args,
                     "force": "",
                 },
             }
@@ -366,7 +383,7 @@ def run(ceph_cluster: Ceph, **kwargs) -> int:
 
         if config.get("subsystems"):
             configure_subsystems(nvme_service, ceph_cluster=ceph_cluster)
-            ceph_version = get_ceph_version_from_cluster(nvme_service.clients[0])
+            ceph_version = nvme_service.ceph_version
             if LooseVersion(ceph_version) <= LooseVersion("20.2.1"):
                 configure_listeners(nvme_service.gateways, nvme_service.config)
             configure_hosts(

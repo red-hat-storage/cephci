@@ -53,7 +53,7 @@ from tests.nvmeof.workflows.nvme_utils import (
 )
 from tests.rbd.rbd_utils import initial_rbd_config
 from utility.log import Log
-from utility.utils import get_ceph_version_from_cluster, run_fio
+from utility.utils import run_fio
 
 LOG = Log(__name__)
 
@@ -321,7 +321,7 @@ def test_refresh_network_auto_listeners(ceph_cluster, config, rbd_obj):
         nvme_service.deploy()
 
     nvme_service.init_gateways()
-    ceph_version = get_ceph_version_from_cluster(nvme_service.clients[0])
+    ceph_version = nvme_service.ceph_version
     if LooseVersion(ceph_version) < LooseVersion("20.2.1"):
         raise RuntimeError(
             "Auto-listeners / refresh_network require ceph >= 20.2.1 "

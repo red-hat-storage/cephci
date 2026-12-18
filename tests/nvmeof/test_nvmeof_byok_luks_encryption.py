@@ -47,7 +47,7 @@ from tests.nvmeof.workflows.nvme_service import NVMeService
 from tests.nvmeof.workflows.nvme_utils import check_and_set_nvme_cli_image
 from tests.rbd.rbd_utils import initial_rbd_config
 from utility.log import Log
-from utility.utils import generate_unique_id, get_ceph_version_from_cluster
+from utility.utils import generate_unique_id
 
 LOG = Log(__name__)
 
@@ -75,9 +75,7 @@ def step1_subsystem_kmip_plain_ns(
     gw = nvme_service.gateways[0]
     nqn = config["subsystems"][0]["nqn"]
     listener_port = config.get("listener_port", 4420)
-    ceph_version = get_ceph_version_from_cluster(
-        ceph_cluster.get_nodes(role="client")[0]
-    )
+    ceph_version = nvme_service.ceph_version
 
     configure_subsystems(nvme_service, ceph_cluster=ceph_cluster)
     if LooseVersion(ceph_version) <= LooseVersion("20.2.1"):

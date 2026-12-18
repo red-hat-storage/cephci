@@ -1,17 +1,78 @@
 """Manage the NVMeoF service via ceph-adm CLI."""
 
+import json
+import re
 from copy import deepcopy
 from typing import Dict
 
 from looseversion import LooseVersion
 
-from utility.utils import get_ceph_version_from_cluster
+from utility.log import Log
 
 from .apply import ApplyMixin
 from .orch import Orch
 
+LOG = Log(__name__)
+
 # Ceph version from which nvmeof apply uses --pool/--group (args) instead of pos_args
 NVMEOF_ARGS_VERSION = "20.2.1"
+
+
+def _version_from_payload_or_text(raw):
+    """Extract ``ceph version X`` from JSON or plain CLI text."""
+    text = (raw or "").strip()
+    if not text:
+        return None
+
+    payload = None
+    try:
+        payload = json.loads(text)
+    except json.JSONDecodeError:
+        for line in text.splitlines():
+            line = line.strip()
+            if line.startswith("{"):
+                try:
+                    payload = json.loads(line)
+                except json.JSONDecodeError:
+                    payload = None
+                break
+
+    version_string = None
+    if isinstance(payload, dict):
+        version_string = payload.get("version")
+    if not version_string:
+        version_string = text
+
+    match = re.search(r"ceph version (\S+)", version_string)
+    return match.group(1) if match else None
+
+
+def _ceph_version_from_node(node) -> str:
+    """Resolve Ceph version for apply format selection.
+
+    Bare ``ceph version -f json`` often returns empty on nodes without a
+    working client conf; fall back to ``cephadm shell`` (JSON then plain
+    text). Never calls ``utility.utils.get_ceph_version_from_cluster``.
+    """
+    commands = (
+        "ceph version -f json",
+        "cephadm shell -- ceph version -f json",
+        "cephadm shell -- ceph version",
+        "ceph version",
+    )
+    last_out = ""
+    for cmd in commands:
+        out, _err = node.exec_command(sudo=True, cmd=cmd, check_ec=False)
+        last_out = out
+        version = _version_from_payload_or_text(out)
+        if version:
+            LOG.info("nvmeof apply ceph version from %r: %s", cmd, version)
+            return version
+    LOG.info(last_out)
+    raise RuntimeError(
+        "Unable to determine Ceph version on "
+        f"{getattr(node, 'hostname', node)} for nvmeof apply"
+    )
 
 
 class NVMeoF(ApplyMixin, Orch):
@@ -52,8 +113,12 @@ class NVMeoF(ApplyMixin, Orch):
         """
         config = deepcopy(config)
         args = config.get("args") or {}
-        ceph_version = get_ceph_version_from_cluster(
-            self.cluster.get_nodes(role="client")[0]
+        # Prefer installer; probe via cephadm shell when bare ceph returns empty.
+        version_nodes = self.cluster.get_nodes(
+            role="installer"
+        ) or self.cluster.get_nodes(role="client")
+        ceph_version = config.pop("ceph_version", None) or _ceph_version_from_node(
+            version_nodes[0]
         )
         use_args_format = LooseVersion(ceph_version) >= LooseVersion(
             NVMEOF_ARGS_VERSION

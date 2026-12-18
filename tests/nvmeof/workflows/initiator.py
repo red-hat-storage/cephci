@@ -396,10 +396,33 @@ class NVMeInitiator(Initiator):
         # For read only namespaces, blkdiscard is not required
         blkdiscard_cmd = kwargs.get("execute_blkdiscard", True)
 
+        def _is_block_device(path):
+            try:
+                self.node.exec_command(cmd=f"test -b {path}", sudo=True)
+                return True
+            except CommandFailed:
+                return False
+
         def _build_io_args(path):
             _io_args = {}
             if blkdiscard_cmd:
-                self.node.exec_command(cmd=f"blkdiscard {path}", sudo=True)
+                if not _is_block_device(path):
+                    LOG.warning(
+                        "Skipping blkdiscard; %s is not a block device "
+                        "(path may have vanished under ANA/ALB)",
+                        path,
+                    )
+                else:
+                    try:
+                        self.node.exec_command(cmd=f"blkdiscard {path}", sudo=True)
+                    except CommandFailed as exc:
+                        # Race: device removed between test -b and discard.
+                        if "not a block device" in str(exc).lower():
+                            LOG.warning(
+                                "blkdiscard skipped; %s vanished: %s", path, exc
+                            )
+                        else:
+                            raise
             else:
                 LOG.info(f"Skipping blkdiscard for {path}")
             if io_args.get("test_name"):
@@ -431,10 +454,32 @@ class NVMeInitiator(Initiator):
         try:
             if serial:
                 # Run fio on each path one at a time — no threads, no parallel context.
+                # ANA/ALB can remove sibling device nodes between serial jobs
+                # (YIZUYC: /dev/nvme0n2 gone after FIO on n1).
                 LOG.info("Running FIO serially on %d path(s)", len(paths))
+                skipped = []
                 for path in paths:
+                    if not _is_block_device(path):
+                        sleep(2)
+                        if not _is_block_device(path):
+                            LOG.warning(
+                                "Skipping vanished path %s before serial FIO", path
+                            )
+                            skipped.append(path)
+                            continue
                     LOG.info("FIO on %s", path)
                     results.append(run_fio(**_build_io_args(path)))
+                if skipped:
+                    LOG.warning(
+                        "Serial FIO skipped %d vanished path(s): %s",
+                        len(skipped),
+                        skipped,
+                    )
+                if not results:
+                    raise CommandFailed(
+                        f"No FIO runs completed; all {len(paths)} path(s) vanished: "
+                        f"{paths}"
+                    )
             else:
                 # Use max_workers to ensure all FIO processes can start simultaneously
                 with parallel(max_workers=len(paths) + 4) as p:

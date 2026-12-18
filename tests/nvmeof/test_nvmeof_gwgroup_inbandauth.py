@@ -19,7 +19,6 @@ from tests.nvmeof.workflows.nvme_utils import (
 )
 from tests.rbd.rbd_utils import initial_rbd_config
 from utility.log import Log
-from utility.utils import get_ceph_version_from_cluster
 
 LOG = Log(__name__)
 
@@ -42,7 +41,7 @@ def configure_gw_entities_with_encryption(gwgroup_config, ceph_cluster, nvme_ser
                 hosts.extend(cfg["hosts"])
         listeners = list(set(listeners))
         hosts = list({tuple(sorted(h.items())): h for h in hosts}.values())
-        ceph_version = get_ceph_version_from_cluster(nvme_service.clients[0])
+        ceph_version = nvme_service.ceph_version
         if LooseVersion(ceph_version) <= LooseVersion("20.2.1"):
             configure_listeners(
                 nvme_service.gateways, gwgroup_config, listeners=listeners
@@ -148,6 +147,9 @@ def run(ceph_cluster: Ceph, **kwargs) -> int:
                     "rbd_pool": gwgroup_config.get("rbd_pool", config["rbd_pool"]),
                 }
             )
+            # Nested gw_groups YAML omits run.py globals; power_on_off needs these.
+            if config.get("cloud-type") and not gwgroup_config.get("cloud-type"):
+                gwgroup_config["cloud-type"] = config["cloud-type"]
 
             # Deploy NVMeOf service
             if config.get("install"):

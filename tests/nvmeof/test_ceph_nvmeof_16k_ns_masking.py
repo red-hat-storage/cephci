@@ -157,8 +157,9 @@ def change_visibility(_cls):
                 "args": {
                     "nqn": subsystem_nqn,
                     "nsid": namespace_id,
-                    "auto_visible": "false",
-                    "force": "",
+                    # CephBool equals form; valued --auto_visible false is EINVAL
+                    "auto-visible-false": True,
+                    "force": True,
                 }
             }
         )

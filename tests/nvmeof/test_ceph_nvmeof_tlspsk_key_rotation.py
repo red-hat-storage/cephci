@@ -8,10 +8,11 @@ TS-03 (CEPH-XXXXX): Standard PSK rotation.
     - Verify new TLS session works; FIO passes.
 
 TS-03b (IBMCEPH-18527): keep_connections=True regression during PSK rotation.
-    - With state_update_notify=false and a long OMAP poll interval, do
-      RemoveHost(keep_connections=True) then AddHost inside one poll window
-      (ts03b_del_add_wait << state_update_interval_sec). Buggy gateways reset
-      keep_connections on host add; peers replay False and drop the session.
+    - With state_update_notify=false and a long OMAP poll interval (suite
+      deploy), do RemoveHost(keep_connections=True) then AddHost inside one
+      poll window (ts03b_del_add_wait << state_update_interval_sec). Buggy
+      gateways reset keep_connections on host add; peers replay False and
+      drop the session.
     - Assert: FIO write errors = 0; initiator session stays up; GW2 journal
       shows keep_connections=True (flag not reset by host add).
 
@@ -40,12 +41,13 @@ from tests.nvmeof.workflows.nvme_utils import check_and_set_nvme_cli_image
 from tests.nvmeof.workflows.tlspsk import (
     add_host_with_psk,
     assert_plain_connect_refused,
+    connect_tls_listeners,
     connect_with_tls,
-    connect_with_tls_until,
     disconnect_nqn,
     generate_tls_key,
     insert_tls_key,
     load_nvme_tcp_module,
+    psk_peer_sync_timeout,
     rotate_psk,
 )
 from tests.rbd.rbd_utils import initial_rbd_config
@@ -109,7 +111,7 @@ def test_ceph_tlspsk_key_rotation(ceph_cluster, config, nvme_service, psk_info):
     LOG.info("TS-03: Rotating PSK — nvme gen-tls-key + host add --psk KEY2")
     # Keep this off the service key path. A later redeploy loads
     # encryption_key_path, and this rotation only needs a new host PSK.
-    rotate_psk(
+    new_key = rotate_psk(
         initiator_node,
         gw,
         nqn,
@@ -118,6 +120,8 @@ def test_ceph_tlspsk_key_rotation(ceph_cluster, config, nvme_service, psk_info):
         new_key_path="/root/encryption_host_psk_rotate.key",
         trsvcid=listener_port,
     )
+    # Lifecycle restart reuses this dict; keep key_data aligned with the gateway.
+    psk_info["key_data"] = new_key
 
     # Step 3 — connect with KEY2 → FIO
     LOG.info("TS-03: Connecting with KEY2 after rotation")
@@ -178,7 +182,7 @@ def test_ceph_tlspsk_keep_connections_rotation(
     is followed by AddHost inside one OMAP poll window, peer GWs replay the
     reset flag and drop the live session / fail writes.
 
-    Suite knobs (must open that window):
+    Suite knobs (must open that window; set at deploy, not mid-run):
       - state_update_notify: false
       - state_update_interval_sec: 60 (OMAP poll)
       - ts03b_del_add_wait: << interval (e.g. 10) so del→add finishes before peers poll
@@ -222,18 +226,16 @@ def test_ceph_tlspsk_keep_connections_rotation(
     gw_nodes = [gw.node for gw in nvme_service.gateways]
 
     def _connect_listeners():
-        # The gateway that took host add has the PSK immediately. Peers copy
-        # it from OMAP on state_update_interval_sec, so a connect in that
-        # window is a stale-key refusal.
-        psk_sync_wait = config.get("state_update_interval_sec", 30) + 15
-        for addr in listener_addrs:
-            connect_with_tls_until(
-                initiator_node,
-                addr,
-                listener_port,
-                nqn,
-                timeout=psk_sync_wait,
-            )
+        # Host-add GW has the PSK immediately. Peers copy it from OMAP on
+        # state_update_interval_sec (especially with notify=false). Extra
+        # paths need --duplicate-connect once the first controller is up.
+        connect_tls_listeners(
+            initiator_node,
+            listener_addrs,
+            listener_port,
+            nqn,
+            timeout=psk_peer_sync_timeout(config),
+        )
 
     hostnqn = psk_info["hostnqn"]
 

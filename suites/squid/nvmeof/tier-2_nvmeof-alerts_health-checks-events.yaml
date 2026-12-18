@@ -243,16 +243,19 @@ tests:
           - node7
         rbd_pool: rbd
         nvme_metadata_pool: rbd
-        time_to_fire: 60
+        # Alert rule duration is 60s; keep headroom after 64-namespace create.
+        time_to_fire: 300
         interval: 60
         gw_group: gw_group1
         subsystems:
           - nqn: nqn.2016-06.io.spdk:cnode1
-            max_ns: 10
+            # Gateway floors max_namespaces to >= 64; creating fewer never
+            # reaches the limit so NVMeoFSubsystemNamespaceLimit stays inactive.
+            max_ns: 64
             serial: 1
             bdevs:
-            - count: 10
-              size: 5G
+            - count: 64
+              size: 1G
             listener_port: 4420
             listeners:
               - node6
@@ -282,7 +285,8 @@ tests:
           - node12
           - node13
         nvme_metadata_pool: nvme_of_pool
-        time_to_fire: 60
+        # Alert rule duration is 60s; 9-GW apply + scrape needs more headroom.
+        time_to_fire: 300
         interval: 60
         rbd_pool: nvme_of_pool
         gw_group: gw_group1

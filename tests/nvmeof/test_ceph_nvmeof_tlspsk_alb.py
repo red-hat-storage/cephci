@@ -37,9 +37,10 @@ from tests.nvmeof.workflows.nvme_utils import (
     fetch_lb_groups,
 )
 from tests.nvmeof.workflows.tlspsk import (
+    connect_tls_listeners,
     connect_with_tls,
-    connect_with_tls_until,
     disconnect_nqn,
+    psk_peer_sync_timeout,
 )
 from tests.rbd.rbd_utils import initial_rbd_config
 from utility.log import Log
@@ -139,18 +140,16 @@ def test_ceph_tlspsk_alb(ceph_cluster, config, nvme_service, rbd_obj):
         )
 
     # ── Step 3 — connect every listener with --tls (PSK-sync handled) ───────
-    # A peer's PSK arrives on state_update_interval_sec, so each connect retries
-    # until its listener accepts the current key.
-    psk_sync_wait = config.get("state_update_interval_sec", 30) + 15
+    # A peer's PSK arrives on state_update_interval_sec; extra paths need
+    # --duplicate-connect once the first controller is up.
     LOG.info("TS-10: Connecting with --tls to every gateway listener")
-    for gw in nvme_service.gateways:
-        connect_with_tls_until(
-            initiator_node,
-            gw.node.ip_address,
-            listener_port,
-            nqn,
-            timeout=psk_sync_wait,
-        )
+    connect_tls_listeners(
+        initiator_node,
+        [gw.node.ip_address for gw in nvme_service.gateways],
+        listener_port,
+        nqn,
+        timeout=psk_peer_sync_timeout(config),
+    )
 
     # ── Step 4 — verify the paths carry TLS ─────────────────────────────────
     LOG.info("TS-10: Verifying the NVMe paths carry TLS sectype")
@@ -162,11 +161,14 @@ def test_ceph_tlspsk_alb(ceph_cluster, config, nvme_service, rbd_obj):
     )
 
     # ── Step 5 — FIO write across ALB-distributed NSes ──────────────────────
+    # Skip blkdiscard: ANA/ALB can drop sibling /dev/nvme0n* nodes while a
+    # prior serial job runs (YIZUYC: discard on n2 failed after FIO on n1).
     LOG.info("TS-10: FIO write on ALB-distributed namespaces over TLS-PSK")
     initiator.start_fio(
         io_size="512m",
         serial=True,
         io_type="write",
+        execute_blkdiscard=False,
         test_name="ts10-alb-tls-write",
         check_exit=True,
     )

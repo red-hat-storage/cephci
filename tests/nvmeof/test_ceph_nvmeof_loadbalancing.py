@@ -41,19 +41,20 @@ from tests.rbd.rbd_utils import initial_rbd_config
 from utility.log import Log
 from utility.utils import (
     generate_unique_id,
-    get_ceph_version_from_cluster,
 )
 
 LOG = Log(__name__)
 
 
 def fetch_lb_groups(nvme_service, nodes):
-    """Fetch Load balancing group ids for given nodes."""
+    """Fetch Load balancing group ids for given nodes.
+
+    Key by Ceph node hostname; ``gateway info`` may always report the first GW.
+    """
     lb_group_ids = {}
     for node in nodes:
         nvmegwcli = check_gateway(nvme_service.gateways, node)
-        hostname = nvmegwcli.fetch_gateway_hostname()
-        lb_group_ids.update({hostname: nvmegwcli.ana_group_id})
+        lb_group_ids[nvmegwcli.node.hostname] = nvmegwcli.ana_group_id
     return lb_group_ids
 
 
@@ -98,7 +99,7 @@ def test_ceph_83608838(ceph_cluster, config, nvme_service):
         if cfg.get("listeners"):
             listeners.extend(cfg["listeners"])
     listeners = list(set(listeners))
-    ceph_version = get_ceph_version_from_cluster(nvme_service.clients[0])
+    ceph_version = nvme_service.ceph_version
     if LooseVersion(ceph_version) <= LooseVersion("20.2.1"):
         configure_listeners(nvme_service.gateways, config, listeners=listeners)
     lb_groups = fetch_lb_groups(nvme_service, listeners)
@@ -177,7 +178,7 @@ def test_ceph_83609769(ceph_cluster, config, nvme_service):
         if cfg.get("listeners"):
             listeners.extend(cfg["listeners"])
     listeners = list(set(listeners))
-    ceph_version = get_ceph_version_from_cluster(nvme_service.clients[0])
+    ceph_version = nvme_service.ceph_version
     if LooseVersion(ceph_version) <= LooseVersion("20.2.1"):
         configure_listeners(nvme_service.gateways, config, listeners=listeners)
     opt_args = {"ceph_cluster": ceph_cluster, "lb_groups": "sequential"}
@@ -415,7 +416,7 @@ def run(ceph_cluster: Ceph, **kwargs) -> int:
                     if cfg.get("listeners"):
                         listeners.extend(cfg["listeners"])
                 listeners = list(set(listeners))
-                ceph_version = get_ceph_version_from_cluster(nvme_service.clients[0])
+                ceph_version = nvme_service.ceph_version
                 if LooseVersion(ceph_version) <= LooseVersion("20.2.1"):
                     configure_listeners(
                         nvme_service.gateways, config, listeners=listeners
@@ -563,9 +564,7 @@ def run(ceph_cluster: Ceph, **kwargs) -> int:
 
                             # Add listeners and namespaces to newly added GWs
                             LOG.info(f"Adding listeners for {scaleup_nodes}")
-                            ceph_version = get_ceph_version_from_cluster(
-                                nvme_service.clients[0]
-                            )
+                            ceph_version = nvme_service.ceph_version
                             if LooseVersion(ceph_version) <= LooseVersion("20.2.1"):
                                 configure_listeners(
                                     nvme_service.gateways,

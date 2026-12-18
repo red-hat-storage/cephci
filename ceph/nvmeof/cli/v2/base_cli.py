@@ -44,7 +44,9 @@ KEY_MAP = {
     "r-megabytes-per-second": "r_mbytes_per_second",
     "w-megabytes-per-second": "w_mbytes_per_second",
     "level": "log_level",
-    "auto-visible": "auto_visible",
+    # Do not remap auto-visible → auto_visible: valued ``--auto_visible yes``
+    # is EINVAL (Duplicate/Unexpected argument). change_visibility normalizes
+    # to ``--auto-visible=true|false`` (CephBool equals form) instead.
     # Hyphenated aliases used by callers / docs → underscore CLI flags
     "gw-group": "gw_group",
     "server-address": "server_address",
@@ -94,13 +96,11 @@ class BaseCLI:
         ``--client-key``, ``--client-cert``, or ``--server-cert`` (those
         flags belong to the container ``nvmeof-cli``).
 
-        An injected ``--server_address`` can fail that handshake when it is
-        not the address the dashboard registered for the gateway
-        (IBMCEPH-16272). The helper therefore leaves the address unset while
-        mTLS is on, unless the caller passed one. A plaintext command still
-        targets this gateway node. On Ceph > 20.1.0-145, ``--server_address``
-        is that RPC target and is injected whenever the caller did not set
-        it, even if ``--traddr`` (the listener address) is already set.
+        On Ceph > 20.1.0-145, ``--server_address`` is the RPC target and is
+        injected whenever the caller did not set it (including mTLS), even if
+        ``--traddr`` (the listener address) is already set. Leaving it unset
+        under mTLS makes the mgr try every registered address and fail with
+        ``failed to connect to all addresses`` when any GW is down.
 
         ``top`` uses ``--server_address`` as an *output filter* (restrict to
         one GW), not as the RPC target. Auto-injecting would break multi-GW
@@ -113,19 +113,18 @@ class BaseCLI:
         if not cmd_args.get("gw_group"):
             cmd_args["gw_group"] = self.gateway_group
 
-        # Gateway address. Skip while mTLS is on (IBMCEPH-16272) and never
-        # for ``top``.
+        # Gateway address. Never for ``top``.
         # ``server_address`` is the RPC target on Ceph > 20.1.0-145. ``traddr``
         # is the listener address. ``listener add`` sets ``traddr`` (and
         # ``host_name``) but not ``server_address``; the RPC must still go to
         # that gateway or it returns "Host name mismatch".
-        # TODO: Remove the plaintext injection once we have a proper way to
-        # determine the right argument for the command.
-        if entity != "top" and not self.mtls:
+        # Inject for both plaintext and mTLS so HA paths hit this GW instead
+        # of mgr round-robin across dead peers.
+        if entity != "top":
             if ceph_version > "20.1.0-145":
                 if not cmd_args.get("server_address"):
                     cmd_args["server_address"] = self.node.ip_address
-            elif not cmd_args.get("traddr"):
+            elif not self.mtls and not cmd_args.get("traddr"):
                 cmd_args["traddr"] = self.node.ip_address
 
         # Image size flag: --rbd-image-size (9.2+ / >= 20.2.1); --size (older)
