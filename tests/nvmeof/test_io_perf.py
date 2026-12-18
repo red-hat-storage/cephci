@@ -579,7 +579,8 @@ def run(ceph_cluster: Ceph, **kwargs) -> int:
     results, csv_op = initialize()
 
     config = kwargs["config"]
-    LOG.info(f"Test IO Performance : {config}")
+    # Lazy args so SensitiveLogFilter can mask osp_cred / secrets by key.
+    LOG.info("Test IO Performance : %s", config)
     rbd_pool = config.get("rbd_pool", "rbd_pool")
     kwargs["config"].update(
         {

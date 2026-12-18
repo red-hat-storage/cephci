@@ -193,6 +193,90 @@ class TestSensitiveLogFilter(unittest.TestCase):
         self.assertEqual(record.msg, first)
         self.assertNotIn(SECRET, record.msg)
 
+    def test_osp_cred_subtree_masked(self):
+        # run.py injects the full osp-cred YAML under config["osp_cred"];
+        # the whole subtree must be masked on structured dumps.
+        stream = io.StringIO()
+        logger = logging.getLogger("cephci.test_osp_cred")
+        logger.propagate = False
+        logger.addHandler(_filtered_handler(stream))
+        try:
+            logger.error(
+                "cfg %s",
+                {
+                    "osp_cred": {
+                        "globals": {
+                            "openstack-credentials": {
+                                "username": "ci-user",
+                                "password": SECRET,
+                            }
+                        }
+                    }
+                },
+            )
+        finally:
+            logger.removeHandler(logger.handlers[0])
+
+        out = stream.getvalue()
+        self.assertNotIn(SECRET, out)
+        self.assertNotIn("ci-user", out)
+        self.assertIn("'osp_cred': '<masked>'", out)
+
+    def test_secret_key_and_api_key_masked(self):
+        stream = io.StringIO()
+        logger = logging.getLogger("cephci.test_cloud_keys")
+        logger.propagate = False
+        logger.addHandler(_filtered_handler(stream))
+        try:
+            logger.error(
+                "cfg %s",
+                {"secret_key": SECRET, "api_key": "eyJhbGciOi", "api-key": "onecloud"},
+            )
+        finally:
+            logger.removeHandler(logger.handlers[0])
+
+        out = stream.getvalue()
+        self.assertNotIn(SECRET, out)
+        self.assertNotIn("eyJhbGciOi", out)
+        self.assertNotIn("onecloud", out)
+        self.assertIn("<masked>", out)
+
+    def test_dict_repr_in_fstring_redacted(self):
+        # f-strings stringify before the filter; dict-repr redaction must
+        # still mask 'password': 'value' forms.
+        stream = io.StringIO()
+        logger = logging.getLogger("cephci.test_dict_repr")
+        logger.propagate = False
+        logger.addHandler(_filtered_handler(stream))
+        try:
+            logger.error(f"config: {{'password': '{SECRET}', 'token': 'abc'}}")
+        finally:
+            logger.removeHandler(logger.handlers[0])
+
+        out = stream.getvalue()
+        self.assertNotIn(SECRET, out)
+        self.assertIn("<masked>", out)
+
+    def test_space_separated_secret_still_masked(self):
+        # Legacy contract from unittests/utility/test_log.py: the word after
+        # password/passwd/token is masked even without ':' or '='.
+        stream = io.StringIO()
+        logger = logging.getLogger("cephci.test_space_sep")
+        logger.propagate = False
+        logger.addHandler(_filtered_handler(stream))
+        try:
+            logger.error("This has password %s.", SECRET)
+            logger.error("passwd %s", "x")
+            logger.error("Has token %s", "secret")
+        finally:
+            logger.removeHandler(logger.handlers[0])
+
+        out = stream.getvalue()
+        self.assertNotIn(SECRET, out)
+        self.assertIn("password <masked>", out)
+        self.assertIn("passwd <masked>", out)
+        self.assertIn("token <masked>", out)
+
 
 class TestRootHandlerRedaction(unittest.TestCase):
     """The console: records propagate to the root logger's handlers."""
