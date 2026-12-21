@@ -76,6 +76,7 @@ def run_restart_test(ceph_cluster, installer):
     log.info(f"CEPHADM_AGENT_DOWN warning appeared after stopping agent on {hostname}")
 
     log.info(f"Restarting agent on {hostname}")
+    target_node.exec_command(sudo=True, cmd=f"systemctl reset-failed {service_name} || true", check_ec=False)
     target_node.exec_command(sudo=True, cmd=f"systemctl start {service_name}")
 
     assert wait_for_health_warning(

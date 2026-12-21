@@ -55,6 +55,7 @@ def execute_tc4(ceph_cluster, installer, scale: Dict[str, Any], timings: List):
         ), "CEPHADM_AGENT_DOWN not raised after stop on {0}".format(hostname)
 
         log.info("Starting agent on {0}".format(hostname))
+        node.exec_command(sudo=True, cmd="systemctl reset-failed {0} || true".format(svc), check_ec=False)
         node.exec_command(sudo=True, cmd="systemctl start {0}".format(svc))
         assert wait_for_health_warning(
             installer,

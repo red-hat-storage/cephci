@@ -122,6 +122,7 @@ def run_daemon_status_test(ceph_cluster, installer):
     ), f"Daemon {daemon_name} did not show stopped/error/unknown within 180s after stop"
 
     log.info(f"Restarting {daemon_name}")
+    target_node.exec_command(sudo=True, cmd=f"systemctl reset-failed {systemd_unit} || true", check_ec=False)
     target_node.exec_command(sudo=True, cmd=f"systemctl start {systemd_unit}")
 
     end = time.time() + 120
@@ -179,6 +180,7 @@ def run_data_path_isolation_test(ceph_cluster, installer):
         log.info("Client I/O completed successfully with agent stopped")
     finally:
         log.info(f"Restarting agent on {hostname}")
+        target_node.exec_command(sudo=True, cmd=f"systemctl reset-failed {service_name} || true", check_ec=False)
         target_node.exec_command(sudo=True, cmd=f"systemctl start {service_name}")
         try:
             shell(installer, f"rados -p {pool_name} cleanup")

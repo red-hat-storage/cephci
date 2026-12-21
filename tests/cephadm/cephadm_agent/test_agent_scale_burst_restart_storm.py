@@ -93,6 +93,7 @@ def execute_restart_storm(
 
     def _restart_agent(node):
         svc = agent_service_name(fsid, node.hostname)
+        node.exec_command(sudo=True, cmd="systemctl reset-failed {0} || true".format(svc), check_ec=False)
         node.exec_command(
             sudo=True, cmd="systemctl restart {0}".format(svc), timeout=300
         )
