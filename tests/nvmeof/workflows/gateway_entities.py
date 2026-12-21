@@ -19,11 +19,7 @@ from tests.nvmeof.workflows.log_collect import (
 )
 from tests.nvmeof.workflows.nvme_utils import get_network_mask
 from utility.log import Log
-from utility.utils import (
-    generate_unique_id,
-    get_ceph_version_from_cluster,
-    log_json_dump,
-)
+from utility.utils import generate_unique_id, log_json_dump
 
 LOG = Log(__name__)
 
@@ -128,9 +124,6 @@ def configure_subsystems(nvme_service, ceph_cluster=None, subsystem_config=None)
         else:
             no_group_append = sub_cfg.get("no-group-append", False)
 
-        ceph_version = get_ceph_version_from_cluster(
-            ceph_cluster.get_nodes(role="client")[0]
-        )
         # HA is the default for a gateway group. subsystem add rejects --enable-ha.
         args = {
             **sub_args,
@@ -138,10 +131,9 @@ def configure_subsystems(nvme_service, ceph_cluster=None, subsystem_config=None)
             "no-group-append": no_group_append,
         }
 
-        if LooseVersion(ceph_version) >= LooseVersion("20.2.1"):
-            if sub_cfg.get("listener_port"):
-                args["port"] = sub_cfg.get("listener_port")
-            if sub_cfg.get("secure_listener"):
+        if LooseVersion(nvme_service.ceph_version) >= LooseVersion("20.2.1"):
+            secure_listener = bool(sub_cfg.get("secure_listener"))
+            if secure_listener:
                 # V1 podman CLI uses hyphenated flag (--secure-listeners);
                 # V2 ceph-nvmeof CLI uses underscored flag (--secure_listeners).
                 secure_key = (
@@ -150,12 +142,27 @@ def configure_subsystems(nvme_service, ceph_cluster=None, subsystem_config=None)
                     else "secure_listeners"
                 )
                 args[secure_key] = sub_cfg.get("secure_listener")
-            # Prefer suite-defined network-mask; else derive from GW primary IPs
-            args["network-mask"] = (
-                sub_cfg.get("network_mask")
-                or sub_cfg.get("network-mask")
-                or get_network_mask(nvme_service.gateways)
-            )
+            # TLS-PSK / secure listeners use manual ``listener add --secure``.
+            # ``subsystem add --network_mask`` auto-listeners conflict with that
+            # ("manual listeners or network mask, not both") and often leave
+            # zero listeners after GW redeploy. Suites can set
+            # network_mask: false to force manual listeners on plain paths too.
+            tls_psk = bool(getattr(nvme_service, "tls_psk", False))
+            use_network_mask = not (tls_psk or secure_listener)
+            if "network_mask" in sub_cfg or "network-mask" in sub_cfg:
+                explicit = sub_cfg.get("network_mask", sub_cfg.get("network-mask"))
+                if explicit is False or explicit in ("", "false", "False", "no", "No"):
+                    use_network_mask = False
+                elif explicit and not (tls_psk or secure_listener):
+                    use_network_mask = True
+            if use_network_mask:
+                if sub_cfg.get("listener_port"):
+                    args["port"] = sub_cfg.get("listener_port")
+                args["network-mask"] = (
+                    sub_cfg.get("network_mask")
+                    or sub_cfg.get("network-mask")
+                    or get_network_mask(nvme_service.gateways)
+                )
 
         try:
             gateway.subsystem.add(**{"args": args})
@@ -619,10 +626,9 @@ def configure_gw_entities(nvme_service, rbd_obj=None, cluster=None):
                        (default: False, sequential execution)
     """
     subsystem_config = nvme_service.config.get("subsystems", [])
-    ceph_version = get_ceph_version_from_cluster(cluster.get_nodes(role="client")[0])
     if subsystem_config:
         configure_subsystems(nvme_service, ceph_cluster=cluster)
-        if LooseVersion(ceph_version) <= LooseVersion("20.2.1"):
+        if LooseVersion(nvme_service.ceph_version) <= LooseVersion("20.2.1"):
             configure_listeners(nvme_service.gateways, nvme_service.config)
         configure_hosts(
             nvme_service.gateways[0], nvme_service.config, ceph_cluster=cluster

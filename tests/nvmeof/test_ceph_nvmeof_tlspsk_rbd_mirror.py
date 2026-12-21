@@ -34,11 +34,11 @@ from tests.nvmeof.workflows.initiator import NVMeInitiator
 from tests.nvmeof.workflows.nvme_service import NVMeService
 from tests.nvmeof.workflows.nvme_utils import check_and_set_nvme_cli_image
 from tests.nvmeof.workflows.tlspsk import (
-    add_host_with_psk,
-    add_secure_listener,
+    add_secure_listeners,
     assert_plain_connect_refused,
     connect_with_tls,
     disconnect_nqn,
+    ensure_host_psk_replicated,
     setup_initiator_tls_psk,
 )
 from utility.log import Log
@@ -186,15 +186,14 @@ def _prepare_subsystem(service, cluster, initiator_node, nqn, port):
     """Secure subsystem, listeners, and the initiator host PSK."""
     configure_subsystems(service, ceph_cluster=cluster)
     psk = setup_initiator_tls_psk(initiator_node, nqn)
-    for gateway in service.gateways:
-        add_secure_listener(
-            gateway,
-            nqn,
-            gateway.node.ip_address,
-            port,
-            gateway.node.hostname,
-        )
-    add_host_with_psk(service.gateways[0], nqn, psk["hostnqn"], psk["key_data"])
+    add_secure_listeners(service.gateways[0], service.gateways, nqn, port)
+    ensure_host_psk_replicated(
+        service.gateways[0],
+        service.gateways,
+        nqn,
+        psk["hostnqn"],
+        psk["key_data"],
+    )
     return psk
 
 

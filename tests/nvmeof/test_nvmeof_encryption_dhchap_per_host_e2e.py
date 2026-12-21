@@ -31,7 +31,6 @@ from tests.nvmeof.workflows.nvme_service import NVMeService
 from tests.nvmeof.workflows.nvme_utils import check_and_set_nvme_cli_image
 from tests.rbd.rbd_utils import initial_rbd_config
 from utility.log import Log
-from utility.utils import get_ceph_version_from_cluster
 
 LOG = Log(__name__)
 _MAX_KEY_GEN_ATTEMPTS = 10
@@ -189,9 +188,7 @@ def run_encryption_dhchap_e2e(ceph_cluster, config, nvme_service, rbd_obj):
     )
     validate_subsystems(nvme_service, subsystems_cfg)
 
-    ceph_version = get_ceph_version_from_cluster(
-        ceph_cluster.get_nodes(role="client")[0]
-    )
+    ceph_version = nvme_service.ceph_version
 
     stack_config = {**config, "subsystems": subsystems_cfg}
     if LooseVersion(ceph_version) <= LooseVersion("20.2.1"):

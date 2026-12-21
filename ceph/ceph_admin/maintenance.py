@@ -6,6 +6,8 @@ and exit maintenance on a host already in maintenance mode.
 Example:
      Any host can be placed in maintenance using the following command::
         ceph orch host maintenance enter <hostname> --force
+     OSD hosts that still return EBUSY are retried with::
+        ceph orch host maintenance enter <hostname> --force --yes-i-really-mean-it
      Any host can be exited from maintenance mode using the following command::
         ceph orch host maintenance exit <hostname>
 
@@ -17,16 +19,26 @@ from json import loads
 from time import sleep
 from typing import Dict
 
+from ceph.ceph import CommandFailed
 from ceph.utils import get_node_by_id
+from utility.log import Log
 
 from .common import config_dict_to_string
 from .manager import Manager
 from .orch import ResourceNotFoundError
 from .typing_ import ServiceProtocol
 
+LOG = Log(__name__)
+
 
 class HostMaintenanceFailure(Exception):
     pass
+
+
+def _is_unsafe_to_stop_error(exc: BaseException) -> bool:
+    """True when orch refuses maintenance enter without --yes-i-really-mean-it."""
+    text = str(exc).lower()
+    return "ebusy" in text or "unsafe to stop" in text
 
 
 class MaintenanceMixin:
@@ -161,7 +173,20 @@ class MaintenanceMixin:
                 )
             cmd.append("--force")
 
-        self.shell(args=cmd)
+        try:
+            self.shell(args=cmd)
+        except CommandFailed as exc:
+            # OSD (and other) hosts often need the stronger override after --force.
+            # Same escalation pattern as ceph.rados.core_workflows.host_maintenance_enter.
+            if op == "enter" and _is_unsafe_to_stop_error(exc):
+                LOG.warning(
+                    "maintenance enter --force on %s hit EBUSY/unsafe-to-stop; "
+                    "retrying with --yes-i-really-mean-it",
+                    node.hostname,
+                )
+                self.shell(args=cmd + ["--yes-i-really-mean-it"])
+            else:
+                raise
 
         if verify and not self.check_maintenance_status(op, node):
             raise HostMaintenanceFailure(

@@ -154,7 +154,7 @@ tests:
               args:
                 subsystems: 5
                 namespaces: 50
-                auto-visible: 'yes'
+                auto-visible-true: true
                 group: group1
                 validate_ns_masking_initiators: true
           - config:
@@ -162,7 +162,7 @@ tests:
               args:
                 subsystems: 5
                 namespaces: 50
-                auto-visible: 'no'
+                auto-visible-false: true
                 group: group1
                 validate_ns_masking_initiators: true
         initiators:

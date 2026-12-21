@@ -30,7 +30,7 @@ suites/tentacle/nvmeof/tier-2_nvmeof_tlspsk_tests.yaml.
 
 import json
 
-from ceph.ceph import Ceph, CommandFailed
+from ceph.ceph import Ceph
 from ceph.ceph_admin.orch import Orch
 from ceph.utils import get_node_by_id
 from tests.nvmeof.workflows.gateway_entities import (
@@ -42,11 +42,13 @@ from tests.nvmeof.workflows.initiator import NVMeInitiator
 from tests.nvmeof.workflows.nvme_service import NVMeService
 from tests.nvmeof.workflows.nvme_utils import check_and_set_nvme_cli_image
 from tests.nvmeof.workflows.tlspsk import (
-    add_host_with_psk,
-    add_secure_listener,
+    add_plain_listener,
+    add_secure_listeners,
     assert_plain_connect_refused,
     connect_with_tls,
     disconnect_nqn,
+    ensure_host_psk_replicated,
+    psk_peer_sync_timeout,
     setup_initiator_tls_psk,
 )
 from tests.rbd.rbd_utils import initial_rbd_config
@@ -103,7 +105,7 @@ def _setup_tls_psk_subsystem(nvme_service, initiator_node, config, rbd_obj, clus
         Phase 4 — configure_subsystems (with secure_listener: true in config)
         Phase 2+3 — setup_initiator_tls_psk on initiator
         Phase 4 (listener) — add_secure_listener on each GW
-        Phase 5 — add_host_with_psk
+        Phase 5 — ensure_host_psk_replicated
 
     Args:
         nvme_service (NVMeService): Deployed NVMeService instance.
@@ -126,19 +128,17 @@ def _setup_tls_psk_subsystem(nvme_service, initiator_node, config, rbd_obj, clus
     # Phase 2 + 3 — tlshd install + nvme gen-tls-key + nvme check-tls-key --insert
     initiator_info = setup_initiator_tls_psk(initiator_node, nqn)
 
-    # Phase 4 (listener) — listener add --secure on every GW
-    for gw in nvme_service.gateways:
-        add_secure_listener(
-            gateway=gw,
-            nqn=nqn,
-            traddr=gw.node.ip_address,
-            trsvcid=trsvcid,
-            host_name=gw.node.hostname,
-        )
+    # Phase 4 (listener) — listener add --secure on every GW via primary CLI
+    add_secure_listeners(gateway, nvme_service.gateways, nqn, trsvcid)
 
-    # Phase 5 — host add --psk KEY_DATA
-    add_host_with_psk(
-        gateway, nqn, initiator_info["hostnqn"], initiator_info["key_data"]
+    # Phase 5 — host add --psk KEY_DATA (after peers have the subsystem)
+    ensure_host_psk_replicated(
+        gateway,
+        nvme_service.gateways,
+        nqn,
+        initiator_info["hostnqn"],
+        initiator_info["key_data"],
+        sync_timeout=psk_peer_sync_timeout(config),
     )
 
     return initiator_info
@@ -212,29 +212,9 @@ def test_ceph_tlspsk_to_plain_to_tlspsk(ceph_cluster, config, nvme_service, rbd_
     )
     configure_namespaces(gateway, plain_config, rbd_obj=rbd_obj)
 
-    # On 20.2.1+ a subsystem created with --network_mask and without
-    # --secure_listeners already has a listener on each gateway address.
-    # Adding it again returns "Subsystem already listens on address".
+    # On 20.2.1+ --network_mask already created listeners; skip manual add.
     for gw in nvme_service.gateways:
-        try:
-            gw.listener.add(
-                **{
-                    "args": {
-                        "subsystem": nqn,
-                        "traddr": gw.node.ip_address,
-                        "trsvcid": trsvcid,
-                        "host-name": gw.node.hostname,
-                    }
-                }
-            )
-        except CommandFailed as exc:
-            if "already listens" not in str(exc):
-                raise
-            LOG.info(
-                "TS-06a Step 3: listener %s:%s already present from network mask",
-                gw.node.ip_address,
-                trsvcid,
-            )
+        add_plain_listener(gw, nqn, gw.node.ip_address, trsvcid, gw.node.hostname)
     gateway.host.add(**{"args": {"subsystem": nqn, "host": repr("*")}})
 
     # ── Step 4 — plain connect must succeed ───────────────────────────────

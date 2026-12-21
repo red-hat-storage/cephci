@@ -16,6 +16,9 @@ def run_gateway_group_operations(
 ):
     try:
         gwgroup_config["osp_cred"] = config["osp_cred"]
+        # Nested gw_groups YAML omits run.py globals; power_on_off needs these.
+        if config.get("cloud-type") and not gwgroup_config.get("cloud-type"):
+            gwgroup_config["cloud-type"] = config["cloud-type"]
         gwgroup_config["rbd_pool"] = config["rbd_pool"]
         # if we have different RBD pools per GWgroup
         config["rbd_pool"] = gwgroup_config.get("rbd_pool", config["rbd_pool"])

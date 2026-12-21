@@ -41,7 +41,11 @@ from tests.nvmeof.workflows.nvme_encryption import (
 )
 from tests.nvmeof.workflows.nvme_service import NVMeService
 from tests.nvmeof.workflows.nvme_utils import check_and_set_nvme_cli_image
-from tests.nvmeof.workflows.tlspsk import connect_with_tls_until, disconnect_nqn
+from tests.nvmeof.workflows.tlspsk import (
+    connect_tls_listeners,
+    disconnect_nqn,
+    psk_peer_sync_timeout,
+)
 from tests.rbd.rbd_utils import initial_rbd_config
 from utility.log import Log
 
@@ -144,11 +148,14 @@ def test_ceph_tlspsk_byok_kmip(
 
         # ── Step 5 — connect with --tls ───────────────────────────────────────
         LOG.info("TS-09: Connecting initiator with --tls")
-        psk_sync_wait = config.get("state_update_interval_sec", 30) + 15
-        for addr in [gateway.node.ip_address for gateway in nvme_service.gateways]:
-            connect_with_tls_until(
-                initiator_node, addr, listener_port, nqn, timeout=psk_sync_wait
-            )
+        psk_sync_wait = psk_peer_sync_timeout(config)
+        connect_tls_listeners(
+            initiator_node,
+            [gateway.node.ip_address for gateway in nvme_service.gateways],
+            listener_port,
+            nqn,
+            timeout=psk_sync_wait,
+        )
 
         # ── Step 6 — verify encrypted NS listed ──────────────────────────────
         LOG.info("TS-09: Verifying encrypted NS listed with correct attrs")
@@ -196,10 +203,13 @@ def test_ceph_tlspsk_byok_kmip(
         LOG.info(
             "TS-09: Reconnecting after GW restart; verifying encrypted NS accessible"
         )
-        for addr in [gateway.node.ip_address for gateway in nvme_service.gateways]:
-            connect_with_tls_until(
-                initiator_node, addr, listener_port, nqn, timeout=psk_sync_wait
-            )
+        connect_tls_listeners(
+            initiator_node,
+            [gateway.node.ip_address for gateway in nvme_service.gateways],
+            listener_port,
+            nqn,
+            timeout=psk_sync_wait,
+        )
         initiator.start_fio(
             io_size="128m",
             serial=True,

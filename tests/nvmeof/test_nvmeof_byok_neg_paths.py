@@ -76,7 +76,7 @@ from tests.nvmeof.workflows.nvme_service import NVMeService
 from tests.nvmeof.workflows.nvme_utils import check_and_set_nvme_cli_image
 from tests.rbd.rbd_utils import initial_rbd_config
 from utility.log import Log
-from utility.utils import generate_unique_id, get_ceph_version_from_cluster
+from utility.utils import generate_unique_id
 
 LOG = Log(__name__)
 
@@ -150,9 +150,7 @@ def _setup_neg_test(ceph_cluster, config, custom_data, nvme_service):
             kmip_node  — CephNode where KMIP runs (initiator node)
             kmip_owned — True if this test started KMIP and must tear it down
     """
-    ceph_version = get_ceph_version_from_cluster(
-        ceph_cluster.get_nodes(role="client")[0]
-    )
+    ceph_version = nvme_service.ceph_version
     nqn = config["subsystems"][0]["nqn"]
 
     # ── KMIP-1 (luks_combos empty; key registered manually below) ────────────

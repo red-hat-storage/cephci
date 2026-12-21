@@ -218,7 +218,9 @@ tests:
             listener_port: 4420
             node: node14
         fault-injection-methods:                # Failure induction
-          - tool: maintanence_mode
+          # power_on_off first: prior ordering ran maintanence_mode first and a
+          # n-1 maintenance failure masked the power path entirely.
+          - tool: power_on_off
             nodes:
               - node6
               - node7
@@ -227,7 +229,7 @@ tests:
               - node10
               - node11
               - node12
-          - tool: power_on_off
+          - tool: maintanence_mode
             nodes:
               - node6
               - node7

@@ -27,7 +27,7 @@ gateway services.
 Suite: suites/tentacle/nvmeof/tier-2_nvmeof_tlspsk_tests.yaml
 """
 
-from ceph.ceph import Ceph, CommandFailed
+from ceph.ceph import Ceph
 from ceph.utils import get_node_by_id
 from tests.nvmeof.workflows.constants import DEFAULT_NVME_METADATA_POOL
 from tests.nvmeof.workflows.gateway_entities import (
@@ -40,6 +40,7 @@ from tests.nvmeof.workflows.nvme_service import NVMeService
 from tests.nvmeof.workflows.nvme_utils import check_and_set_nvme_cli_image
 from tests.nvmeof.workflows.tlspsk import (
     add_host_with_psk,
+    add_plain_listener,
     add_secure_listener,
     connect_with_tls,
     disconnect_nqn,
@@ -136,26 +137,8 @@ def _setup_group_plain(svc, groups_cfg, group_idx, rbd_obj, ceph_cluster):
     configure_subsystems(svc, ceph_cluster=ceph_cluster)
     configure_namespaces(gw, cfg, rbd_obj=rbd_obj)
 
-    # On 20.2.1+ a subsystem created with --network_mask already has a listener.
-    try:
-        gw.listener.add(
-            **{
-                "args": {
-                    "subsystem": nqn,
-                    "traddr": gw.node.ip_address,
-                    "trsvcid": listener_port,
-                    "host-name": gw.node.hostname,
-                }
-            }
-        )
-    except CommandFailed as exc:
-        if "already listens" not in str(exc):
-            raise
-        LOG.info(
-            "Group-C listener %s:%s already present from network mask",
-            gw.node.ip_address,
-            listener_port,
-        )
+    # On 20.2.1+ --network_mask already created the listener; skip manual add.
+    add_plain_listener(gw, nqn, gw.node.ip_address, listener_port, gw.node.hostname)
     # Allow all hosts (plaintext group)
     gw.host.add(**{"args": {"subsystem": nqn, "host": repr("*")}})
 

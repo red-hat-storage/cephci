@@ -104,14 +104,17 @@ tests:
         listener_port: 4420
         initiator_node: node10
         tls_psk: true
-        # IBMCEPH-18527 keep_connections: del+add inside one OMAP poll window
+        # IBMCEPH-18527 keep_connections: del+add inside one OMAP poll window.
+        # notify is service-wide (not per-peer); set at deploy — mid-lifecycle
+        # apply_spec+redeploy to flip it breaks TLS-PSK orch keys.
         state_update_interval_sec: 60
         state_update_notify: false
         ts03b_del_add_wait: 10
         ts03b_fio_runtime: 360
         ha_fio_runtime: 90
         listener_abort_fio_runtime: 120
-        peer_sync_wait_sec: 75
+        # Worst-case peer PSK with notify=false: nearly 2 poll windows + margin.
+        peer_sync_wait_sec: 150
         phase_subsystems:
           connect:
             nqn: nqn.2016-06.io.spdk:tlspsk-basic

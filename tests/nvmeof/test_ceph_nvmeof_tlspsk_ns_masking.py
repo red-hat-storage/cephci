@@ -25,6 +25,7 @@ Suite: suites/tentacle/nvmeof/tier-2_nvmeof_tlspsk_tests.yaml
 """
 
 import json
+import uuid
 
 from ceph.ceph import Ceph, CommandFailed
 from ceph.utils import get_node_by_id
@@ -37,13 +38,13 @@ from tests.nvmeof.workflows.initiator import NVMeInitiator
 from tests.nvmeof.workflows.nvme_service import NVMeService
 from tests.nvmeof.workflows.nvme_utils import check_and_set_nvme_cli_image
 from tests.nvmeof.workflows.tlspsk import (
-    add_host_with_psk,
-    add_secure_listener,
-    connect_with_tls,
-    connect_with_tls_until,
+    add_secure_listeners,
+    connect_tls_listeners,
     disconnect_nqn,
+    ensure_host_psk_replicated,
     generate_tls_key,
     insert_tls_key,
+    psk_peer_sync_timeout,
     rotate_psk,
     setup_initiator_tls_psk,
 )
@@ -80,39 +81,54 @@ def _connect_listeners(
         listener_port (int): Listener port.
         nqn (str): Subsystem NQN.
         psk_sync_wait (int): Seconds to retry a gateway that still has the
-            previous host PSK. Zero means one attempt.
+            previous host PSK. Zero means one attempt (still multipath-safe).
         hostnqn (str|None): Host identity to present. None uses the
             initiator's own host NQN.
     """
-    for addr in addrs:
-        if psk_sync_wait:
-            connect_with_tls_until(
-                initiator_node,
-                addr,
-                listener_port,
-                nqn,
-                timeout=psk_sync_wait,
-                hostnqn=hostnqn,
-            )
-        else:
-            connect_with_tls(
-                initiator_node,
-                addr,
-                listener_port,
-                nqn,
-                expect_failure=False,
-                hostnqn=hostnqn,
-            )
+    connect_tls_listeners(
+        initiator_node,
+        addrs,
+        listener_port,
+        nqn,
+        timeout=psk_sync_wait,
+        hostnqn=hostnqn,
+    )
 
 
-def _gen_hostnqn(initiator_node):
-    """Generate a new host NQN on the initiator without touching /etc/nvme/hostnqn.
+def _gen_hostnqn(initiator_node, exclude=None):
+    """Mint a host NQN that is not the initiator's real identity.
+
+    ``nvme gen-hostnqn`` on this stack often echoes ``/etc/nvme/hostnqn``
+    (H3NG1G / NYVYJY). Negative-A then re-adds the *granted* host, force-deletes
+    it (leaving namespace grants), and reconnects with a new PSK — so
+    ``nvme list`` still shows devices and the masking check is meaningless.
+
+    Always synthesize a UUID NQN and reject anything in *exclude* or the
+    initiator's on-disk hostnqn.
+
+    Args:
+        initiator_node: CephNode for the initiator.
+        exclude (iterable|None): Additional host NQNs that must not be returned
+            (for example the granted host already used in the test).
 
     Returns:
-        str: The new host NQN.
+        str: A fresh host NQN.
     """
-    out, _ = initiator_node.exec_command(cmd="nvme gen-hostnqn", sudo=True)
-    return out.strip()
+    blocked = {nqn for nqn in (exclude or []) if nqn}
+    real_out, _ = initiator_node.exec_command(
+        cmd="cat /etc/nvme/hostnqn 2>/dev/null || true", sudo=True
+    )
+    for line in (real_out or "").splitlines():
+        nqn = line.strip()
+        if nqn.startswith("nqn."):
+            blocked.add(nqn)
+
+    for _ in range(8):
+        hostnqn = f"nqn.2014-08.org.nvmexpress:uuid:{uuid.uuid4()}"
+        if hostnqn not in blocked:
+            LOG.info("_gen_hostnqn: using synthetic host NQN %s", hostnqn)
+            return hostnqn
+    raise RuntimeError(f"_gen_hostnqn: could not mint NQN outside {blocked}")
 
 
 def _check_ns_visible(initiator_node, nqn):
@@ -211,7 +227,7 @@ def test_ceph_tlspsk_ns_masking(ceph_cluster, config, nvme_service, rbd_obj):
     # host add lands on one gateway immediately. Peers copy the PSK from OMAP
     # on state_update_interval_sec, so the first connect to a peer can be a
     # stale-key refusal.
-    psk_sync_wait = config.get("state_update_interval_sec", 30) + 15
+    psk_sync_wait = psk_peer_sync_timeout(config)
 
     nqn = config["subsystems"][0]["nqn"]
 
@@ -229,16 +245,15 @@ def test_ceph_tlspsk_ns_masking(ceph_cluster, config, nvme_service, rbd_obj):
         opt_args={"no-auto-visible": ""},
         rbd_obj=rbd_obj,
     )
-    add_secure_listener(gw, nqn, gw_ip, listener_port, gw.node.hostname)
-    for extra_gw in nvme_service.gateways[1:]:
-        add_secure_listener(
-            extra_gw,
-            nqn,
-            extra_gw.node.ip_address,
-            listener_port,
-            extra_gw.node.hostname,
-        )
-    add_host_with_psk(gw, nqn, hostnqn, key_data)
+    add_secure_listeners(gw, nvme_service.gateways, nqn, listener_port)
+    ensure_host_psk_replicated(
+        gw,
+        nvme_service.gateways,
+        nqn,
+        hostnqn,
+        key_data,
+        sync_timeout=psk_sync_wait,
+    )
     nsids = _list_nsids(gw, nqn)
     if not nsids:
         raise AssertionError(f"TS-12: No namespaces configured on {nqn}")
@@ -291,10 +306,30 @@ def test_ceph_tlspsk_ns_masking(ceph_cluster, config, nvme_service, rbd_obj):
     # The second host has its own valid PSK, so the subsystem admits it.
     # Only the namespace grant is missing, so it must see no devices.
     LOG.info("TS-12: Negative-A — ungranted TLS host must see no namespace")
-    ungranted_hostnqn = _gen_hostnqn(initiator_node)
+    # Must differ from the granted host; re-using it rotates that host's PSK
+    # and leaves namespace grants intact (NYVYJY).
+    ungranted_hostnqn = _gen_hostnqn(initiator_node, exclude=[hostnqn])
+    if ungranted_hostnqn == hostnqn:
+        raise RuntimeError(
+            f"TS-12: ungranted host NQN collided with granted host {hostnqn}"
+        )
+    # nvme list is global — leftover devices from earlier lifecycle phases
+    # would look like a masking failure.
+    if _check_ns_visible(initiator_node, nqn):
+        raise AssertionError(
+            "TS-12: leftover NVMe devices after disconnect — cannot validate "
+            "Negative-A masking"
+        )
     ungranted_key = generate_tls_key(initiator_node)
     insert_tls_key(initiator_node, ungranted_hostnqn, nqn, ungranted_key, identity=0)
-    add_host_with_psk(gw, nqn, ungranted_hostnqn, ungranted_key)
+    ensure_host_psk_replicated(
+        gw,
+        nvme_service.gateways,
+        nqn,
+        ungranted_hostnqn,
+        ungranted_key,
+        sync_timeout=psk_sync_wait,
+    )
     _connect_listeners(
         initiator_node,
         listener_addrs,
@@ -359,6 +394,7 @@ def test_ceph_tlspsk_ns_masking(ceph_cluster, config, nvme_service, rbd_obj):
         new_key_path="/root/encryption_ns_mask_new.key",
         trsvcid=listener_port,
     )
+    # Peer catch-up is covered by connect_tls_listeners (psk_sync_wait).
     _connect_listeners(
         initiator_node,
         listener_addrs,
@@ -374,6 +410,11 @@ def test_ceph_tlspsk_ns_masking(ceph_cluster, config, nvme_service, rbd_obj):
     LOG.info("TS-12: Granted host still sees namespace after rotation (correct)")
     disconnect_nqn(initiator_node, nqn)
 
+    if _check_ns_visible(initiator_node, nqn):
+        raise AssertionError(
+            "TS-12: leftover NVMe devices after disconnect — cannot validate "
+            "post-rotation masking"
+        )
     _connect_listeners(
         initiator_node,
         listener_addrs,
@@ -389,6 +430,14 @@ def test_ceph_tlspsk_ns_masking(ceph_cluster, config, nvme_service, rbd_obj):
         )
     LOG.info("TS-12: Ungranted host still sees no namespace after rotation (correct)")
     disconnect_nqn(initiator_node, nqn)
+    # FIO must run as the granted host, not after the ungranted connect.
+    _connect_listeners(
+        initiator_node,
+        listener_addrs,
+        listener_port,
+        nqn,
+        psk_sync_wait=psk_sync_wait,
+    )
     initiator.start_fio(
         io_size="128m",
         serial=True,

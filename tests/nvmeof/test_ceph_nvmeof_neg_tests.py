@@ -43,7 +43,7 @@ from tests.nvmeof.workflows.nvme_utils import (
 from tests.rbd.rbd_utils import initial_rbd_config
 from utility.log import Log
 from utility.retry import retry
-from utility.utils import generate_unique_id, get_ceph_version_from_cluster
+from utility.utils import generate_unique_id
 
 LOG = Log(__name__)
 cli_image = str()
@@ -636,9 +636,7 @@ def test_ceph_83576093(ceph_cluster, rbd, nvme_service, pool, config):
         # check the ceph version and if it is >= 20.2.1 and if the nvme_metadata_pool is DEFAULT_NVME_METADATA_POOL,
         # then the service name should be "nvmeof.nvmeof"
         # else the service name should be "nvmeof.{nvme_metadata_pool}"
-        ceph_version = get_ceph_version_from_cluster(
-            ceph_cluster.get_nodes(role="client")[0]
-        )
+        ceph_version = nvme_service.ceph_version
         service_name = ""
         if LooseVersion(ceph_version) >= LooseVersion("20.2.1"):
             if nvme_service.nvme_metadata_pool == DEFAULT_NVME_METADATA_POOL:
@@ -1000,9 +998,7 @@ def test_ceph_83608266(
         else:
             del conf["nqn"]
             # Apply NVMe service using args format for Ceph >= 20.2.1
-            ceph_version = get_ceph_version_from_cluster(
-                ceph_cluster.get_nodes(role="client")[0]
-            )
+            ceph_version = nvme_service.ceph_version
             if LooseVersion(ceph_version) >= LooseVersion("20.2.1"):
                 nvme_service.group = conf["pos_args"][-1]
                 if nvme_service.group == "gw_group1":
@@ -1048,7 +1044,7 @@ def test_ceph_83608266(
             # Configure Subsystem, listeners, host, namespaces
             if config.get("subsystems"):
                 configure_subsystems(nvme_service, ceph_cluster=ceph_cluster)
-                ceph_version = get_ceph_version_from_cluster(nvme_service.clients[0])
+                ceph_version = nvme_service.ceph_version
                 if LooseVersion(ceph_version) <= LooseVersion("20.2.1"):
                     configure_listeners(nvme_service.gateways, nvme_service.config)
                 configure_hosts(

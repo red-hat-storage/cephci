@@ -56,11 +56,12 @@ from tests.nvmeof.workflows.initiator import NVMeInitiator
 from tests.nvmeof.workflows.nvme_service import NVMeService
 from tests.nvmeof.workflows.nvme_utils import check_and_set_nvme_cli_image
 from tests.nvmeof.workflows.tlspsk import (
-    add_host_with_psk,
-    add_secure_listener,
+    add_secure_listeners,
     assert_plain_connect_refused,
     connect_with_tls,
     disconnect_nqn,
+    ensure_host_psk_replicated,
+    psk_peer_sync_timeout,
     setup_initiator_tls_psk,
 )
 from tests.rbd.rbd_utils import initial_rbd_config
@@ -126,25 +127,29 @@ def _setup_tlspsk_subsystem(
     # Phase 2+3 — initiator
     psk_info = setup_initiator_tls_psk(initiator_node, nqn)
 
-    # Phase 4 — gateway: subsystem, namespaces, secure listeners
+    # Phase 4 — gateway: subsystem, namespaces, secure listeners.
+    # TLS-PSK skips --network_mask so manual ``listener add --secure`` can
+    # run (mask + manual listeners are mutually exclusive on Ceph >= 20.2.1).
     configure_subsystems(nvme_service, ceph_cluster=ceph_cluster)
     if create_namespaces:
         configure_namespaces(
             gw, config, opt_args=namespace_owner_args(gw), rbd_obj=rbd_obj
         )
-    add_secure_listener(gw, nqn, gw.node.ip_address, listener_port, gw.node.hostname)
-    for extra_gw in nvme_service.gateways[1:]:
-        add_secure_listener(
-            extra_gw,
-            nqn,
-            extra_gw.node.ip_address,
-            listener_port,
-            extra_gw.node.hostname,
-        )
+    # Route all listener adds through the primary GW CLI. Peer
+    # --server_address before OMAP sync returns "can't find subsystem".
+    add_secure_listeners(gw, nvme_service.gateways, nqn, listener_port)
 
-    # Phase 5 — gateway: host with PSK
-    add_host_with_psk(
-        gw, nqn, psk_info["hostnqn"], psk_info["key_data"], dhchap_key=dhchap_key
+    # Phase 5 — gateway: host with PSK. Wait for peers to already have the
+    # subsystem so the host is a small OMAP delta (bulk catch-up under
+    # notify=false can skip SPDK PSK install — HLZ9QV).
+    ensure_host_psk_replicated(
+        gw,
+        nvme_service.gateways,
+        nqn,
+        psk_info["hostnqn"],
+        psk_info["key_data"],
+        dhchap_key=dhchap_key,
+        sync_timeout=psk_peer_sync_timeout(config),
     )
     return psk_info
 
@@ -176,15 +181,30 @@ def test_ceph_tlspsk_basic_connect(ceph_cluster, config, nvme_service, psk_info)
     nqn = config["subsystems"][0]["nqn"]
     listener_port = config.get("listener_port", 4420)
 
+    # Drop leftover controllers from prior suite runs on a reused initiator
+    # (4GENCF/NRKGQ9: TS-01 write saw only the new NS; the following read
+    # rediscovered stale ALB devices and hit EIO on /dev/nvme0n1).
+    LOG.info("TS-01: disconnect-all before connect to clear leftover NVMe devices")
+    try:
+        initiator.disconnect_all()
+    except Exception as exc:
+        LOG.info("TS-01: disconnect-all before connect: %s", exc)
+
     # Phase 6: connect with --tls
     LOG.info("TS-01: Phase 6 — nvme connect --tls")
     connect_with_tls(initiator_node, gw_ip, listener_port, nqn, expect_failure=False)
+
+    # Pin paths once after connect so write+read cannot pick up late-appearing
+    # orphan devices between the two start_fio calls.
+    paths = initiator.list_devices()
+    LOG.info("TS-01: FIO paths after connect: %s", paths)
 
     LOG.info("TS-01: FIO write")
     initiator.start_fio(
         io_size="512m",
         serial=True,
         io_type="write",
+        paths=paths,
         test_name="ts01-write",
         check_exit=True,
     )
@@ -193,6 +213,7 @@ def test_ceph_tlspsk_basic_connect(ceph_cluster, config, nvme_service, psk_info)
         io_size="512m",
         serial=True,
         io_type="read",
+        paths=paths,
         execute_blkdiscard=False,
         test_name="ts01-read",
         check_exit=True,
@@ -245,10 +266,12 @@ def test_ceph_tlspsk_plain_connect_refused(
     # Gateway health check: TLS connect must still work
     LOG.info("TS-02: Gateway health check — TLS connect after refused plain attempt")
     connect_with_tls(initiator_node, gw_ip, listener_port, nqn, expect_failure=False)
+    paths = initiator.list_devices()
     initiator.start_fio(
         io_size="128m",
         serial=True,
         io_type="write",
+        paths=paths,
         execute_blkdiscard=False,
         test_name="ts02-health-check",
         check_exit=True,

@@ -74,7 +74,7 @@ from tests.nvmeof.workflows.nvme_service import NVMeService
 from tests.nvmeof.workflows.nvme_utils import check_and_set_nvme_cli_image
 from tests.rbd.rbd_utils import initial_rbd_config
 from utility.log import Log
-from utility.utils import generate_unique_id, get_ceph_version_from_cluster
+from utility.utils import generate_unique_id
 
 LOG = Log(__name__)
 
@@ -195,9 +195,7 @@ def _setup_subsystem_and_namespace(ceph_cluster, config, nvme_service, kmip_pair
     rbd_pool = config["rbd_pool"]
     bdev_size = config.get("bdev_size", "2G")
 
-    ceph_version = get_ceph_version_from_cluster(
-        ceph_cluster.get_nodes(role="client")[0]
-    )
+    ceph_version = nvme_service.ceph_version
 
     # Subsystem + listeners + hosts
     configure_subsystems(nvme_service, ceph_cluster=ceph_cluster)

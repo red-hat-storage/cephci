@@ -153,15 +153,8 @@ tests:
             listener_port: 4420
             node: node18
         fault-injection-methods:                # Failure induction
-          - tool: maintanence_mode
-            nodes:
-              - node10
-              - node11
-              - node13
-              - node14
-              - node15
-              - node16
-              - node17
+          # power_on_off first: prior ordering ran maintanence_mode first and a
+          # n-1 maintenance failure masked the power path entirely.
           - tool: power_on_off
             nodes:
               - node10
@@ -170,6 +163,15 @@ tests:
               - node13
               - node14
               - node15
+              - node17
+          - tool: maintanence_mode
+            nodes:
+              - node10
+              - node11
+              - node13
+              - node14
+              - node15
+              - node16
               - node17
       desc: 8GW 1GWgroup HA 4-subsystems multinode 7/8 Failover and failback using poweronoff
       destroy-cluster: false
