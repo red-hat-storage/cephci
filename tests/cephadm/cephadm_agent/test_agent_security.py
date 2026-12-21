@@ -55,6 +55,11 @@ def run_security_test(ceph_cluster, installer):
         )
 
         log.info("Restarting agent with bad keyring")
+        target_node.exec_command(
+            sudo=True,
+            cmd=f"systemctl reset-failed {service_name} || true",
+            check_ec=False,
+        )
         target_node.exec_command(sudo=True, cmd=f"systemctl restart {service_name}")
 
         down_timeout = DEFAULT_AGENT_DOWN_TIMEOUT + 60
@@ -85,6 +90,11 @@ def run_security_test(ceph_cluster, installer):
         log.info("Restoring original keyring")
         target_node.exec_command(sudo=True, cmd=f"cp {keyring_path}.bak {keyring_path}")
         target_node.exec_command(sudo=True, cmd=f"rm -f {keyring_path}.bak")
+        target_node.exec_command(
+            sudo=True,
+            cmd=f"systemctl reset-failed {service_name} || true",
+            check_ec=False,
+        )
         target_node.exec_command(sudo=True, cmd=f"systemctl restart {service_name}")
 
     assert wait_for_agent_running(
@@ -404,6 +414,11 @@ def run_corrupt_metadata_payload_test(ceph_cluster, installer):
         target_node.exec_command(
             sudo=True,
             cmd="rm -f /tmp/agent_corrupt_post.py " f"{results_path}",
+            check_ec=False,
+        )
+        target_node.exec_command(
+            sudo=True,
+            cmd=f"systemctl reset-failed {service_name} || true",
             check_ec=False,
         )
         target_node.exec_command(

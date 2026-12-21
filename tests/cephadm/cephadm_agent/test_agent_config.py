@@ -50,6 +50,11 @@ def run_config_validation_test(ceph_cluster, installer):
         time.sleep(3)
         target_node.exec_command(sudo=True, cmd=f"rm -f {config_path}")
         target_node.exec_command(
+            sudo=True,
+            cmd=f"systemctl reset-failed {service_name} || true",
+            check_ec=False,
+        )
+        target_node.exec_command(
             sudo=True, cmd=f"systemctl start {service_name}", check_ec=False
         )
         time.sleep(15)
@@ -89,6 +94,11 @@ def run_config_validation_test(ceph_cluster, installer):
         log.info("Restoring agent.json")
         target_node.exec_command(sudo=True, cmd=f"cp {config_path}.bak {config_path}")
         target_node.exec_command(sudo=True, cmd=f"rm -f {config_path}.bak")
+        target_node.exec_command(
+            sudo=True,
+            cmd=f"systemctl reset-failed {service_name} || true",
+            check_ec=False,
+        )
         target_node.exec_command(sudo=True, cmd=f"systemctl restart {service_name}")
 
     assert wait_for_agent_running(
@@ -127,6 +137,11 @@ def run_tls_cert_test(ceph_cluster, installer):
         target_node.exec_command(
             sudo=True, cmd=f"echo 'INVALID CERTIFICATE DATA' > {cert_path}"
         )
+        target_node.exec_command(
+            sudo=True,
+            cmd=f"systemctl reset-failed {service_name} || true",
+            check_ec=False,
+        )
         target_node.exec_command(sudo=True, cmd=f"systemctl restart {service_name}")
 
         down_timeout = DEFAULT_AGENT_DOWN_TIMEOUT + 60
@@ -145,6 +160,11 @@ def run_tls_cert_test(ceph_cluster, installer):
         log.info("Restoring root_cert.pem")
         target_node.exec_command(sudo=True, cmd=f"cp {cert_path}.bak {cert_path}")
         target_node.exec_command(sudo=True, cmd=f"rm -f {cert_path}.bak")
+        target_node.exec_command(
+            sudo=True,
+            cmd=f"systemctl reset-failed {service_name} || true",
+            check_ec=False,
+        )
         target_node.exec_command(sudo=True, cmd=f"systemctl restart {service_name}")
 
     assert wait_for_agent_running(
@@ -317,6 +337,11 @@ def run_port_conflict_test(ceph_cluster, installer):
 
     try:
         log.info("Starting agent — should find next available port")
+        target_node.exec_command(
+            sudo=True,
+            cmd=f"systemctl reset-failed {service_name} || true",
+            check_ec=False,
+        )
         target_node.exec_command(sudo=True, cmd=f"systemctl start {service_name}")
         time.sleep(20)
 
@@ -350,6 +375,11 @@ def run_port_conflict_test(ceph_cluster, installer):
         )
         time.sleep(2)
 
+        target_node.exec_command(
+            sudo=True,
+            cmd=f"systemctl reset-failed {service_name} || true",
+            check_ec=False,
+        )
         target_node.exec_command(
             sudo=True, cmd=f"systemctl restart {service_name}", check_ec=False
         )
@@ -623,6 +653,11 @@ def run_down_multiplier_test(ceph_cluster, installer):
 
     finally:
         log.info("Restoring agent and multiplier")
+        target_node.exec_command(
+            sudo=True,
+            cmd=f"systemctl reset-failed {service_name} || true",
+            check_ec=False,
+        )
         target_node.exec_command(
             sudo=True, cmd=f"systemctl start {service_name}", check_ec=False
         )

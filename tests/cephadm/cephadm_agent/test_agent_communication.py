@@ -58,6 +58,9 @@ def run_communication_test(ceph_cluster, installer):
         )
 
     log.info("Restarting agent to force reconnection after unblock")
+    target_node.exec_command(
+        sudo=True, cmd=f"systemctl reset-failed {service_name} || true", check_ec=False
+    )
     target_node.exec_command(sudo=True, cmd=f"systemctl restart {service_name}")
 
     assert wait_for_health_warning(
@@ -276,6 +279,11 @@ def run_multi_agent_failure_test(ceph_cluster, installer):
 
     log.info("Restarting all stopped agents")
     for hostname, target_node, service_name in stopped_hosts:
+        target_node.exec_command(
+            sudo=True,
+            cmd=f"systemctl reset-failed {service_name} || true",
+            check_ec=False,
+        )
         target_node.exec_command(
             sudo=True, cmd=f"systemctl start {service_name}", check_ec=False
         )
