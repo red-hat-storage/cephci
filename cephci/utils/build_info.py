@@ -217,6 +217,10 @@ class CephTestManifest:
             }
             }
         """
+        cached = getattr(self, "_build_details_cache", None)
+        if cached is not None:
+            return cached
+
         # Please ensure to use _release instead of release, since release is a
         # property and can be overridden.
         _msg = f"Retreving build details of {self.product} - {self._release}. "
@@ -234,7 +238,11 @@ class CephTestManifest:
             manifest_url += f"redhat/{manifest_file}"
 
         try:
-            data: requests.Response = requests.get(manifest_url, verify=False)
+            # Connect timeout lets urllib3 try the next GitHub address when the
+            # first IP never answers. Without it the fetch sits in SYN_SENT.
+            data: requests.Response = requests.get(
+                manifest_url, verify=False, timeout=(15, 60)
+            )
         except requests.RequestException as e:
             raise RuntimeError(
                 "Unable to download the Ceph QE manifest file %s \n%s", manifest_url, e
@@ -242,7 +250,8 @@ class CephTestManifest:
 
         try:
             yml_data: Dict[str, Any] = yaml.safe_load(data.text)
-            return yml_data[self.build_type]
+            self._build_details_cache = yml_data[self.build_type]
+            return self._build_details_cache
 
         except yaml.YAMLError:
             raise RuntimeError("Unable to process the Ceph QE manifest file")

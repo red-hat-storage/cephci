@@ -590,13 +590,12 @@ def get_tier_level(files: str) -> str:
 
 def get_html_page(url: str) -> str:
     """Returns the content of the provided link."""
-    resp = requests.get(url, verify=False)
-
     try:
+        resp = requests.get(url, verify=False)
         if resp.ok:
             return resp.text
     except BaseException as be:  # noqa
-        log.debug(f"Failed to retrieve contents at {url}")
+        log.debug(f"Failed to retrieve contents at {url}: {be}")
 
     return ""
 

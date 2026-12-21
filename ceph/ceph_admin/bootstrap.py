@@ -1,7 +1,6 @@
 """Module that allows QE to interface with cephadm bootstrap CLI."""
 
 import json
-import tempfile
 from copy import deepcopy
 from typing import Dict
 
@@ -109,15 +108,21 @@ def construct_registry(
 
 
 def _registry_json_cli_string(cls, reg_args: dict) -> str:
-    """Write a temp registry JSON file and return the ``--registry-json`` CLI fragment."""
+    """Write a temp registry JSON file and return the ``--registry-json`` CLI fragment.
+
+    The file is created on the installer. A local ``tempfile`` path (for example
+    macOS ``/var/folders/...``) does not exist there, and SFTP then fails with
+    ENOENT before bootstrap starts.
+    """
     reg = dict((k.lstrip("registry-"), v) for k, v in reg_args.items())
-    temp_file = tempfile.NamedTemporaryFile(suffix=".json")
+    remote_path = "/tmp/cephci-bootstrap-registry.json"
     reg_file = cls.installer.node.remote_file(
-        sudo=True, file_name=temp_file.name, file_mode="w"
+        sudo=True, file_name=remote_path, file_mode="w"
     )
     reg_file.write(json.dumps(reg, indent=4))
     reg_file.flush()
-    return config_dict_to_string({"registry-json": temp_file.name})
+    reg_file.close()
+    return config_dict_to_string({"registry-json": remote_path})
 
 
 def copy_ceph_configuration_files(cls, ceph_conf_args):

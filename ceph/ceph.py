@@ -1975,13 +1975,25 @@ class CephNode(object):
             probe.close()
 
     def set_internal_ip(self):
+        """Record the cluster IPv4 address used inside the cluster.
+
+        Prefer the address this session connected to. RHEL 9/10 images do not
+        ship ifconfig, and the NIC is not eth0 (OneCloud uses enp1s0), so the
+        old eth0 lookup failed before install_prereq could run.
         """
-        set the internal ip of the vm which differs from floating ip
-        """
+        connected = (self.ip_address or "").strip()
         out, _ = self.exec_command(
-            cmd="/sbin/ifconfig eth0 | grep 'inet ' | awk '{ print $2}'"
+            cmd="ip -4 -o addr show scope global | awk '{print $4}' | cut -d/ -f1",
+            check_ec=False,
         )
-        self.internal_ip = out.strip()
+        addrs = [line.strip() for line in (out or "").splitlines() if line.strip()]
+        if connected and connected in addrs:
+            self.internal_ip = connected
+        elif addrs:
+            self.internal_ip = addrs[0]
+        else:
+            self.internal_ip = connected
+        logger.info("Cluster IP for %s is %s", self.hostname, self.internal_ip)
 
     def set_eth_interface(self, eth_interface):
         """

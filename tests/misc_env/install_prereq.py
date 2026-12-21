@@ -1,4 +1,5 @@
 import base64
+import ipaddress
 import json
 import re
 import time
@@ -105,6 +106,11 @@ def run(**kw):
             log.error(f"Failed to validate podman auth file: {e}")
             raise
 
+    # OneCloud DNS can answer a stale A record, or only a link-local
+    # address, for these hostnames. Pin the live cluster IPv4s before
+    # package setup so later cephadm steps bind the addresses we SSH to.
+    pin_cluster_ips(ceph_nodes)
+
     with parallel() as p:
         for ceph in ceph_nodes:
             p.spawn(
@@ -185,16 +191,22 @@ def install_prereq(
     cmd_remove_apache_arrow = "sudo rm -f /etc/yum.repos.d/apache-arrow.repo"
     ceph.exec_command(cmd=cmd_remove_apache_arrow)
 
-    # Max SSH Sessions
+    # Max SSH Sessions. Hardened images set MaxSessions in sshd_config.d,
+    # and that file is included before sshd_config. OpenSSH keeps the first
+    # value, so editing only sshd_config leaves the drop-in limit in force.
+    sshd_dropin = "/etc/ssh/sshd_config.d/00-complianceascode-hardening.conf"
     if cloud_type == "onecloud":
         sshd_configs = [
             "sed -i '/MaxSessions*/d' /etc/ssh/sshd_config",
+            f"sed -i 's/^MaxSessions[[:space:]]\\+.*/MaxSessions 150/' {sshd_dropin} || true",
             "echo 'MaxSessions 150' | tee -a /etc/ssh/sshd_config",
             "systemctl restart sshd",
         ]
     else:
         sshd_configs = [
             "sudo sed -i '/MaxSessions*/d' /etc/ssh/sshd_config",
+            "sudo sed -i 's/^MaxSessions[[:space:]]\\+.*/MaxSessions 150/' "
+            f"{sshd_dropin} || true",
             "echo 'MaxSessions 150' | sudo tee -a /etc/ssh/sshd_config",
             "sudo systemctl restart sshd",
         ]
@@ -209,75 +221,111 @@ def install_prereq(
         if distro_ver.startswith("7"):
             ceph.exec_command(cmd="sudo systemctl restart NetworkManager.service")
 
+        repos_ready = bool(skip_subscription)
         if not skip_subscription:
-            if not setup_subscription_manager(ceph, "cdn"):
-                log.info("Trying to subscribe to stage server")
-                setup_subscription_manager(ceph, "stage")
+            try:
+                if not setup_subscription_manager(ceph, "cdn"):
+                    log.info("Trying to subscribe to stage server")
+                    if not setup_subscription_manager(ceph, "stage"):
+                        raise RepoConfigError(
+                            "Failed to subscribe to the cdn and stage servers"
+                        )
 
-            status = subscription_manager_status(ceph)
-            if status == "Unknown" or skip_enabling_rhel_rpms:
-                log.info("Enabling local RHEL repositories")
-                if not setup_local_repos(ceph):
-                    raise RepoConfigError("Failed to enable local RHEL repositories")
+                status = subscription_manager_status(ceph)
+                if status == "Unknown" or skip_enabling_rhel_rpms:
+                    log.info("Enabling local RHEL repositories")
+                    if not setup_local_repos(ceph):
+                        raise RepoConfigError(
+                            "Failed to enable local RHEL repositories"
+                        )
 
-            elif enable_eus:
-                enable_rhel_eus_rpms(ceph, distro_ver)
+                elif enable_eus:
+                    enable_rhel_eus_rpms(ceph, distro_ver)
 
-            else:
-                enable_rhel_rpms(ceph, distro_ver)
+                else:
+                    enable_rhel_rpms(ceph, distro_ver)
+                repos_ready = True
+            except (
+                ConfigNotFoundError,
+                RepoConfigError,
+                SubscriptionManagerError,
+            ) as err:
+                present, _ = ceph.exec_command(cmd="rpm -q podman", check_ec=False)
+                if present and "not installed" not in present:
+                    log.warning(
+                        "RHEL repositories are unavailable (%s). Continuing "
+                        "because podman is already installed on %s",
+                        err,
+                        ceph.hostname,
+                    )
+                else:
+                    raise
 
-        if repo:
+        if repo and repos_ready:
             setup_addition_repo(ceph, repo)
 
-        ceph.exec_command(cmd="sudo yum -y upgrade", timeout=600, check_ec=False)
+        if repos_ready:
+            ceph.exec_command(cmd="sudo yum -y upgrade", timeout=600, check_ec=False)
 
-        rpm_all_packages = " ".join(rpm_packages.get("all"))
-        if distro_ver.startswith("7"):
-            rpm_all_packages = " ".join(rpm_packages.get("7"))
+            rpm_all_packages = " ".join(rpm_packages.get("all"))
+            if distro_ver.startswith("7"):
+                rpm_all_packages = " ".join(rpm_packages.get("7"))
 
-        cmd = f"sudo dnf install --setopt install_weak_deps=False -y {rpm_all_packages}"
-        ceph.exec_command(cmd=cmd, long_running=True)
+            cmd = (
+                "sudo dnf install --setopt install_weak_deps=False -y "
+                f"{rpm_all_packages}"
+            )
+            ceph.exec_command(cmd=cmd, long_running=True)
 
-        # Restarting the node for qdisc filter to be loaded. This is required for
-        # RHEL-8
-        if not distro_ver.startswith("7"):
-            # Avoiding early channel close and ignoring channel exception thrown during
-            # reboot
-            time.sleep(10)
-            ceph.exec_command(sudo=True, cmd="reboot", check_ec=False)
+            # Restarting the node for qdisc filter to be loaded. This is required for
+            # RHEL-8
+            if not distro_ver.startswith("7"):
+                # Avoiding early channel close and ignoring channel exception thrown
+                # during reboot
+                time.sleep(10)
+                ceph.exec_command(sudo=True, cmd="reboot", check_ec=False)
 
-            # Sleep before and after reconnect
-            time.sleep(60)
-            ceph.reconnect()
-            time.sleep(10)
+                # Sleep before and after reconnect
+                time.sleep(60)
+                ceph.reconnect()
+                time.sleep(10)
 
-        if skip_enabling_rhel_rpms and skip_subscription:
-            # Ansible is required for RHCS 4.x
-            if distro_ver.startswith("8") and not _is_client:
-                # TODO(vamahaja): Temporary changes. Revert ansible package with latest epel repo.
-                ansible_pkg = (
-                    "http://download-node-02.eng.bos.redhat.com/nightly/rhel-8/ANSIBLE/latest-ANSIBLE-2-RHEL-8/"
-                    "compose/Base/x86_64/os/Packages/ansible-2.9.27-1.el8ae.noarch.rpm"
-                )
+            if skip_enabling_rhel_rpms and skip_subscription:
+                # Ansible is required for RHCS 4.x
+                if distro_ver.startswith("8") and not _is_client:
+                    # TODO(vamahaja): Temporary changes. Revert ansible package with latest epel repo.
+                    ansible_pkg = (
+                        "http://download-node-02.eng.bos.redhat.com/nightly/rhel-8/ANSIBLE/latest-ANSIBLE-2-RHEL-8/"
+                        "compose/Base/x86_64/os/Packages/ansible-2.9.27-1.el8ae.noarch.rpm"
+                    )
+                    ceph.exec_command(
+                        sudo=True,
+                        cmd=f"yum install -y {ansible_pkg}",
+                        check_ec=False,
+                    )
+
+                if distro_ver.startswith("7") and not _is_client:
+                    ceph.exec_command(
+                        sudo=True,
+                        cmd="yum install -y https://dl.fedoraproject.org/pub/epel/epel-release-latest-7.noarch.rpm",
+                        check_ec=False,
+                    )
+                    ceph.exec_command(
+                        sudo=True, cmd="yum install -y ansible-2.9.27-1.el7"
+                    )
+
+            if _is_client:
                 ceph.exec_command(
-                    sudo=True,
-                    cmd=f"yum install -y {ansible_pkg}",
-                    check_ec=False,
+                    cmd="sudo yum install -y attr gcc", long_running=True
                 )
+                ceph.exec_command(cmd="sudo pip install crefi", long_running=True)
 
-            if distro_ver.startswith("7") and not _is_client:
-                ceph.exec_command(
-                    sudo=True,
-                    cmd="yum install -y https://dl.fedoraproject.org/pub/epel/epel-release-latest-7.noarch.rpm",
-                    check_ec=False,
-                )
-                ceph.exec_command(sudo=True, cmd="yum install -y ansible-2.9.27-1.el7")
-
-        if _is_client:
-            ceph.exec_command(cmd="sudo yum install -y attr gcc", long_running=True)
-            ceph.exec_command(cmd="sudo pip install crefi", long_running=True)
-
-        ceph.exec_command(cmd="sudo yum clean all")
+            ceph.exec_command(cmd="sudo yum clean all")
+        else:
+            log.info(
+                "Skipping package upgrade on %s; no RHEL repositories",
+                ceph.hostname,
+            )
         config_ntp(ceph, cloud_type)
 
     update_iptables(ceph)
@@ -330,6 +378,104 @@ def install_prereq(
                 log.error(
                     f"Failed to distribute podman auth file to {ceph.hostname}: {e}"
                 )
+
+
+def _live_cluster_network(node):
+    """Return the IPv4 network that contains the address we connected to."""
+    ip = (getattr(node, "ip_address", None) or "").strip()
+    out, _ = node.exec_command(
+        cmd="ip -4 -o addr show scope global",
+        check_ec=False,
+    )
+    for line in (out or "").splitlines():
+        parts = line.split()
+        if len(parts) < 4:
+            continue
+        try:
+            iface = ipaddress.ip_interface(parts[3])
+        except ValueError:
+            continue
+        if ip and str(iface.ip) == ip:
+            return str(iface.network)
+    return None
+
+
+def pin_cluster_ips(ceph_nodes):
+    """Point each node's name at its cluster IPv4 and record that prefix.
+
+    ``files`` is ahead of ``dns`` in nsswitch, so these /etc/hosts lines win
+    over a stale OneCloud A record or an nss-myhostname link-local answer.
+    The live prefix is stored on the node so bootstrap public_network matches
+    the interface the cluster IP is actually on.
+    """
+    if not ceph_nodes:
+        return
+
+    entries = []
+    for node in ceph_nodes:
+        network = _live_cluster_network(node)
+        if network:
+            configured = getattr(node, "subnet", None)
+            if configured != network:
+                log.info(
+                    "Cluster IP %s is in %s; configured subnet was %s",
+                    node.ip_address,
+                    network,
+                    configured,
+                )
+            node.subnet = network
+            node.ipv4_subnet = network
+
+        names = []
+        for value in (
+            getattr(node, "shortname", None),
+            getattr(node, "hostname", None),
+        ):
+            value = (value or "").strip()
+            if value and value not in names:
+                names.append(value)
+        fqdn, _ = node.exec_command(cmd="hostname -f", check_ec=False)
+        fqdn = (fqdn or "").strip().split()[0] if fqdn else ""
+        if fqdn and "." in fqdn and fqdn not in names:
+            names.append(fqdn)
+        if getattr(node, "ip_address", None) and names:
+            entries.append(f"{node.ip_address}\t{' '.join(names)}")
+
+    if not entries:
+        log.warning("No cluster IPs were available to pin in /etc/hosts")
+        return
+
+    begin = "# cephci-cluster-ips"
+    end = "# cephci-cluster-ips-end"
+    block = begin + "\n" + "\n".join(entries) + "\n" + end + "\n"
+    for node in ceph_nodes:
+        current, _ = node.exec_command(cmd="cat /etc/hosts", sudo=True, check_ec=False)
+        if not current or "localhost" not in current:
+            log.error(
+                "Leaving /etc/hosts unchanged on %s; could not read a valid file",
+                node.ip_address,
+            )
+            continue
+        kept = []
+        skipping = False
+        for line in current.splitlines(keepends=True):
+            if begin in line:
+                skipping = True
+                continue
+            if skipping:
+                if end in line:
+                    skipping = False
+                continue
+            kept.append(line)
+        text = "".join(kept)
+        if not text.endswith("\n"):
+            text += "\n"
+        text += block
+        remote = node.remote_file(sudo=True, file_name="/etc/hosts", file_mode="w")
+        remote.write(text)
+        remote.flush()
+        remote.close()
+        log.info("Pinned cluster IPs on %s (%s)", node.hostname, node.ip_address)
 
 
 def setup_addition_repo(ceph, repo):
@@ -529,9 +675,15 @@ def registry_login(
     if distro_ver.startswith("7"):
         container = "docker"
 
-    ceph.exec_command(
-        cmd="sudo yum install -y {c}".format(c=container), long_running=True
+    have_container, _ = ceph.exec_command(
+        cmd="command -v {c}".format(c=container), check_ec=False
     )
+    if (have_container or "").strip():
+        log.info("%s is already installed on %s", container, ceph.hostname)
+    else:
+        ceph.exec_command(
+            cmd="sudo yum install -y {c}".format(c=container), long_running=True
+        )
 
     if container == "docker":
         ceph.exec_command(cmd="sudo systemctl restart docker", long_running=True)

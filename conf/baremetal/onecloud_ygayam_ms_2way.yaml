@@ -1,0 +1,128 @@
+# Pre-created OneCloud VMs used as a baremetal cluster.
+# Primary site: 9.114.114.0/23 (enp1s0). Secondary site: 9.114.200.0/22.
+# Five nodes per site. node5 is the client only.
+# Data disks are the 10G virtio volumes; vda is the OS disk and vde is 1M.
+globals:
+  - ceph-cluster:
+      name: ceph-pri
+      networks:
+        public: ['9.114.114.0/23']
+      nodes:
+        - hostname: ygayam-pri-0
+          ip: 9.114.114.101
+          id: node1
+          root_private_key: ~/.ssh/id_rsa
+          volumes:
+            - /dev/vdb
+            - /dev/vdc
+            - /dev/vdd
+          role:
+            - _admin
+            - installer
+            - mon
+            - mgr
+            - osd
+        - hostname: ygayam-pri-1
+          ip: 9.114.114.22
+          id: node2
+          root_private_key: ~/.ssh/id_rsa
+          volumes:
+            - /dev/vdb
+            - /dev/vdc
+            - /dev/vdd
+          role:
+            - mon
+            - mgr
+            - osd
+            - rgw
+        - hostname: ygayam-pri-2
+          ip: 9.114.114.235
+          id: node3
+          root_private_key: ~/.ssh/id_rsa
+          volumes:
+            - /dev/vdb
+            - /dev/vdc
+            - /dev/vdd
+          role:
+            - mon
+            - osd
+            - rgw
+        - hostname: ygayam-pri-3
+          ip: 9.114.114.85
+          id: node4
+          root_private_key: ~/.ssh/id_rsa
+          volumes:
+            - /dev/vdb
+            - /dev/vdc
+            - /dev/vdd
+          role:
+            - osd
+            - rgw
+        - hostname: ygayam-pri-4
+          ip: 9.114.114.87
+          id: node5
+          root_private_key: ~/.ssh/id_rsa
+          role:
+            - client
+
+  - ceph-cluster:
+      name: ceph-sec
+      networks:
+        public: ['9.114.200.0/22']
+      nodes:
+        - hostname: ygayam-sec-0
+          ip: 9.114.203.166
+          id: node1
+          root_private_key: ~/.ssh/id_rsa
+          volumes:
+            - /dev/vdb
+            - /dev/vdc
+            - /dev/vdd
+          role:
+            - _admin
+            - installer
+            - mon
+            - mgr
+            - osd
+        - hostname: ygayam-sec-1
+          ip: 9.114.203.167
+          id: node2
+          root_private_key: ~/.ssh/id_rsa
+          volumes:
+            - /dev/vdb
+            - /dev/vdc
+            - /dev/vdd
+          role:
+            - mon
+            - mgr
+            - osd
+            - rgw
+        - hostname: ygayam-sec-2
+          ip: 9.114.203.169
+          id: node3
+          root_private_key: ~/.ssh/id_rsa
+          volumes:
+            - /dev/vdb
+            - /dev/vdc
+            - /dev/vdd
+          role:
+            - mon
+            - osd
+            - rgw
+        - hostname: ygayam-sec-3
+          ip: 9.114.203.17
+          id: node4
+          root_private_key: ~/.ssh/id_rsa
+          volumes:
+            - /dev/vdb
+            - /dev/vdc
+            - /dev/vdd
+          role:
+            - osd
+            - rgw
+        - hostname: ygayam-sec-4
+          ip: 9.114.203.170
+          id: node5
+          root_private_key: ~/.ssh/id_rsa
+          role:
+            - client
