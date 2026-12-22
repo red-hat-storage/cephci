@@ -49,6 +49,9 @@ def run_stale_metadata_overwrite_test(ceph_cluster, installer):
     time.sleep(DEFAULT_AGENT_REFRESH)
 
     log.info(f"Restarting agent on {hostname} — it will POST with old ack value")
+    target_node.exec_command(
+        sudo=True, cmd=f"systemctl reset-failed {service_name} || true", check_ec=False
+    )
     target_node.exec_command(sudo=True, cmd=f"systemctl start {service_name}")
 
     time.sleep(DEFAULT_AGENT_REFRESH * 2)
@@ -125,6 +128,11 @@ def run_stale_timestamp_test(ceph_cluster, installer):
         )
 
         log.info("Starting agent with wrong target_port — agent will POST to nowhere")
+        target_node.exec_command(
+            sudo=True,
+            cmd=f"systemctl reset-failed {service_name} || true",
+            check_ec=False,
+        )
         target_node.exec_command(sudo=True, cmd=f"systemctl start {service_name}")
         time.sleep(5)
 
@@ -152,6 +160,11 @@ def run_stale_timestamp_test(ceph_cluster, installer):
             sudo=True, cmd=f"cp {agent_dir}/agent.json.bak {agent_dir}/agent.json"
         )
         target_node.exec_command(sudo=True, cmd=f"rm -f {agent_dir}/agent.json.bak")
+        target_node.exec_command(
+            sudo=True,
+            cmd=f"systemctl reset-failed {service_name} || true",
+            check_ec=False,
+        )
         target_node.exec_command(sudo=True, cmd=f"systemctl restart {service_name}")
 
     assert wait_for_agent_running(
@@ -177,6 +190,11 @@ def run_zero_division_crash_test(ceph_cluster, installer):
 
     log.info(f"Performing 5 rapid restart cycles on agent at {hostname}")
     for i in range(5):
+        target_node.exec_command(
+            sudo=True,
+            cmd=f"systemctl reset-failed {service_name} || true",
+            check_ec=False,
+        )
         target_node.exec_command(sudo=True, cmd=f"systemctl restart {service_name}")
         time.sleep(2)
         status_out, _ = target_node.exec_command(
@@ -203,6 +221,11 @@ def run_zero_division_crash_test(ceph_cluster, installer):
 
         if "ZeroDivision" in journal_out or "division by zero" in journal_out:
             log.error("DEFECT CONFIRMED: Agent crashed with ZeroDivisionError")
+            target_node.exec_command(
+                sudo=True,
+                cmd=f"systemctl reset-failed {service_name} || true",
+                check_ec=False,
+            )
             target_node.exec_command(sudo=True, cmd=f"systemctl start {service_name}")
             assert False, "ZeroDivisionError crash detected in agent"
 
@@ -255,6 +278,11 @@ def run_graceful_shutdown_test(ceph_cluster, installer):
         )
         for pid in orphan_pids:
             target_node.exec_command(sudo=True, cmd=f"kill -9 {pid}", check_ec=False)
+        target_node.exec_command(
+            sudo=True,
+            cmd=f"systemctl reset-failed {service_name} || true",
+            check_ec=False,
+        )
         target_node.exec_command(sudo=True, cmd=f"systemctl start {service_name}")
         assert False, f"Orphan agent processes found: {orphan_pids}"
 
@@ -264,6 +292,9 @@ def run_graceful_shutdown_test(ceph_cluster, installer):
     log.info(f"Port 4721 after stop: {port_check.strip()}")
 
     log.info("Restarting agent")
+    target_node.exec_command(
+        sudo=True, cmd=f"systemctl reset-failed {service_name} || true", check_ec=False
+    )
     target_node.exec_command(sudo=True, cmd=f"systemctl start {service_name}")
 
     assert wait_for_agent_running(
@@ -332,6 +363,11 @@ def run_auth_response_code_test(ceph_cluster, installer):
             cmd=f"echo '[client.agent.{hostname}]' > {keyring_path} && "
             f"echo '    key = AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==' >> {keyring_path}",
         )
+        target_node.exec_command(
+            sudo=True,
+            cmd=f"systemctl reset-failed {service_name} || true",
+            check_ec=False,
+        )
         target_node.exec_command(sudo=True, cmd=f"systemctl restart {service_name}")
         time.sleep(DEFAULT_AGENT_REFRESH + 10)
 
@@ -362,6 +398,11 @@ def run_auth_response_code_test(ceph_cluster, installer):
         log.info("Restoring keyring")
         target_node.exec_command(sudo=True, cmd=f"cp {keyring_path}.bak {keyring_path}")
         target_node.exec_command(sudo=True, cmd=f"rm -f {keyring_path}.bak")
+        target_node.exec_command(
+            sudo=True,
+            cmd=f"systemctl reset-failed {service_name} || true",
+            check_ec=False,
+        )
         target_node.exec_command(sudo=True, cmd=f"systemctl restart {service_name}")
 
     assert wait_for_agent_running(
@@ -396,6 +437,11 @@ def run_silent_listener_failure_test(ceph_cluster, installer):
         target_node.exec_command(sudo=True, cmd=f"echo 'CORRUPTED' > {listener_cert}")
 
         log.info("Restarting agent with corrupted listener cert")
+        target_node.exec_command(
+            sudo=True,
+            cmd=f"systemctl reset-failed {service_name} || true",
+            check_ec=False,
+        )
         target_node.exec_command(sudo=True, cmd=f"systemctl restart {service_name}")
         time.sleep(DEFAULT_AGENT_REFRESH + 10)
 
@@ -433,6 +479,11 @@ def run_silent_listener_failure_test(ceph_cluster, installer):
             sudo=True, cmd=f"cp {listener_cert}.bak {listener_cert}"
         )
         target_node.exec_command(sudo=True, cmd=f"rm -f {listener_cert}.bak")
+        target_node.exec_command(
+            sudo=True,
+            cmd=f"systemctl reset-failed {service_name} || true",
+            check_ec=False,
+        )
         target_node.exec_command(sudo=True, cmd=f"systemctl restart {service_name}")
 
     assert wait_for_agent_running(
@@ -517,6 +568,9 @@ def run_failover_resilience_test(ceph_cluster, installer):
     log.info(f"agent.json updated to target_ip={post_mgr_ip} while agent stopped")
 
     log.info("Starting agent after config rewrite...")
+    target_node.exec_command(
+        sudo=True, cmd=f"systemctl reset-failed {service_name} || true", check_ec=False
+    )
     target_node.exec_command(sudo=True, cmd=f"systemctl start {service_name}")
 
     if not wait_for_agent_running(installer, hostname, timeout=180):
