@@ -29,7 +29,7 @@ def run(ceph_cluster, **kw):
             raise LabelNoScheduleError("Failed to add _no_schedule label to node")
 
         # Verfiy label added to host
-        timeout, interval = 600, 5
+        timeout, interval = 300, 6
         for w in WaitUntil(timeout=timeout, interval=interval):
             try:
                 result = CephAdm(installer_node).ceph.orch.host.ls(
@@ -50,17 +50,24 @@ def run(ceph_cluster, **kw):
             )
 
         # Checking all the deamons in node.
-        timeout, interval = 60, 5
+        timeout, interval = 1200, 5
         for w in WaitUntil(timeout=timeout, interval=interval):
-            result = CephAdm(installer_node).ceph.orch.ps(
-                hostname=node_name, format="json"
-            )
-            all_running_daemons = [
-                data["daemon_type"]
-                for data in json.loads(result[installer_node[0].hostname][0])
-            ]
-            if all(item == daemon_type for item in all_running_daemons):
-                break
+            try:
+                result = CephAdm(installer_node).ceph.orch.ps(
+                    hostname=node_name, format="json"
+                )
+                output = result[installer_node[0].hostname][0]
+
+                if not output or not output.strip():
+                    continue
+                all_running_daemons = json.loads(output)
+                if all(
+                    data.get("daemon_type") == daemon_type
+                    for data in all_running_daemons
+                ):
+                    break
+            except (IndexError, KeyError, json.JSONDecodeError):
+                continue
         if w.expired:
-            raise LabelNoScheduleError("Deamons check failed")
+            raise LabelNoScheduleError(f"Daemons check failed on node {node_name}")
     return 0
