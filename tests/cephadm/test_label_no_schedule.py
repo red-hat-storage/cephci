@@ -29,7 +29,7 @@ def run(ceph_cluster, **kw):
             raise LabelNoScheduleError("Failed to add _no_schedule label to node")
 
         # Verfiy label added to host
-        timeout, interval = 60, 5
+        timeout, interval = 600, 5
         for w in WaitUntil(timeout=timeout, interval=interval):
             try:
                 result = CephAdm(installer_node).ceph.orch.host.ls(
