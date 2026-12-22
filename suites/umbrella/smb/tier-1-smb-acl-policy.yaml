@@ -1,0 +1,585 @@
+# Test Description:
+# Tier-1 SMB ACL policy validation covering cluster/share policy precedence,
+# declarative and CLI validation, policy immutability, native POSIX and Windows
+# ACL behavior, restart/HA recovery, and optional Active Directory identities.
+#
+# Cluster Configuration:
+#   conf/umbrella/smb/1admin-4node-1client-cluster.yaml
+#
+# Required Configuration:
+#   - One installer/admin node, three nodes with the smb role, and one client.
+#   - CephFS with active MDS daemons; the suite creates its own subvolume groups,
+#     subvolumes, SMB clusters, users/groups resources, and shares.
+#   - The client requires acl, ceph-common, samba-client, and cifs-utils.
+#   - Nodes carrying the smb role must receive the smb placement label.
+#
+# Active Directory Configuration:
+# The two smb_acl_ad_policy.py scenarios additionally require these environment
+# variables. They are skipped when the variables are not supplied:
+#   SMB_AD_REALM, SMB_AD_DNS, SMB_AD_JOIN_USER, SMB_AD_JOIN_PASSWORD,
+#   SMB_AD_OWNER, SMB_AD_OWNER_PASSWORD, SMB_AD_READER,
+#   SMB_AD_READER_PASSWORD, SMB_AD_OUTSIDER, SMB_AD_OUTSIDER_PASSWORD.
+
+tests:
+  - test:
+      name: Setup Pre-Requisites
+      desc: Install software pre-requisites for cluster deployment
+      module: install_prereq.py
+      abort-on-fail: true
+
+  - test:
+      name: Deploy Ceph Cluster
+      desc: Bootstrap Ceph Cluster and deploy Ceph services
+      module: test_cephadm.py
+      polarion-id: CEPH-83573713
+      config:
+        steps:
+          - config:
+              command: bootstrap
+              service: cephadm
+              args:
+                mon-ip: node1
+          - config:
+              command: add_hosts
+              service: host
+              args:
+                attach_ip_address: true
+                labels: apply-all-labels
+          - config:
+              command: apply
+              service: mgr
+              args:
+                placement:
+                  label: mgr
+          - config:
+              command: apply
+              service: mon
+              args:
+                placement:
+                  label: mon
+          - config:
+              command: apply
+              service: osd
+              args:
+                all-available-devices: true
+          - config:
+              args:
+                - "ceph fs volume create cephfs"
+              command: shell
+          - config:
+              args:
+                placement:
+                  label: mds
+              base_cmd_args:
+                verbose: true
+              command: apply
+              pos_args:
+                - cephfs
+              service: mds
+      destroy-cluster: false
+      abort-on-fail: true
+
+  - test:
+      name: Configure Client System
+      desc: Configure the Linux SMB client
+      module: test_client.py
+      config:
+        command: add
+        id: client.1
+        node: node4
+        install_packages:
+          - acl
+          - ceph-common
+          - samba-client
+          - cifs-utils
+        copy_admin_keyring: true
+      destroy-cluster: false
+      abort-on-fail: true
+
+  - test:
+      name: Verify default ACL policy when cluster and share settings are omitted
+      polarion-id: CEPH-83633600
+      desc: Verify that omitted cluster and share ACL settings resolve to the default policy
+      module: smb_acl_policy.py
+      config:
+        cluster_acl: omitted
+        share_acl: omitted
+
+  - test:
+      name: Verify default share ACL policy when the cluster setting is omitted
+      polarion-id: CEPH-83633601
+      desc: Verify that an explicit default share setting overrides an omitted cluster setting
+      module: smb_acl_policy.py
+      config:
+        cluster_acl: omitted
+        share_acl: default
+
+  - test:
+      name: Verify disabled share ACL policy when the cluster setting is omitted
+      polarion-id: CEPH-83633602
+      desc: Verify that an explicit disabled share setting overrides an omitted cluster setting
+      module: smb_acl_policy.py
+      config:
+        cluster_acl: omitted
+        share_acl: disabled
+
+  - test:
+      name: Verify default cluster ACL policy when the share setting is omitted
+      polarion-id: CEPH-83633603
+      desc: Verify that an omitted share setting inherits the default cluster setting
+      module: smb_acl_policy.py
+      config:
+        cluster_acl: default
+        share_acl: omitted
+
+  - test:
+      name: Verify matching default cluster and share ACL policies
+      polarion-id: CEPH-83633604
+      desc: Verify that matching explicit default settings keep ACL support enabled
+      module: smb_acl_policy.py
+      config:
+        cluster_acl: default
+        share_acl: default
+
+  - test:
+      name: Verify disabled share ACL policy overrides the default cluster policy
+      polarion-id: CEPH-83633605
+      desc: Verify that an explicit disabled share setting overrides the default cluster setting
+      module: smb_acl_policy.py
+      config:
+        cluster_acl: default
+        share_acl: disabled
+
+  - test:
+      name: Verify disabled cluster ACL policy when the share setting is omitted
+      polarion-id: CEPH-83633606
+      desc: Verify that an omitted share setting inherits the disabled cluster setting
+      module: smb_acl_policy.py
+      config:
+        cluster_acl: disabled
+        share_acl: omitted
+
+  - test:
+      name: Verify default share ACL policy overrides the disabled cluster policy
+      polarion-id: CEPH-83633607
+      desc: Verify that an explicit default share setting overrides the disabled cluster setting
+      module: smb_acl_policy.py
+      config:
+        cluster_acl: disabled
+        share_acl: default
+
+  - test:
+      name: Verify matching disabled cluster and share ACL policies
+      polarion-id: CEPH-83633608
+      desc: Verify that matching explicit disabled settings keep ACL support disabled
+      module: smb_acl_policy.py
+      config:
+        cluster_acl: disabled
+        share_acl: disabled
+
+  - test:
+      name: Verify declarative share creation with the default ACL policy
+      polarion-id: CEPH-83633609
+      desc: Create a share through the declarative API and verify its default ACL configuration
+      module: smb_acl_policy.py
+      config:
+        operation: declarative_creation
+        cluster_acl: omitted
+        share_acl: default
+
+  - test:
+      name: Verify declarative share creation with ACL support disabled
+      polarion-id: CEPH-83633610
+      desc: Create a share through the declarative API and verify its disabled ACL configuration
+      module: smb_acl_policy.py
+      config:
+        operation: declarative_creation
+        cluster_acl: omitted
+        share_acl: disabled
+
+  - test:
+      name: Verify directory ACL persistence with the default policy
+      polarion-id: CEPH-83633611
+      desc: Set and read a directory ACL through fresh SMB sessions
+      module: smb_acl_policy.py
+      config:
+        operation: directory_acl_roundtrip
+        cluster_acl: omitted
+        share_acl: default
+
+  - test:
+      name: Verify directory ACL translation with ACL support disabled
+      polarion-id: CEPH-83633612
+      desc: Verify directory ACL translation and authorization when ACL support is disabled
+      module: smb_acl_policy.py
+      config:
+        operation: directory_acl_roundtrip
+        cluster_acl: omitted
+        share_acl: disabled
+
+  - test:
+      name: Verify file ACL persistence with the default policy
+      polarion-id: CEPH-83633613
+      desc: Set and read a file ACL through fresh SMB sessions
+      module: smb_acl_policy.py
+      config:
+        operation: file_acl_roundtrip
+        cluster_acl: omitted
+        share_acl: default
+
+  - test:
+      name: Verify file ACL translation with ACL support disabled
+      polarion-id: CEPH-83633614
+      desc: Verify file ACL translation and authorization when ACL support is disabled
+      module: smb_acl_policy.py
+      config:
+        operation: file_acl_roundtrip
+        cluster_acl: omitted
+        share_acl: disabled
+
+  - test:
+      name: Verify native file-mode changes through SMB
+      polarion-id: CEPH-83633615
+      desc: Verify reader access as a file changes from mode 0600 to 0644 and back
+      module: smb_acl_policy.py
+      config:
+        operation: native_file_mode
+        cluster_acl: omitted
+        share_acl: disabled
+
+  - test:
+      name: Verify native directory permissions gate SMB writes
+      polarion-id: CEPH-83633616
+      desc: Verify native directory permissions allow owner writes and reject reader writes
+      module: smb_acl_policy.py
+      config:
+        operation: native_directory_gate
+        cluster_acl: omitted
+        share_acl: disabled
+
+  - test:
+      name: Verify named POSIX ACL access and effective mask
+      desc: Verify named-user access follows the POSIX ACL mask without data corruption
+      module: smb_acl_policy.py
+      config:
+        operation: named_posix_acl
+        cluster_acl: omitted
+        share_acl: disabled
+
+  - test:
+      name: Verify native default ACL inheritance
+      polarion-id: CEPH-83633617
+      desc: Verify new children inherit the native default ACL and its effective permissions
+      module: smb_acl_policy.py
+      config:
+        operation: native_default_acl_inheritance
+        cluster_acl: omitted
+        share_acl: disabled
+
+  - test:
+      name: Verify native metadata changes refresh the SMB ACL
+      polarion-id: CEPH-83633618
+      desc: Verify the exposed SMB descriptor follows native mode changes
+      module: smb_acl_policy.py
+      config:
+        operation: native_metadata_refresh
+        cluster_acl: omitted
+        share_acl: disabled
+
+  - test:
+      name: Verify a nonowner cannot broaden native permissions
+      polarion-id: CEPH-83633619
+      desc: Verify a reader without WRITE_DAC cannot grant itself write access
+      module: smb_acl_policy.py
+      config:
+        operation: nonowner_acl_broaden
+        cluster_acl: omitted
+        share_acl: disabled
+
+  - test:
+      name: Verify a Windows DACL enforces owner reader and outsider rights
+      polarion-id: CEPH-83633620
+      desc: Verify an explicit Windows DACL persists and enforces distinct user rights
+      module: smb_acl_policy.py
+      config:
+        operation: windows_dacl
+        cluster_acl: omitted
+        share_acl: default
+
+  - test:
+      name: Verify Windows inheritable ACEs reach new children
+      polarion-id: CEPH-83633621
+      desc: Verify inheritable Windows ACEs appear on newly created children
+      module: smb_acl_policy.py
+      config:
+        operation: windows_inheritance
+        cluster_acl: omitted
+        share_acl: default
+
+  - test:
+      name: Verify a read-only share overrides default ACL write access
+      desc: Verify the read-only share control blocks writes and can be restored
+      module: smb_acl_policy.py
+      config:
+        operation: readonly_share
+        cluster_acl: omitted
+        share_acl: default
+
+  - test:
+      name: Verify a read-only share overrides native write access
+      desc: Verify the read-only share control blocks writes with ACL support disabled
+      module: smb_acl_policy.py
+      config:
+        operation: readonly_share
+        cluster_acl: omitted
+        share_acl: disabled
+
+  - test:
+      name: Reject an unsupported share ACL value through the CLI
+      polarion-id: CEPH-83633622
+      desc: Verify the CLI rejects an unsupported share policy without partial state
+      module: smb_acl_policy.py
+      config:
+        operation: invalid_share_cli
+        cluster_acl: omitted
+        share_acl: default
+
+  - test:
+      name: Reject an unsupported share ACL value through declarative apply
+      polarion-id: CEPH-83633623
+      desc: Verify declarative apply rejects an unsupported share policy without partial state
+      module: smb_acl_policy.py
+      config:
+        operation: invalid_share
+        cluster_acl: omitted
+        share_acl: default
+
+  - test:
+      name: Reject an unsupported cluster ACL value through declarative apply
+      polarion-id: CEPH-83633624
+      desc: Verify declarative apply rejects an unsupported cluster policy without partial state
+      module: smb_acl_policy.py
+      config:
+        operation: invalid_cluster
+        cluster_acl: omitted
+        share_acl: default
+
+  - test:
+      name: Reject changing an omitted share ACL policy to default
+      polarion-id: CEPH-83633625
+      desc: Verify share ACL policy is immutable and existing behavior remains unchanged
+      module: smb_acl_policy.py
+      config:
+        operation: immutable_share
+        cluster_acl: omitted
+        share_acl: omitted
+        target_acl: default
+
+  - test:
+      name: Reject changing an omitted share ACL policy to disabled
+      polarion-id: CEPH-83633626
+      desc: Verify share ACL policy is immutable and existing behavior remains unchanged
+      module: smb_acl_policy.py
+      config:
+        operation: immutable_share
+        cluster_acl: omitted
+        share_acl: omitted
+        target_acl: disabled
+
+  - test:
+      name: Reject changing a default share ACL policy to disabled
+      polarion-id: CEPH-83633627
+      desc: Verify share ACL policy is immutable and existing behavior remains unchanged
+      module: smb_acl_policy.py
+      config:
+        operation: immutable_share
+        cluster_acl: omitted
+        share_acl: default
+        target_acl: disabled
+
+  - test:
+      name: Reject removing an explicit default share ACL policy
+      polarion-id: CEPH-83633628
+      desc: Verify share ACL policy is immutable and existing behavior remains unchanged
+      module: smb_acl_policy.py
+      config:
+        operation: immutable_share
+        cluster_acl: omitted
+        share_acl: default
+        target_acl: omitted
+
+  - test:
+      name: Reject changing a disabled share ACL policy to default
+      polarion-id: CEPH-83633629
+      desc: Verify share ACL policy is immutable and existing behavior remains unchanged
+      module: smb_acl_policy.py
+      config:
+        operation: immutable_share
+        cluster_acl: omitted
+        share_acl: disabled
+        target_acl: default
+
+  - test:
+      name: Reject removing an explicit disabled share ACL policy
+      polarion-id: CEPH-83633630
+      desc: Verify share ACL policy is immutable and existing behavior remains unchanged
+      module: smb_acl_policy.py
+      config:
+        operation: immutable_share
+        cluster_acl: omitted
+        share_acl: disabled
+        target_acl: omitted
+
+  - test:
+      name: Reject changing an omitted cluster ACL policy to default
+      polarion-id: CEPH-83633631
+      desc: Verify cluster ACL policy is immutable and existing behavior remains unchanged
+      module: smb_acl_policy.py
+      config:
+        operation: immutable_cluster
+        cluster_acl: omitted
+        share_acl: omitted
+        target_acl: default
+
+  - test:
+      name: Reject changing an omitted cluster ACL policy to disabled
+      polarion-id: CEPH-83633632
+      desc: Verify cluster ACL policy is immutable and existing behavior remains unchanged
+      module: smb_acl_policy.py
+      config:
+        operation: immutable_cluster
+        cluster_acl: omitted
+        share_acl: omitted
+        target_acl: disabled
+
+  - test:
+      name: Reject changing a default cluster ACL policy to disabled
+      polarion-id: CEPH-83633633
+      desc: Verify cluster ACL policy is immutable and existing behavior remains unchanged
+      module: smb_acl_policy.py
+      config:
+        operation: immutable_cluster
+        cluster_acl: default
+        share_acl: omitted
+        target_acl: disabled
+
+  - test:
+      name: Reject removing an explicit default cluster ACL policy
+      polarion-id: CEPH-83633634
+      desc: Verify cluster ACL policy is immutable and existing behavior remains unchanged
+      module: smb_acl_policy.py
+      config:
+        operation: immutable_cluster
+        cluster_acl: default
+        share_acl: omitted
+        target_acl: omitted
+
+  - test:
+      name: Reject changing a disabled cluster ACL policy to default
+      polarion-id: CEPH-83633635
+      desc: Verify cluster ACL policy is immutable and existing behavior remains unchanged
+      module: smb_acl_policy.py
+      config:
+        operation: immutable_cluster
+        cluster_acl: disabled
+        share_acl: omitted
+        target_acl: default
+
+  - test:
+      name: Reject removing an explicit disabled cluster ACL policy
+      polarion-id: CEPH-83633636
+      desc: Verify cluster ACL policy is immutable and existing behavior remains unchanged
+      module: smb_acl_policy.py
+      config:
+        operation: immutable_cluster
+        cluster_acl: disabled
+        share_acl: omitted
+        target_acl: omitted
+
+  - test:
+      name: Verify replay and unrelated updates preserve an omitted ACL policy
+      polarion-id: CEPH-83633637
+      desc: Verify same-policy replay and a comment update do not alter ACL behavior
+      module: smb_acl_policy.py
+      config:
+        operation: same_policy_update
+        cluster_acl: omitted
+        share_acl: omitted
+
+  - test:
+      name: Verify replay and unrelated updates preserve the default ACL policy
+      polarion-id: CEPH-83633638
+      desc: Verify same-policy replay and a comment update do not alter ACL behavior
+      module: smb_acl_policy.py
+      config:
+        operation: same_policy_update
+        cluster_acl: omitted
+        share_acl: default
+
+  - test:
+      name: Verify replay and unrelated updates preserve the disabled ACL policy
+      polarion-id: CEPH-83633639
+      desc: Verify same-policy replay and a comment update do not alter ACL behavior
+      module: smb_acl_policy.py
+      config:
+        operation: same_policy_update
+        cluster_acl: omitted
+        share_acl: disabled
+
+  - test:
+      name: Verify restart recovery preserves default ACL behavior
+      polarion-id: CEPH-83633640
+      desc: Verify policy ACL metadata and data survive an SMB daemon restart
+      module: smb_acl_policy.py
+      config:
+        operation: restart_recovery
+        cluster_acl: omitted
+        share_acl: default
+
+  - test:
+      name: Verify restart recovery preserves disabled ACL behavior
+      polarion-id: CEPH-83633641
+      desc: Verify policy ACL metadata and data survive an SMB daemon restart
+      module: smb_acl_policy.py
+      config:
+        operation: restart_recovery
+        cluster_acl: omitted
+        share_acl: disabled
+
+  - test:
+      name: Verify HA recovery preserves default ACL behavior
+      polarion-id: CEPH-83633642
+      desc: Verify policy ACL metadata and data remain available after an SMB daemon failure
+      module: smb_acl_policy.py
+      config:
+        operation: ha_recovery
+        cluster_acl: omitted
+        share_acl: default
+
+  - test:
+      name: Verify HA recovery preserves disabled ACL behavior
+      polarion-id: CEPH-83633643
+      desc: Verify policy ACL metadata and data remain available after an SMB daemon failure
+      module: smb_acl_policy.py
+      config:
+        operation: ha_recovery
+        cluster_acl: omitted
+        share_acl: disabled
+
+  - test:
+      name: Verify Active Directory ACL behavior with the default policy
+      desc: Verify domain-user ACL representation and authorization with the default policy
+      module: smb_acl_ad_policy.py
+      config:
+        operation: ad_behavior
+        cluster_acl: omitted
+        share_acl: default
+
+  - test:
+      name: Verify Active Directory ACL behavior with ACL support disabled
+      desc: Verify domain-user ACL representation and authorization with ACL support disabled
+      module: smb_acl_ad_policy.py
+      config:
+        operation: ad_behavior
+        cluster_acl: omitted
+        share_acl: disabled
