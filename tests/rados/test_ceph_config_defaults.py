@@ -16,6 +16,7 @@ from ceph.ceph_admin import CephAdmin
 from ceph.parallel import parallel
 from ceph.rados.core_workflows import RadosOrchestrator
 from utility.log import Log
+from utility.utils import get_rhbuild_major_version
 
 log = Log(__name__)
 
@@ -35,6 +36,7 @@ def run(ceph_cluster, **kw) -> int:
     rados_obj = RadosOrchestrator(node=cephadm)
 
     rhbuild = config.get("rhbuild") or rados_obj.rhbuild
+    ceph_build = get_rhbuild_major_version(rhbuild)
     release = _get_release_name(rhbuild)
     if not release:
         log.error(f"Unable to determine release from rhbuild: {rhbuild}")
@@ -42,7 +44,7 @@ def run(ceph_cluster, **kw) -> int:
 
     log.info(f"Detected release: {release} (from rhbuild: {rhbuild})")
 
-    ref_path = f"conf/{release}/rados/test-confs/ceph_config_defaults.tsv"
+    ref_path = f"conf/{release}/rados/test-confs/ceph_config_defaults_{ceph_build}.tsv"
     reference, override_params = _load_reference_tsv(ref_path)
     if not reference:
         log.error(f"Failed to load reference TSV from: {ref_path}")
