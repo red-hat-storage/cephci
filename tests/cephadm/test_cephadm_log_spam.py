@@ -58,10 +58,14 @@ def validate_spam_log_using_cmd(node, installer):
         for key in mgr_ps
         if any(name in key["daemon_name"] for name in installer_names)
     ]
+    # Prefer installer mgr; fall back to any active mgr (e.g. after
+    # __no_schedule moved mgr off the installer node).
+    if not daemon_name:
+        daemon_name = [key["daemon_name"] for key in mgr_ps if key.get("daemon_name")]
     if not daemon_name:
         raise OperationFailedError(
-            f"No mgr daemon found matching installer names {installer_names!r}; "
-            f"available daemons: {[k['daemon_name'] for k in mgr_ps]}"
+            f"No mgr daemon found; available daemons: "
+            f"{[k.get('daemon_name') for k in mgr_ps]}"
         )
 
     # Spam logs had the string "Detected new or changed devices" in them
@@ -69,27 +73,33 @@ def validate_spam_log_using_cmd(node, installer):
     # a device refresh operation was performed
     # Validate spam logs are not flooding cephadm logs after device refresh
     timeout, interval = 120, 10
+    validated = False
     for w in WaitUntil(timeout=timeout, interval=interval):
         conf = {"refresh": True}
         refresh_devs = CephAdm(installer).ceph.orch.device.ls(**conf)
         if not refresh_devs:
             raise OperationFailedError("Failed to refresh devices")
         content = CephAdm(installer).logs(fsid, daemon_name[0])
+        # Retry on intermittent empty stdout from cephadm logs
         if not content:
-            raise OperationFailedError("Failed to get cephadm logs")
+            continue
         before_count = content.count(spam)
         refresh_devs = CephAdm(installer).ceph.orch.device.ls(**conf)
         if not refresh_devs:
             raise OperationFailedError("Failed to refresh devices")
         content = CephAdm(installer).logs(fsid, daemon_name[0])
         if not content:
-            raise OperationFailedError("Failed to get cephadm logs")
+            continue
         after_count = content.count(spam)
         # Compare spam log count after device refresh
         if before_count != after_count:
             raise OperationFailedError(
                 f"Failed: Spam log '{spam}' is flooding cephadm logs"
             )
+        validated = True
+
+    if not validated:
+        raise OperationFailedError("Failed to get cephadm logs")
 
 
 def run(ceph_cluster, **kw):
