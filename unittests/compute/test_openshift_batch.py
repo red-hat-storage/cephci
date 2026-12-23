@@ -8,6 +8,9 @@ from compute.openshift import (
     KUBEVIRT_CLUSTER_INSTANCETYPE_KIND,
     OCPVIRT_RESOURCE_CPU_BUMP,
     OCPVIRT_RESOURCE_MEMORY_BUMP_GI,
+    _estimate_instancetype_memory_bytes,
+    _estimate_instancetype_memory_limits_bytes,
+    _estimate_instancetype_memory_requests_bytes,
     _format_cpu_millicores,
     _memory_gib,
     _ocpvirt_domain_resources,
@@ -19,6 +22,7 @@ from compute.openshift import (
     estimate_compute_requirement,
     estimate_pvc_requirement,
     estimate_storage_requirement_bytes,
+    get_namespace_container_default_memory,
     get_namespace_resource_max,
     load_ocpvirt_namespace_config,
     process_ocpvirt_custom_config,
@@ -458,7 +462,7 @@ def test_datavolume_names_from_vm_includes_root_and_precreated():
 
 
 def test_ocpvirt_quota_estimates():
-    """PVC 2x; storage 2x root + 1x blanks; custom bumps, profile guest-only."""
+    """PVC 2x; storage 2x root + 1x blanks; custom bumps; profile uses LimitRange."""
     cluster = {
         "node1": {"role": ["osd"], "no-of-volumes": 2, "disk-size": 15},
         "node2": {"role": ["mon"], "no-of-volumes": 2},  # blank size defaults to 15Gi
@@ -471,17 +475,93 @@ def test_ocpvirt_quota_estimates():
     custom = estimate_compute_requirement(cluster, cpu=4, memory="16Gi")
     assert custom["cpu_millicores"] == 2 * 5 * 1000
     assert custom["memory_bytes"] == 2 * _quantity_to_bytes("18Gi")
+    assert custom["memory_requests_bytes"] == custom["memory_bytes"]
+    assert custom["memory_limits_bytes"] == custom["memory_bytes"]
+
+    # No LimitRange: max(guest + bump, 0).
+    assert _estimate_instancetype_memory_limits_bytes("8Gi") == (
+        _quantity_to_bytes("8Gi")
+        + _quantity_to_bytes(f"{OCPVIRT_RESOURCE_MEMORY_BUMP_GI}Gi")
+    )
+    # Guest below LimitRange default → max(guest+bump, default).
+    assert _estimate_instancetype_memory_limits_bytes(
+        "8Gi", limitrange_default_memory="16Gi"
+    ) == _quantity_to_bytes("16Gi")
+    # guest=15Gi, default=16Gi → max(17Gi, 16Gi).
+    assert _estimate_instancetype_memory_limits_bytes(
+        "15Gi", limitrange_default_memory="16Gi"
+    ) == _quantity_to_bytes("17Gi")
+    # Guest at/above default → guest + bump.
+    assert _estimate_instancetype_memory_limits_bytes(
+        "32Gi", limitrange_default_memory="16Gi"
+    ) == (
+        _quantity_to_bytes("32Gi")
+        + _quantity_to_bytes(f"{OCPVIRT_RESOURCE_MEMORY_BUMP_GI}Gi")
+    )
+    # Overcommit requests: guest * (100-50)/100.
+    assert _estimate_instancetype_memory_requests_bytes(
+        "8Gi", overcommit_percent=50
+    ) == (_quantity_to_bytes("8Gi") * 50 // 100)
+    assert _estimate_instancetype_memory_bytes("8Gi") == (
+        _estimate_instancetype_memory_limits_bytes("8Gi")
+    )
 
     api = MagicMock()
     api.get_cluster_custom_object.return_value = {
-        "spec": {"cpu": {"guest": 2}, "memory": {"guest": "8Gi"}}
+        "spec": {
+            "cpu": {"guest": 2},
+            "memory": {"guest": "8Gi", "overcommitPercent": 50},
+        }
     }
+    # Without namespace/LimitRange, limits = guest + bump.
     profile = estimate_compute_requirement(
         cluster, instancetype_name="o1.large", custom_api=api
     )
-    # Profile VMs do not set domain.resources bump.
     assert profile["cpu_millicores"] == 2 * 2 * 1000
-    assert profile["memory_bytes"] == 2 * _quantity_to_bytes("8Gi")
+    assert profile[
+        "memory_limits_bytes"
+    ] == 2 * _estimate_instancetype_memory_limits_bytes("8Gi")
+    assert profile["memory_requests_bytes"] == 2 * (
+        _estimate_instancetype_memory_requests_bytes("8Gi", overcommit_percent=50)
+    )
+    assert profile["memory_bytes"] == profile["memory_limits_bytes"]
+
+    core = MagicMock()
+    lr = MagicMock()
+    lr.spec.limits = [
+        {
+            "type": "Container",
+            "default": {"cpu": "1", "memory": "16Gi"},
+            "max": {"cpu": "16", "memory": "64Gi"},
+        }
+    ]
+    core.list_namespaced_limit_range.return_value = MagicMock(items=[lr])
+    assert get_namespace_container_default_memory(core, "ns") == "16Gi"
+    profile_lr = estimate_compute_requirement(
+        cluster,
+        instancetype_name="o1.large",
+        custom_api=api,
+        core_api=core,
+        ocp_cred=OCP_CRED,
+    )
+    assert profile_lr["memory_limits_bytes"] == 2 * (
+        _estimate_instancetype_memory_limits_bytes(
+            "8Gi", limitrange_default_memory="16Gi"
+        )
+    )
+    assert profile_lr["memory_requests_bytes"] == profile["memory_requests_bytes"]
+
+    # LimitRange list failure with namespace set → fail closed.
+    core_fail = MagicMock()
+    core_fail.list_namespaced_limit_range.side_effect = Exception("boom")
+    with pytest.raises(NodeError, match="Failed to list LimitRanges"):
+        estimate_compute_requirement(
+            cluster,
+            instancetype_name="o1.large",
+            custom_api=api,
+            core_api=core_fail,
+            ocp_cred=OCP_CRED,
+        )
     # Log/error text stays in cores for both whole and fractional remainings.
     assert _format_cpu_millicores(3000) == "3"
     assert _format_cpu_millicores(1015090) == "1015.09"

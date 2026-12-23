@@ -118,7 +118,7 @@ Before any DataVolume or VirtualMachine is created, cephci also checks namespace
 |----------|-----------------|------------|
 | PVC count | `(1 root + extra volumes) × nodes × 2` (CDI scratch headroom) | `persistentvolumeclaims` |
 | Storage | `(2 × root_disk_size + 1 × blank disks) × nodes` — only root gets CDI 2× | `<storage_class>.storageclass.storage.k8s.io/requests.storage`, and unscoped `requests.storage` when present |
-| CPU / memory | One virt-launcher per node. Custom (`ocpvirt_cpu`/`ocpvirt_memory`): guest +1 CPU / +2Gi (same as `domain.resources`). Profile (`ocpvirt_profile`): instance-type guest only (no `domain.resources` bump) | `requests.cpu` / `limits.cpu`, `requests.memory` / `limits.memory` when present |
+| CPU / memory | One virt-launcher per node. Custom (`ocpvirt_cpu`/`ocpvirt_memory`): guest +1 CPU / +2Gi for requests and limits. Profile (`ocpvirt_profile`): **limits** = `max(guest + 2Gi, LimitRange Container default)`; **requests** = overcommit-reduced guest (or guest + 2Gi without overcommit). LimitRange list failures fail the pre-check (no soft under-count). | `requests.cpu` / `limits.cpu`, `requests.memory` / `limits.memory` when present |
 
 Absent keys are skipped. Other hard entries (for example `limits.ephemeral-storage: 0`) are ignored. One error lists every shortfall. Quotas scoped only to `Terminating` pods (for example `ceph-jenkins--terminating`) are ignored, because virt-launcher pods are `NotTerminating`; CPU/memory come from `*-notterminating` / unscoped quotas.
 
