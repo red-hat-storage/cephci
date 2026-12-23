@@ -159,6 +159,7 @@ def _create_export(client, nfs_name, export_path, cmount_path=False):
         nfs_export=export_path,
         fs="cephfs",
         **kwargs,
+        squash="none",
     )
     sleep(2)
 

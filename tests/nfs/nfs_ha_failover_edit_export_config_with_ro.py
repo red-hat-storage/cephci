@@ -88,6 +88,7 @@ def run(ceph_cluster, **kw):
             nfs_name=nfs_name,
             nfs_export=nfs_export_readonly,
             fs=fs_name,
+            squash="none",
         )
 
         # Edit the export config to mount with access_type 'RO'

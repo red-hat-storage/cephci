@@ -633,6 +633,7 @@ def test_new_7(ctx):
             nfs_name=ctx.nfs_name,
             nfs_export=export_b,
             fs=ctx.fs_name,
+            squash="none",
         )
         ctx.extra_exports.append(export_b)
         mount_export(
