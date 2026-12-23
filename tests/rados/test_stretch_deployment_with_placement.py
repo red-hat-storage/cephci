@@ -32,6 +32,7 @@ from tests.rados.test_stretch_site_down import (
     stretch_enabled_checks,
 )
 from utility.log import Log
+from utility.utils import get_rhbuild_major_version
 
 log = Log(__name__)
 
@@ -242,12 +243,23 @@ def run(ceph_cluster, **kw):
         )
         try:
             mons = rados_obj.run_ceph_command(mon_dump_cmd)
+            rhcs_version = get_rhbuild_major_version(config.get("rhbuild"))
             for mon in mons["mons"]:
-                if (
-                    mon["crush_location"]
-                    == "{datacenter=" + f"{tiebreaker_mon_site_name}" + "}"
-                ):
-                    tiebreaker_mon = mon["name"]
+                crush_location = mon.get("crush_location")
+                if rhcs_version >= 9.0:
+                    if (
+                        crush_location
+                        and crush_location[0].get("val") == tiebreaker_mon_site_name
+                    ):
+                        tiebreaker_mon = mon["name"]
+                        break
+                else:
+                    if (
+                        crush_location
+                        == "{datacenter=" + f"{tiebreaker_mon_site_name}" + "}"
+                    ):
+                        tiebreaker_mon = mon["name"]
+                        break
         except Exception as err:
             log.error(
                 f"Failed to find mon with tiebreaker site : {tiebreaker_mon_site_name} \n"

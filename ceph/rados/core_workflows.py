@@ -7527,6 +7527,9 @@ EOF"""
                 f"No active MDS for filesystem {fs_name} within 180s after orch apply"
             )
 
+        # Brief settle so kernel mount does not hit "no mds is up" while FS is still joining.
+        time.sleep(15)
+
         log.info(f"Mounting CephFS at {mount_path}")
         client_node.exec_command(
             cmd=f"mkdir -p {mount_path}", sudo=True, check_ec=False
