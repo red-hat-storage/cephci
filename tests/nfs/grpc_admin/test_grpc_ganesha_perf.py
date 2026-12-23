@@ -218,6 +218,7 @@ def run(ceph_cluster, **kw):
                     nfs_name=nfs_name,
                     nfs_export=exp_path,
                     fs=fs,
+                    squash="none",
                 )
                 # Track before any failure so shared-suite finally can delete leftovers.
                 temp_export_paths.append(exp_path)
