@@ -1,0 +1,42 @@
+name: WIP
+
+on:
+  pull_request:
+    types:
+      - opened
+      - edited
+      - synchronize
+      - reopened
+      - ready_for_review
+      - converted_to_draft
+      - labeled
+      - unlabeled
+
+jobs:
+  WIP:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Require a non-WIP pull request
+        env:
+          TITLE: ${{ github.event.pull_request.title }}
+          DRAFT: ${{ github.event.pull_request.draft }}
+          LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
+        run: |
+          set -eu
+          reasons=""
+          if [ "$DRAFT" = "true" ]; then
+            reasons="${reasons}pull request is a draft; "
+          fi
+          if printf '%s' "$TITLE" | grep -Eqi '^[[:space:]]*(\[WIP\]|WIP[[:space:]:]|DO NOT MERGE)'; then
+            reasons="${reasons}title marks the pull request as WIP; "
+          fi
+          case ",${LABELS}," in
+            *,do-not-merge/work-in-progress,*)
+              reasons="${reasons}do-not-merge/work-in-progress label is set; "
+              ;;
+          esac
+          if [ -n "$reasons" ]; then
+            echo "WIP check failed: ${reasons}"
+            exit 1
+          fi
+          echo "WIP check passed"
