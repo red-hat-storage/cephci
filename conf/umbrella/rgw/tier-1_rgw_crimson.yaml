@@ -5,9 +5,10 @@
 # On typical 2-vCPU lab VMs with crimson_cpu_num=1, use 1 OSD/host.
 #
 # Suites:
-#   - suites/umbrella/rgw/tier-1_rgw_crimson_bluestore.yaml      (BlueStore + LVM)
-#   - suites/umbrella/rgw/tier-1_rgw_crimson_bluestore_raw.yaml  (BlueStore + raw)
-#   - suites/umbrella/rgw/tier-1_rgw_crimson_seastore.yaml       (SeaStore + LVM)
+#   - suites/umbrella/rgw/tier-1_rgw_crimson_bluestore.yaml         (BlueStore + LVM)
+#   - suites/umbrella/rgw/tier-1_rgw_crimson_bluestore_raw.yaml     (BlueStore + raw)
+#   - suites/umbrella/rgw/tier-1_rgw_crimson_seastore.yaml          (SeaStore segmented + LVM)
+#   - suites/umbrella/rgw/tier-1_rgw_crimson_seastore_rbm.yaml      (SeaStore RBM + LVM)
 # Doc: https://docs.ceph.com/en/latest/crimson/crimson/#deploying-crimson-osds
 globals:
   - ceph-cluster:
