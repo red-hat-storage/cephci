@@ -37,6 +37,7 @@ Step 20: Cleanup the images, file and pools
 
 import json
 import random
+import time
 from copy import deepcopy
 
 from ceph.rbd.initial_config import initial_mirror_config
@@ -57,6 +58,45 @@ from ceph.rbd.workflows.namespace import enable_namespace_mirroring
 from utility.log import Log
 
 log = Log(__name__)
+
+
+def wait_for_group_present_on_secondary(
+    rbd_secondary, timeout=300, interval=10, **group_config
+):
+    """Wait until the mirrored group is queryable on the secondary cluster.
+
+    wait_for_idle can return before the group object is fully available for
+    group info / image list on site-B (seen with zero-size / namespace groups).
+    """
+    elapsed = 0
+    last_err = None
+    while elapsed <= timeout:
+        info, err = rbd_secondary.group.info(**group_config, format="json")
+        if not err:
+            image_list, list_err = rbd_secondary.group.image.list(
+                **group_config, format="json"
+            )
+            if not list_err:
+                log.info(
+                    "Group is present on secondary after %ss: %s",
+                    elapsed,
+                    group_config.get("group-spec"),
+                )
+                return info, image_list
+            last_err = list_err
+        else:
+            last_err = err
+        log.info(
+            "Waiting for group on secondary (%ss/%ss): %s",
+            elapsed,
+            timeout,
+            last_err,
+        )
+        time.sleep(interval)
+        elapsed += interval
+    raise Exception(
+        "Group not available on secondary after " + str(timeout) + "s: " + str(last_err)
+    )
 
 
 def test_group_mirroring_with_zero_size(
@@ -133,10 +173,13 @@ def test_group_mirroring_with_zero_size(
                 enable_group_mirroring_and_verify_state(rbd_primary, **group_config)
             log.info("Successfully Enabled group mirroring with image of zero size")
 
-            # Wait for group mirroring to complete
-            wait_for_idle(rbd_primary, **group_config)
+            # Wait for group mirroring to complete on primary and secondary
+            wait_for_idle(rbd_primary, rbd_secondary=rbd_secondary, **group_config)
             log.info(
                 "Successfully completed sync for group mirroring to secondary site"
+            )
+            group_info_status, group_image_list_secondary = (
+                wait_for_group_present_on_secondary(rbd_secondary, **group_config)
             )
 
             # Validate size of each image should be same on site-a and site-b
@@ -154,11 +197,6 @@ def test_group_mirroring_with_zero_size(
             )
 
             # Check group is replicated on site-b using group info
-            group_info_status, err = rbd_secondary.group.info(
-                **group_config, format="json"
-            )
-            if err:
-                raise Exception("Getting group info failed : " + str(err))
             if (
                 json.loads(group_info_status)["group_name"] != pool_config.get("group")
                 or json.loads(group_info_status)["mirroring"]["state"] != "enabled"
@@ -170,9 +208,6 @@ def test_group_mirroring_with_zero_size(
 
             # Check whether images are part of correct group on site-b using group image-list
             group_image_list_primary, err = rbd_primary.group.image.list(
-                **group_config, format="json"
-            )
-            group_image_list_secondary, err = rbd_secondary.group.image.list(
                 **group_config, format="json"
             )
             if err:
@@ -226,12 +261,13 @@ def test_group_mirroring_with_zero_size(
             remove_group_image_and_verify(rbd_primary, **group_image_kw)
             log.info("Successfully verified image is removed from group")
             enable_group_mirroring_and_verify_state(rbd_primary, **group_config)
+            wait_for_idle(rbd_primary, rbd_secondary=rbd_secondary, **group_config)
+            _, group_image_list_secondary = wait_for_group_present_on_secondary(
+                rbd_secondary, **group_config
+            )
 
             # Check whether images are part of correct group on site-b using group image-list
             group_image_list_primary, err = rbd_primary.group.image.list(
-                **group_config, format="json"
-            )
-            group_image_list_secondary, err = rbd_secondary.group.image.list(
                 **group_config, format="json"
             )
             if err:
