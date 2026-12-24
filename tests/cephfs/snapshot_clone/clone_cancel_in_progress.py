@@ -99,7 +99,7 @@ def run(ceph_cluster, **kw):
             cmd=f"ceph fs subvolume rm {default_fs} {new_subvolume_name}",
             check_ec=False,
         )
-        log.info(stdout, stderr)
+        log.info(f"stdout: {stdout} stderr: {stderr}")
         error_result = stderr
         log.info(error_result)
         if "is not ready for operation rm" in error_result:
