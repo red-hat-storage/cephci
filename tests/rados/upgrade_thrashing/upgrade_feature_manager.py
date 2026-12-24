@@ -2464,8 +2464,65 @@ class UpgradeFeatureManager:
             return [f"upgrade_nfs{i + 1}" for i in range(cluster_count)]
         return ["upgrade_nfs"]
 
+    def _nfs_qos_get(self, cluster_id):
+        try:
+            return self._shell_json(
+                f"ceph nfs cluster qos get {cluster_id} --format json",
+            )
+        except Exception:
+            return {}
+
+    def _nfs_qos_orch_applied(self):
+        """True if scale NFS already has orch cluster_qos_config (matrix path)."""
+        names = self._nfs_cluster_names()
+        if not names:
+            return False
+        qos = self._nfs_qos_get(names[0])
+        return bool(qos.get("enable_qos") or qos.get("qos_type"))
+
+    def _nfs_qos_coverage(self):
+        """One scan: every cluster has QoS; return (ok, detail, saw_bw, saw_iops)."""
+        cached = getattr(self, "_nfs_qos_coverage_cache", None)
+        if cached is not None:
+            return cached
+        saw_bw = saw_iops = False
+        for cluster_id in self._nfs_cluster_names():
+            qos = self._nfs_qos_get(cluster_id)
+            if not qos or not (
+                qos.get("enable_qos")
+                or qos.get("enable_bw_control")
+                or qos.get("enable_iops_control")
+            ):
+                cached = (
+                    False,
+                    f"QoS not configured on {cluster_id}: {qos}",
+                    False,
+                    False,
+                )
+                self._nfs_qos_coverage_cache = cached
+                return cached
+            if (
+                qos.get("bandwidth_control")
+                or qos.get("enable_bw_control")
+                or qos.get("max_export_combined_bw")
+            ):
+                saw_bw = True
+            if (
+                qos.get("ops_control")
+                or qos.get("enable_iops_control")
+                or qos.get("max_export_iops")
+            ):
+                saw_iops = True
+        cached = (True, "ok", saw_bw, saw_iops)
+        self._nfs_qos_coverage_cache = cached
+        return cached
+
     def _enable_nfs_qos_bw(self):
-        """Enable bandwidth_control QoS on all NFS clusters."""
+        """Orch matrix owns QoS when present; else CLI PerShare BW fallback."""
+        self._nfs_qos_coverage_cache = None
+        if self._nfs_qos_orch_applied():
+            log.info("NFS QoS already via orch cluster_qos_config; skip BW CLI")
+            return
         for cluster_id in self._nfs_cluster_names():
             try:
                 self.rados_obj.node.shell(
@@ -2483,23 +2540,22 @@ class UpgradeFeatureManager:
                 raise
 
     def _verify_nfs_qos_bw(self, snapshot):
-        """Verify NFS bandwidth_control QoS persists on all NFS clusters."""
-        for cluster_id in self._nfs_cluster_names():
-            try:
-                qos = self._shell_json(
-                    f"ceph nfs cluster qos get {cluster_id} --format json",
-                )
-                if qos.get("bandwidth_control") or qos.get("max_export_combined_bw"):
-                    continue
-                if not qos:
-                    return False, f"QoS not configured (empty) on {cluster_id}"
-                return False, f"QoS bandwidth config not found on {cluster_id}: {qos}"
-            except Exception as err:
-                return False, f"{cluster_id}: {err}"
-        return True, "NFS QoS bandwidth configured on all clusters"
+        """All clusters have QoS; ≥1 has bandwidth (matrix cell)."""
+        # Fresh scan each verify_all pass (pre + post upgrade); iops reuses cache.
+        self._nfs_qos_coverage_cache = None
+        ok, detail, saw_bw, _ = self._nfs_qos_coverage()
+        if not ok:
+            return False, detail
+        if not saw_bw:
+            return False, "no NFS cluster has bandwidth QoS enabled"
+        return True, "NFS QoS present; bandwidth covered on ≥1 cluster"
 
     def _enable_nfs_qos_iops(self):
-        """Enable ops_control QoS on all NFS clusters."""
+        """Orch matrix owns QoS when present; else CLI PerShare IOPS fallback."""
+        self._nfs_qos_coverage_cache = None
+        if self._nfs_qos_orch_applied():
+            log.info("NFS QoS already via orch cluster_qos_config; skip IOPS CLI")
+            return
         for cluster_id in self._nfs_cluster_names():
             try:
                 self.rados_obj.node.shell(
@@ -2516,20 +2572,13 @@ class UpgradeFeatureManager:
                 raise
 
     def _verify_nfs_qos_iops(self, snapshot):
-        """Verify NFS ops_control QoS persists on all NFS clusters."""
-        for cluster_id in self._nfs_cluster_names():
-            try:
-                qos = self._shell_json(
-                    f"ceph nfs cluster qos get {cluster_id} --format json",
-                )
-                if qos.get("ops_control") or qos.get("max_export_iops"):
-                    continue
-                if not qos:
-                    return False, f"QoS not configured (empty) on {cluster_id}"
-                return False, f"QoS IOPS config not found on {cluster_id}: {qos}"
-            except Exception as err:
-                return False, f"{cluster_id}: {err}"
-        return True, "NFS QoS IOPS configured on all clusters"
+        """All clusters have QoS; ≥1 has IOPS (matrix cell)."""
+        ok, detail, _, saw_iops = self._nfs_qos_coverage()
+        if not ok:
+            return False, detail
+        if not saw_iops:
+            return False, "no NFS cluster has IOPS QoS enabled"
+        return True, "NFS QoS present; IOPS covered on ≥1 cluster"
 
     def _enable_nfs_multi_export(self):
         """Multiple NFS exports are created in Phase 1 service setup (no-op here)."""
