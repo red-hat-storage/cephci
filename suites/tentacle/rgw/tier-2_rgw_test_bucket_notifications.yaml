@@ -3,7 +3,7 @@
 #       - with ack_type broker/none
 #       - w/o persistent flag
 #
-# global-conf: conf/tentacle/rgw/tier-0_rgw.yaml
+# global-conf: conf/tentacle/rgw/tier-0_rgw_ec2+2.yaml
 tests:
   - test:
       abort-on-fail: true
@@ -48,6 +48,21 @@ tests:
               args:
                 all-available-devices: true
           - config:
+              args:
+                - "ceph osd erasure-code-profile set rgwec22_4 k=2 m=2"
+                - "crush-failure-domain=host crush-device-class=hdd"
+              command: shell
+          - config:
+              args:
+                - "ceph osd pool create default.rgw.buckets.data 32 32"
+                - "erasure rgwec22_4"
+              command: shell
+          - config:
+              args:
+                - "ceph osd pool application enable"
+                - "default.rgw.buckets.data rgw"
+              command: shell
+          - config:
               command: apply
               service: rgw
               pos_args:
@@ -58,7 +73,6 @@ tests:
                   nodes:
                     - node3
                     - node4
-                    - node5
       desc: RHCS cluster deployment using cephadm.
       polarion-id: CEPH-83573713
       destroy-cluster: false
