@@ -741,8 +741,6 @@ def setup_nfs_cluster(
         sudo=True, cmd="cephadm shell -- rpm -qa | grep nfs"
     )
     log.info("nfs info: %s", version_info)
-    Ceph(clients[0]).mgr.module.enable(module="nfs", force=True)
-    sleep(3)
 
     nfs_nodes = ceph_cluster.get_nodes("nfs")
 
@@ -771,7 +769,32 @@ def setup_nfs_cluster(
 
     create_kwargs = {"nfs_version": nfs_version}
 
-    Ceph(clients[0]).nfs.cluster.create(
+    # umbrella-reg #14 / nfs-10_0_features: clients provisioned by some suites
+    # carry no host `ceph` binary, so a raw `ceph nfs cluster create` on the
+    # client dies with exit 127. Prefer a client that has the binary; otherwise
+    # issue the CLI through `cephadm shell --` (same pattern as the installer's
+    # cephadm shell usage above).
+    _cli_client = None
+    for _c in clients:
+        _c.exec_command(sudo=True, cmd="command -v ceph", check_ec=False)
+        if getattr(_c, "exit_status", 1) == 0:
+            _cli_client = _c
+            break
+    if _cli_client is None:
+        _cli_client = clients[0]
+        log.info(
+            "No host ceph CLI on any client; issuing ceph commands via "
+            "cephadm shell on %s",
+            _cli_client.hostname,
+        )
+        _ceph_api = Ceph(_cli_client, base_cmd="cephadm shell --")
+    else:
+        _ceph_api = Ceph(_cli_client)
+
+    _ceph_api.mgr.module.enable(module="nfs", force=True)
+    sleep(3)
+
+    _ceph_api.nfs.cluster.create(
         name=nfs_name,
         nfs_server=nfs_server,
         ha=ha,
@@ -830,6 +853,15 @@ def setup_nfs_cluster(
         ports_to_open = ["portmapper", "mountd"]
         for nfs_node in nfs_nodes:
             if nfs_node.hostname in nfs_server:
+                # exec #3890: ganesha registers mountd with rpcbind only once
+                # the container is up; a fresh cluster create returns in <1s
+                # while the daemon takes ~30-90s more, so polling rpcinfo
+                # immediately loses the race ('mountd port not found').
+                # Wait for orchestrator readiness first (per-daemon orch ps),
+                # then open the ports.
+                wait_for_nfs_ganesha_daemons(
+                    installer_node, timeout=300, interval=5, nfs_name=nfs_name
+                )
                 open_mandatory_v3_ports(nfs_node, ports_to_open)
 
     mount_servers = []
