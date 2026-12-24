@@ -26,12 +26,15 @@ class UpgradeFailure(Exception):
 class UpgradeMixin:
     """CLI that list daemons known to orchestrator."""
 
-    def start_upgrade(self: OrchProtocol, config: Dict):
+    def start_upgrade(self: OrchProtocol, config: Dict, check_status: bool = True):
         """
         Execute the command ceph orch start <args>.
 
         Args:
             config (Dict): The key/value pairs passed from the test case.
+            check_status (bool): When False, return stdout and stderr even if
+                the upgrade command exits non-zero. Default True preserves the
+                previous failure behavior.
 
         Example::
 
@@ -102,7 +105,7 @@ class UpgradeMixin:
             if common_ver_check or downstream_ver_check:
                 cmd.append("--automatically-accept-license")
 
-        return self.shell(args=cmd)
+        return self.shell(args=cmd, check_status=check_status)
 
     def upgrade_status(self: OrchProtocol, timeout: int = 600, interval: int = 10):
         """
