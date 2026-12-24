@@ -23,6 +23,12 @@ def run(ceph_cluster, **kw):
     3. mount all the file systems and using fuse mount
     4. Run IOs on the FSs
     """
+    mounting_dir = "".join(
+        random.choice(string.ascii_lowercase + string.digits) for _ in list(range(10))
+    )
+    client1 = None
+    clients = []
+    fs_util = None
     try:
         test_data = kw.get("test_data")
         fs_util = FsUtils(ceph_cluster, test_data=test_data)
@@ -39,9 +45,8 @@ def run(ceph_cluster, **kw):
             )
             return 1
         client1 = clients[0]
-        mounting_dir = "".join(
-            random.choice(string.ascii_lowercase + string.digits)
-            for _ in list(range(10))
+        client1.exec_command(
+            sudo=True, cmd="ceph fs flag set enable_multiple true", check_ec=False
         )
         for i in range(1, 5):
             out, rc = client1.exec_command(
@@ -84,13 +89,23 @@ def run(ceph_cluster, **kw):
         return 1
 
     finally:
-        for i in range(1, 5):
-            fs_util.client_clean_up(
-                "umount",
-                fuse_clients=[clients[0]],
-                mounting_dir=f"/mnt/cephfs_fuse{mounting_dir}_{i}/",
+        if fs_util and clients:
+            for i in range(1, 5):
+                fs_util.client_clean_up(
+                    "umount",
+                    fuse_clients=[clients[0]],
+                    mounting_dir=f"/mnt/cephfs_fuse{mounting_dir}_{i}/",
+                )
+        if client1 and fs_util:
+            client1.exec_command(
+                sudo=True,
+                cmd="ceph config set mon mon_allow_pool_delete true",
+                check_ec=False,
             )
-        client1.exec_command(
-            sudo=True, cmd="ceph config set mon mon_allow_pool_delete true"
-        )
-        [fs_util.remove_fs(client1, f"cephfs_{i}") for i in range(1, 5)]
+            for i in range(1, 5):
+                try:
+                    fs_util.remove_fs(
+                        client1, f"cephfs_{i}", validate=False, check_ec=False
+                    )
+                except Exception as cleanup_err:
+                    log.warning(f"Cleanup cephfs_{i} skipped/failed: {cleanup_err}")
