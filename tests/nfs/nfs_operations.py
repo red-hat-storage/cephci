@@ -830,6 +830,15 @@ def setup_nfs_cluster(
         ports_to_open = ["portmapper", "mountd"]
         for nfs_node in nfs_nodes:
             if nfs_node.hostname in nfs_server:
+                # exec #3890: ganesha registers mountd with rpcbind only once
+                # the container is up; a fresh cluster create returns in <1s
+                # while the daemon takes ~30-90s more, so polling rpcinfo
+                # immediately loses the race ('mountd port not found').
+                # Wait for orchestrator readiness first (per-daemon orch ps),
+                # then open the ports.
+                wait_for_nfs_ganesha_daemons(
+                    installer_node, timeout=300, interval=5, nfs_name=nfs_name
+                )
                 open_mandatory_v3_ports(nfs_node, ports_to_open)
 
     mount_servers = []
@@ -1885,10 +1894,25 @@ def delete_nfs_clusters_in_parallel(installer_node, timeout=300, clusters=None):
     log.info("All NFS clusters deletion initiated.")
     # Check if any NFS Ganesha service is still running
     for w in WaitUntil(timeout=timeout, interval=5):
-        result = json.loads(
-            CephAdm(installer_node).ceph.orch.ls(format="json", service_type="nfs")
-        )
-        if all(x["status"]["running"] == 0 for x in result) or not result:
+        raw_ls = CephAdm(installer_node).ceph.orch.ls(format="json", service_type="nfs")
+        try:
+            result = json.loads(raw_ls)
+        except (ValueError, TypeError) as exc:
+            # t166: while teardown is in flight, orch ls prints
+            # 'No services reported' (or an empty body) instead of JSON —
+            # treat as "not yet gone" and keep polling until the deadline
+            # rather than failing the cleanup on a transient status line.
+            log.error(
+                "orch ls output not JSON yet (deletion in flight): %r (%s)",
+                raw_ls,
+                exc,
+            )
+            result = None
+        if (
+            result is None
+            or all(x["status"]["running"] == 0 for x in result)
+            or not result
+        ):
             log.info("sleep(10)  # Allow some time for the service to stabilize")
             sleep(10)
             log.info(
@@ -2646,7 +2670,14 @@ def get_ganesha_info_from_container(installer, nfs_service_name, nfs_host_node):
             log.error(f"No running processes found for NFS service {nfs_service_name}")
             return (None, None)
 
-        nfs_process = nfs_processes[0]
+        host_name = getattr(nfs_host_node, "hostname", "")
+        # HA deployments: orch ps lists every daemon and entry [0] may live
+        # on a different host than nfs_host_node — podman inspect would then
+        # hit the wrong node and every delegation capture dies with
+        # 'no such object' (tentacle-exec 3911: all 8 delegation rows).
+        # Prefer the daemon running on nfs_host_node.
+        matching = [p for p in nfs_processes if p.get("hostname") == host_name]
+        nfs_process = (matching or nfs_processes)[0]
         container_id = nfs_process.get("container_id", "")
         hostname = nfs_process.get("hostname", "")
 
@@ -2675,13 +2706,40 @@ def get_ganesha_info_from_container(installer, nfs_service_name, nfs_host_node):
             try:
                 refreshed = json.loads(out)
                 if refreshed:
-                    container_id = refreshed[0].get("container_id", container_id)
-                    hostname = refreshed[0].get("hostname", hostname)
-                    log.info(f"Refreshed NFS container ID: {container_id}")
+                    refreshed_match = [
+                        p for p in refreshed if p.get("hostname") == host_name
+                    ]
+                    refreshed_proc = (refreshed_match or refreshed)[0]
+                    container_id = refreshed_proc.get("container_id", container_id)
+                    hostname = refreshed_proc.get("hostname", hostname)
+                    log.info(
+                        f"Refreshed NFS container ID: {container_id} on {hostname}"
+                    )
                     cmd = f"podman inspect {container_id} --format '{{{{.State.Pid}}}}'"
                     out, err = nfs_host_node.exec_command(
                         cmd=cmd, sudo=True, check_ec=False
                     )
+                    if "no such object" in (str(out) + str(err)).lower():
+                        # Still host-mismatched or mid-redeploy: fall back to
+                        # every daemon until one inspects cleanly on this host.
+                        for proc in refreshed:
+                            cid = proc.get("container_id", "")
+                            if not cid or cid == container_id:
+                                continue
+                            out, err = nfs_host_node.exec_command(
+                                cmd=f"podman inspect {cid}"
+                                " --format '{{.State.Pid}}'",
+                                sudo=True,
+                                check_ec=False,
+                            )
+                            if "no such object" not in (str(out) + str(err)).lower():
+                                container_id = cid
+                                hostname = proc.get("hostname", hostname)
+                                log.info(
+                                    "Fallback daemon found:"
+                                    f" {container_id} on {hostname}"
+                                )
+                                break
             except (ValueError, IndexError) as e:
                 # The refresh is best-effort: on a malformed/empty orch ps
                 # response we keep the original inspect result and fall
