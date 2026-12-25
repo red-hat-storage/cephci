@@ -1,0 +1,46 @@
+# Topology for a squid dashboard run.
+# Roles become orch labels via add_hosts apply-all-labels.
+# node1 is the installer; suites/squid/dashboard/ceph_dashboard.yaml passes mon-ip: node1.
+# MDS serves CephFS volume cephfs. NVMe-oF uses pool rbd and group gw_group1.
+globals:
+  - ceph-cluster:
+      name: ceph
+      node1:
+        role:
+          - _admin
+          - installer
+          - mon
+          - mgr
+          - osd
+          - nfs
+          - node-exporter
+          - alertmanager
+          - grafana
+          - prometheus
+          - crash
+        no-of-volumes: 2
+        disk-size: 15
+      node2:
+        role:
+          - osd
+          - mon
+          - mgr
+          - mds
+          - nfs
+          - rgw
+          - node-exporter
+          - crash
+        no-of-volumes: 3
+        disk-size: 15
+      node3:
+        role:
+          - mon
+          - osd
+          - mds
+          - nfs
+          - rgw
+          - nvmeof
+          - node-exporter
+          - crash
+        no-of-volumes: 2
+        disk-size: 15

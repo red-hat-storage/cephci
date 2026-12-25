@@ -1,0 +1,67 @@
+# Two IBM Ceph clusters for an MCM attach run.
+# suites/<release>/mcm/mcm-cluster.yaml bootstraps each cluster and writes
+# dashboard_endpoint-<name>.json. MCM imports IBM builds only.
+globals:
+  - ceph-cluster:
+      name: ceph1
+      node1:
+        role:
+          - _admin
+          - installer
+          - mon
+          - mgr
+          - osd
+          - prometheus
+          - node-exporter
+          - crash
+        no-of-volumes: 2
+        disk-size: 15
+      node2:
+        role:
+          - osd
+          - mon
+          - mgr
+          - node-exporter
+          - crash
+        no-of-volumes: 2
+        disk-size: 15
+      node3:
+        role:
+          - mon
+          - osd
+          - node-exporter
+          - crash
+        no-of-volumes: 2
+        disk-size: 15
+
+  - ceph-cluster:
+      name: ceph2
+      node1:
+        role:
+          - _admin
+          - installer
+          - mon
+          - mgr
+          - osd
+          - prometheus
+          - node-exporter
+          - crash
+        no-of-volumes: 2
+        disk-size: 15
+      node2:
+        role:
+          - osd
+          - mon
+          - mgr
+          - node-exporter
+          - crash
+        no-of-volumes: 2
+        disk-size: 15
+      node3:
+        role:
+          - mon
+          - osd
+          - node-exporter
+          - crash
+        no-of-volumes: 2
+        disk-size: 15
