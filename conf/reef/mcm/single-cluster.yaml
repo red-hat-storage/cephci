@@ -1,0 +1,38 @@
+# One Ceph cluster for an MCM attach run.
+# Roles become orch labels via add_hosts apply-all-labels.
+# node1 is the installer; suites/<release>/mcm/mcm-single-cluster.yaml
+# passes mon-ip: node1.
+globals:
+  - ceph-cluster:
+      name: ceph
+      node1:
+        role:
+          - _admin
+          - installer
+          - mon
+          - mgr
+          - osd
+          - node-exporter
+          - alertmanager
+          - grafana
+          - prometheus
+          - crash
+        no-of-volumes: 2
+        disk-size: 15
+      node2:
+        role:
+          - osd
+          - mon
+          - mgr
+          - node-exporter
+          - crash
+        no-of-volumes: 2
+        disk-size: 15
+      node3:
+        role:
+          - mon
+          - osd
+          - node-exporter
+          - crash
+        no-of-volumes: 2
+        disk-size: 15

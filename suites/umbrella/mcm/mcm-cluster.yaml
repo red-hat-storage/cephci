@@ -1,0 +1,111 @@
+# Deploy ceph1 and ceph2 for mcm_api_automation.
+#
+# Provisioning stays on run.py (--cloud, --global-conf, --inventory).
+# conf/<release>/mcm/two-cluster.yaml lists both clusters. This suite
+# bootstraps each one with the Dashboard left on, applies prometheus and
+# node-exporter, checks both are running, and writes
+# dashboard_endpoint-<cluster>.json. It does not start MCM and it does not
+# run pytest.
+#
+# Do not pass skip-monitoring-stack. cephadm's default bootstrap also starts
+# the monitoring stack. Prometheus stays on node1. Node-exporter is applied
+# to every node, which is what MCM attach reads.
+#
+# mon-ip node1 matches the standard 1admin cephadm topologies.
+---
+x-cephadm-steps: &cephadm-steps
+  - config:
+      command: bootstrap
+      service: cephadm
+      args:
+        mon-ip: node1
+        initial-dashboard-user: admin
+        initial-dashboard-password: admin@123
+        dashboard-password-noupdate: true
+  - config:
+      command: add_hosts
+      service: host
+      args:
+        attach_ip_address: true
+        labels: apply-all-labels
+  - config:
+      command: apply
+      service: osd
+      args:
+        all-available-devices: true
+  - config:
+      command: apply
+      service: prometheus
+      args:
+        placement:
+          nodes:
+            - node1
+          limit: 1
+          sep: ";"
+  - config:
+      command: apply
+      service: node-exporter
+      args:
+        placement:
+          nodes:
+            - "*"
+
+x-export-config: &export-config
+  username: admin
+  password: admin@123
+  health-wait-seconds: 600
+  per-cluster-file: true
+  use-installer-ip: true
+
+tests:
+
+  - test:
+      abort-on-fail: true
+      clusters:
+        ceph1:
+          config: {}
+        ceph2:
+          config: {}
+      desc: "Install prerequisites for Ceph cluster deployment."
+      module: install_prereq.py
+      name: "test suite setup"
+
+  - test:
+      abort-on-fail: true
+      clusters:
+        ceph1:
+          config:
+            steps: *cephadm-steps
+        ceph2:
+          config:
+            steps: *cephadm-steps
+      desc: "Bootstrap with Dashboard, prometheus, and node-exporter."
+      destroy-cluster: false
+      module: test_cephadm.py
+      name: "Deploy cluster using cephadm"
+
+  - test:
+      abort-on-fail: true
+      clusters:
+        ceph1:
+          config:
+            timeout-seconds: 600
+        ceph2:
+          config:
+            timeout-seconds: 600
+      desc: "Fail unless prometheus and node-exporter are running."
+      destroy-cluster: false
+      module: verify_monitoring_services.py
+      name: "Verify monitoring services"
+
+  - test:
+      abort-on-fail: true
+      clusters:
+        ceph1:
+          config: *export-config
+        ceph2:
+          config: *export-config
+      desc: "Write dashboard host, port, user, and password."
+      destroy-cluster: false
+      module: export_dashboard_endpoint.py
+      name: "Export dashboard endpoint"
