@@ -631,6 +631,7 @@ tests:
         Multi-client recall (read/read, write/write, write-then-read) and revoke
       polarion-id: CEPH-83632377
       abort-on-fail: false
+      comments: IBMCEPH-23681
       config:
         nfs_name: cephfs-nfs
         auto_create_nfs_cluster: true
@@ -645,6 +646,7 @@ tests:
       desc: READ/WRITE delegation recalled on SETATTR, REMOVE, RENAME, and cross-mode write conflicts.
       polarion-id: CEPH-83632377
       abort-on-fail: false
+      comments: IBMCEPH-23681
       config:
         nfs_name: cephfs-nfs
         auto_create_nfs_cluster: true
@@ -660,6 +662,7 @@ tests:
         setattr/truncate while NFSv4 delegations are held.
       polarion-id: CEPH-83632379
       abort-on-fail: false
+      comments: IBMCEPH-23681
       config:
         nfs_name: cephfs-nfs
         auto_create_nfs_cluster: true

@@ -674,7 +674,26 @@ def _mount_tls_export_expect_success(
     )
     if scenario:
         log.info("[%s] Mount command: %s", scenario, mount_cmd)
-    result = attempt_nfs_mount_expect_failure(client_node, mount_cmd)
+    attempts = 3
+    settle_wait = 10
+    result = None
+    for attempt in range(1, attempts + 1):
+        result = attempt_nfs_mount_expect_failure(client_node, mount_cmd)
+        if result["exit_code"] == 0:
+            break
+        log.warning(
+            "[%s] TLS mount attempt %s/%s failed (exit=%s): %s — retrying in %ss "
+            "(nfsd listener can reject mounts briefly while cephadm settles "
+            "after a redeploy)",
+            scenario or "tls",
+            attempt,
+            attempts,
+            result["exit_code"],
+            result["stderr"] or result["stdout"],
+            settle_wait,
+        )
+        if attempt < attempts:
+            sleep(settle_wait)
     if result["exit_code"] != 0:
         raise OperationFailedError(
             f"TLS mount failed unexpectedly: {result['stderr'] or result['stdout']}"
