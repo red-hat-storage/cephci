@@ -1163,6 +1163,7 @@ def create_kerberos_export(
         nfs_export=nfs_export,
         fs=fs,
         sectype=sectype,
+        squash="none",
     )
 
     # Poll for export to appear with timeout

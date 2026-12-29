@@ -1601,14 +1601,14 @@ def create_or_replace_export_with_delegation(
     if delegation is None:
         run_cephadm_shell(
             cmd_host,
-            "ceph nfs export create %s %s %s %s %s"
+            "ceph nfs export create %s %s %s %s %s --squash=none"
             % (fs_name, nfs_name, export_name, fs_name, export_path),
             use_cephadm=use_cephadm,
         )
         return
     run_cephadm_shell(
         cmd_host,
-        "ceph nfs export create %s %s %s %s %s --delegations %s"
+        "ceph nfs export create %s %s %s %s %s --squash=none --delegations %s"
         % (fs_name, nfs_name, export_name, fs_name, export_path, delegation),
         use_cephadm=use_cephadm,
     )
@@ -1645,7 +1645,7 @@ def run_negative_export_delegation_checks(
     for invalid in invalid_values:
         cases = (
             (
-                "ceph nfs export create %s %s %s %s %s --delegations %s"
+                "ceph nfs export create %s %s %s %s %s --squash=none --delegations %s"
                 % (fs_name, nfs_name, export_name, fs_name, export_path, invalid),
                 "export create with invalid delegations=%r" % invalid,
             ),

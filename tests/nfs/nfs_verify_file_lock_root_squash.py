@@ -156,6 +156,7 @@ def run(ceph_cluster, **kw):
             fs=fs_name,
             # start unsquashed so root can chmod 777 before the test
             # flips the export to rootsquash via the conf edit below
+            # (21.1.1-27+ default flip, tracker 75874: pin explicit none)
             squash="none",
         )
         # Mount the volume with rootsquash enable on client 1 and 2

@@ -619,6 +619,7 @@ def run(ceph_cluster, **kw):
                     nfs_name=nfs_name,
                     nfs_export=created_path,
                     fs=fs,
+                    squash="none",
                 )
                 # Track immediately so shared-suite leftovers are cleaned on failure.
                 extra_export_paths.append(created_path)

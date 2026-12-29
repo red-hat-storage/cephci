@@ -427,7 +427,11 @@ def mount_clients(
 ):
     """Create export and mount on each client. Return 0 ok, 1 on mount failure."""
     Ceph(clients[0]).nfs.export.create(
-        fs_name="cephfs", nfs_name=nfs_name, nfs_export=export, fs="cephfs"
+        fs_name="cephfs",
+        nfs_name=nfs_name,
+        nfs_export=export,
+        fs="cephfs",
+        squash="none",
     )
     NfsMultiActiveConfig.wait_until_export_visible(clients[0], nfs_name, export)
     for client in clients:
@@ -464,6 +468,7 @@ def ensure_deleg_export(ctx, nfs_version="4.2"):
             nfs_name=ctx.nfs_name,
             nfs_export=ctx.deleg_export,
             fs="cephfs",
+            squash="none",
         )
     except Exception as exc:
         log.warning("deleg export create: %s (may already exist)", exc)
@@ -573,6 +578,7 @@ def mount_spare_export(ctx, nfs_version="4.2"):
             nfs_name=ctx.nfs_name,
             nfs_export=ctx.spare_export,
             fs="cephfs",
+            squash="none",
         )
     except Exception as exc:
         log.warning("spare export create: %s (may already exist)", exc)

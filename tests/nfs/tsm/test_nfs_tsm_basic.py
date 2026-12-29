@@ -244,7 +244,11 @@ def run_io(client, nfs_name, export, mount, nfs_port, server, tag, nfs_version="
     """Export + mount + write/read. Returns 0 on success, 1 on failure."""
     try:
         Ceph(client).nfs.export.create(
-            fs_name="cephfs", nfs_name=nfs_name, nfs_export=export, fs="cephfs"
+            fs_name="cephfs",
+            nfs_name=nfs_name,
+            nfs_export=export,
+            fs="cephfs",
+            squash="none",
         )
         NfsMultiActiveConfig.wait_until_export_visible(client, nfs_name, export)
         client.create_dirs(dir_path=mount, sudo=True)

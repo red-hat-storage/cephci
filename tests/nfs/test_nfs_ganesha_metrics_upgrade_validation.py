@@ -54,6 +54,14 @@ METRICS_CURL_RETRIES = 6
 METRICS_CURL_RETRY_SECONDS = 5
 PORT_CHECK_RETRIES = METRICS_CURL_RETRIES
 PORT_CHECK_RETRY_SECONDS = METRICS_CURL_RETRY_SECONDS
+# Rendered-conf race: cephadm renders ganesha.conf from the mgr's in-memory
+# store_cache, which refreshes asynchronously after an external
+# `ceph config-key set` (ActivePyModules MKVData notify). A reconfig issued
+# right after the set can render the PRE-set template. Wait for the marker
+# in the live conf (re-issuing reconfig once) before validating.
+CONF_WAIT_TIMEOUT = 180
+CONF_WAIT_INTERVAL = 30
+CONF_WAIT_FIRST_INTERVAL = 30
 
 
 def _truthy(value) -> bool:
@@ -438,6 +446,82 @@ def _read_rendered_ganesha_conf(node, nfs_name: str, daemon: dict) -> tuple[str,
     )
 
 
+def _conf_has_enable_metrics(node, nfs_name: str, daemon: dict) -> bool:
+    """True when the live rendered ganesha.conf carries Enable_Metrics = true.
+
+    Gates on command OUTPUT, never exit code: ``podman exec`` exits non-zero
+    while the container restarts mid-redeploy and ``cat`` on a transient host
+    path can miss; both must poll again rather than fail the test. A conf that
+    is readable but lacks the marker makes ``_read_rendered_ganesha_conf``
+    raise via ``_validate_rendered_conf``; that is a poll-again condition here.
+    """
+    try:
+        _read_rendered_ganesha_conf(node, nfs_name, daemon)
+    except OperationFailedError:
+        return False
+    return True
+
+
+def _wait_for_enable_metrics(
+    installer_node,
+    daemon_nodes: list[tuple],
+    nfs_name: str,
+    timeout: int = CONF_WAIT_TIMEOUT,
+) -> None:
+    """Wait until every daemon host renders Enable_Metrics = true in ganesha.conf.
+
+    Closes the set->render cache race: when the marker is still missing after
+    the first poll interval, re-issue ``ceph orch reconfig nfs.<name>`` ONCE
+    (idempotent; by then the mgr store_cache has the MKVData notify for the
+    external set) and keep polling for the rest of the window. On timeout the
+    gate returns and the existing validation fails with its current error, so a
+    genuine product-side non-render keeps the standard signature.
+    """
+    deadline = time.time() + timeout
+    started = time.time()
+    reissued = False
+    while True:
+        missing = [
+            node.hostname
+            for node, daemon in daemon_nodes
+            if not _conf_has_enable_metrics(node, nfs_name, daemon)
+        ]
+        if not missing:
+            # ERROR level: CI runs --log-level ERROR; this marker proves the
+            # gate ran and passed, and per-test logs keep only ERROR+ lines.
+            log.error(
+                "ganesha.conf Enable_Metrics gate PASSED for nfs.%s on %s "
+                "daemon host(s) after %ss (reconfig re-issued: %s)",
+                nfs_name,
+                len(daemon_nodes),
+                int(time.time() - started),
+                reissued,
+            )
+            return
+        elapsed = int(time.time() - started)
+        if time.time() >= deadline:
+            log.error(
+                "ganesha.conf Enable_Metrics gate TIMED OUT after %ss on %s "
+                "(reconfig re-issued: %s); proceeding to validation",
+                elapsed,
+                ", ".join(missing),
+                reissued,
+            )
+            return
+        if not reissued and elapsed >= CONF_WAIT_FIRST_INTERVAL:
+            log.error(
+                "Enable_Metrics missing from rendered ganesha.conf on %s after "
+                "%ss; re-issuing orch reconfig nfs.%s once (set->render cache "
+                "race)",
+                ", ".join(missing),
+                CONF_WAIT_FIRST_INTERVAL,
+                nfs_name,
+            )
+            _run_cephadm_shell(installer_node, "orch reconfig nfs.%s" % nfs_name)
+            reissued = True
+        time.sleep(CONF_WAIT_INTERVAL)
+
+
 def _validate_enable_metrics_in_conf(node, nfs_name: str, daemon: dict) -> None:
     path, content = _read_rendered_ganesha_conf(node, nfs_name, daemon)
     log.info(
@@ -624,6 +708,7 @@ def run(ceph_cluster, **kw):
     verify_nfs_ganesha_service(node=installer, timeout=service_wait_timeout)
     daemons = _wait_for_nfs_daemons(installer, nfs_name, service_wait_timeout)
     daemon_nodes = _daemon_host_nodes(nfs_nodes, daemons)
+    _wait_for_enable_metrics(installer, daemon_nodes, nfs_name)
     _validate_nfs_daemon_metrics(daemon_nodes, nfs_name, monitoring_port)
     log.info(
         "NFS Ganesha metrics validation (%s) passed for nfs.%s on %s daemon "

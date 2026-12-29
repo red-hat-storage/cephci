@@ -116,12 +116,20 @@ def run(ceph_cluster, **kw):
             operation.start()
 
         # Lookup commands run with a 60s exec timeout (kwargs above); the
-        # join(timeout=300) below is the outer bound for the whole thread.
+        # join below is the outer bound for the whole thread. Size the bound
+        # to the workload: the three threads do num_files + num_dirs units of
+        # work, so a fixed 300s bound starves suites configured with
+        # num_files: 1000, num_dirs: 1000 (2000 lookups x ~1s each). 2s per
+        # unit of work is generous vs the measured per-command floor while
+        # the 300s floor keeps small configs unchanged.
+        join_timeout = max(300, 2 * (num_files + num_dirs))
         for idx, operation in enumerate(operations):
-            operation.join(timeout=300)
+            operation.join(timeout=join_timeout)
             if operation.is_alive():
                 op_names = ["create_copy_files", "create_copy_dirs", "perform_lookups"]
-                log.error(f"Thread {idx} ({op_names[idx]}) did not complete in 300s")
+                log.error(
+                    f"Thread {idx} ({op_names[idx]}) did not complete in {join_timeout}s"
+                )
                 raise OperationFailedError(f"Thread {idx} hung")
 
         log.info("Successfully completed the copy tests for files and dirs")
