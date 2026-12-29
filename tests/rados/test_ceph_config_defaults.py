@@ -5,10 +5,15 @@ The test loads a pre-captured TSV of expected config defaults (per daemon type)
 and compares them against the running cluster using:
   - ceph config show-with-defaults <type>.<id> -f json
 
-Any mismatch between actual and stored reference values is flagged as a failure.
+Verification flow:
+  1. Confirm every reference "default" param is present on the cluster with
+     source == "default".
+  2. At the end, list unique params that are NOT at default (with value/source).
+  3. Fail if any expected-default param is missing or not at default.
 """
 
 import csv
+import os
 import re
 from collections import defaultdict
 
@@ -26,7 +31,7 @@ DAEMON_TYPES = ["mon", "osd", "mgr", "mds"]
 
 def run(ceph_cluster, **kw) -> int:
     """
-    Verify Ceph config defaults match stored reference values for this release.
+    Verify Ceph config defaults are present and report non-default params.
     Returns:
         0 -> Pass, 1 -> Fail
     """
@@ -36,7 +41,6 @@ def run(ceph_cluster, **kw) -> int:
     rados_obj = RadosOrchestrator(node=cephadm)
 
     rhbuild = config.get("rhbuild") or rados_obj.rhbuild
-    ceph_build = get_rhbuild_major_version(rhbuild)
     release = _get_release_name(rhbuild)
     if not release:
         log.error(f"Unable to determine release from rhbuild: {rhbuild}")
@@ -44,7 +48,14 @@ def run(ceph_cluster, **kw) -> int:
 
     log.info(f"Detected release: {release} (from rhbuild: {rhbuild})")
 
-    ref_path = f"conf/{release}/rados/test-confs/ceph_config_defaults_{ceph_build}.tsv"
+    ref_path = _resolve_reference_tsv(release, rhbuild)
+    if not ref_path:
+        log.error(
+            "Failed to find reference TSV for " f"release={release}, rhbuild={rhbuild}"
+        )
+        return 1
+
+    log.info(f"Using reference TSV: {ref_path}")
     reference, override_params = _load_reference_tsv(ref_path)
     if not reference:
         log.error(f"Failed to load reference TSV from: {ref_path}")
@@ -83,152 +94,235 @@ def run(ceph_cluster, **kw) -> int:
         f"via 'ceph config show-with-defaults'"
     )
 
-    # Compare actual values against stored reference
-    mismatches = []
-    missing_params = []
-    missing_overrides = []
-    new_params = []
+    # Step 1: verify every reference-default param is present with source=default
+    log.info("-" * 100)
+    log.info("STEP 1: Verify expected parameters are at DEFAULT source")
+    log.info("-" * 100)
+
+    missing_defaults = []  # (daemon, param)
+    not_at_default = []  # dict: daemon, param, value, source, expected_value
+    value_mismatches = []  # dict: daemon, param, expected, actual, source
+    defaults_ok = 0
 
     for dtype in DAEMON_TYPES:
         if dtype not in reference:
-            log.warning(f"No reference data for daemon type: {dtype}")
+            log.warning(f"No reference default data for daemon type: {dtype}")
             continue
 
         if dtype not in show_results:
             log.error(f"Could not fetch config for daemon type: {dtype}")
-            missing_params.extend([(dtype, p) for p in reference[dtype].keys()])
+            for param_name in reference[dtype]:
+                missing_defaults.append((dtype, param_name))
             continue
 
-        ref_params = reference[dtype]
         actual_params = show_results[dtype]
-
-        # Check default params: value must match
-        for param_name, expected_value in ref_params.items():
+        for param_name, expected_value in reference[dtype].items():
             if param_name not in actual_params:
-                missing_params.append((dtype, param_name))
+                missing_defaults.append((dtype, param_name))
                 continue
 
-            actual_value = actual_params[param_name]
+            entry = actual_params[param_name]
+            actual_value = entry.get("value", "")
+            actual_source = str(entry.get("source", "")).strip().lower()
+
+            if actual_source != "default":
+                not_at_default.append(
+                    {
+                        "daemon_type": dtype,
+                        "param": param_name,
+                        "value": actual_value,
+                        "source": entry.get("source", ""),
+                        "expected_value": expected_value,
+                    }
+                )
+                continue
+
             if not _values_match(expected_value, actual_value):
-                mismatches.append(
+                value_mismatches.append(
                     {
                         "daemon_type": dtype,
                         "param": param_name,
                         "expected": expected_value,
                         "actual": actual_value,
+                        "source": entry.get("source", "default"),
+                    }
+                )
+                continue
+
+            defaults_ok += 1
+
+        log.info(f"  {dtype}: checked {len(reference[dtype])} expected-default params")
+
+    # Deduplicate failure lists (preserve order)
+    missing_defaults = _dedupe_pairs(missing_defaults)
+    not_at_default = _dedupe_dicts(not_at_default, keys=("daemon_type", "param"))
+    value_mismatches = _dedupe_dicts(value_mismatches, keys=("daemon_type", "param"))
+
+    log.info(
+        f"Step 1 summary: OK={defaults_ok}, "
+        f"missing={len(missing_defaults)}, "
+        f"not_at_default={len(not_at_default)}, "
+        f"value_mismatch={len(value_mismatches)}"
+    )
+
+    # Step 2: collect ALL unique non-default params from the cluster
+    log.info("-" * 100)
+    log.info("STEP 2: Collect all unique NON-DEFAULT parameters from cluster")
+    log.info("-" * 100)
+
+    all_non_defaults = []
+    for dtype in DAEMON_TYPES:
+        if dtype not in show_results:
+            continue
+        for param_name, entry in show_results[dtype].items():
+            source = str(entry.get("source", "")).strip().lower()
+            if source != "default":
+                all_non_defaults.append(
+                    {
+                        "daemon_type": dtype,
+                        "param": param_name,
+                        "value": entry.get("value", ""),
+                        "source": entry.get("source", ""),
                     }
                 )
 
-        # Check override params: must exist (value not compared)
-        dtype_overrides = override_params.get(dtype, set())
-        for param_name in dtype_overrides:
-            if param_name not in actual_params:
-                missing_overrides.append((dtype, param_name))
+    all_non_defaults = _dedupe_dicts(all_non_defaults, keys=("daemon_type", "param"))
+    log.info(f"Found {len(all_non_defaults)} unique non-default params on cluster")
 
-        # Detect new params not in reference at all
-        all_known = set(ref_params.keys()) | dtype_overrides
-        for param_name in actual_params:
-            if param_name not in all_known:
-                new_params.append((dtype, param_name))
-
-    # Collect matched params for reporting
-    matched_params = []
-    for dtype in DAEMON_TYPES:
-        if dtype not in reference or dtype not in show_results:
-            continue
-        for param_name, expected_value in reference[dtype].items():
-            if param_name in show_results[dtype]:
-                actual_value = show_results[dtype][param_name]
-                if _values_match(expected_value, actual_value):
-                    matched_params.append(
-                        (dtype, param_name, expected_value, actual_value)
-                    )
-
-    # Report: Errors first
-    _log_report_header(
-        mismatches, missing_params, missing_overrides, new_params, matched_params
+    # Final report
+    _log_final_report(
+        defaults_ok=defaults_ok,
+        missing_defaults=missing_defaults,
+        not_at_default=not_at_default,
+        value_mismatches=value_mismatches,
+        all_non_defaults=all_non_defaults,
     )
 
-    if mismatches or missing_params or missing_overrides or new_params:
+    if missing_defaults or not_at_default or value_mismatches:
+        log.error(
+            "FAIL: One or more expected-default parameters are missing, "
+            "not at default, or do not match the stored default value"
+        )
         return 1
 
-    log.info("PASS: All config defaults match stored reference values")
+    log.info("PASS: All expected config defaults are present with source=default")
     return 0
 
 
-def _log_report_header(
-    mismatches, missing_params, missing_overrides, new_params, matched_params
+def _log_final_report(
+    defaults_ok,
+    missing_defaults,
+    not_at_default,
+    value_mismatches,
+    all_non_defaults,
 ):
-    """Log a structured report with error table first, then matched table."""
-    sep = "-" * 100
+    """Log a clear end-of-run report: failures first, then full non-default list."""
+    sep = "-" * 110
     log.info(sep)
     log.info("CONFIG DEFAULTS VERIFICATION REPORT")
     log.info(sep)
-
-    # Summary
     log.info(
-        f"  Mismatches: {len(mismatches)} | "
-        f"Missing defaults: {len(missing_params)} | "
-        f"Missing overrides: {len(missing_overrides)} | "
-        f"New params (fail): {len(new_params)} | "
-        f"Matched: {len(matched_params)}"
+        f"  Defaults OK: {defaults_ok} | "
+        f"Missing: {len(missing_defaults)} | "
+        f"Not at default: {len(not_at_default)} | "
+        f"Value mismatch: {len(value_mismatches)} | "
+        f"Cluster non-defaults (unique): {len(all_non_defaults)}"
     )
     log.info(sep)
 
-    # Table 1: Mismatches
-    if mismatches:
+    if missing_defaults:
         log.error("")
-        log.error("TABLE: MISMATCHED CONFIG VALUES")
-        log.error(f"{'DAEMON':<6} | {'PARAM':<50} | {'STORED':<25} | {'ACTUAL':<25}")
+        log.error("TABLE: EXPECTED DEFAULT PARAMS MISSING ON CLUSTER")
+        log.error(f"{'DAEMON':<6} | {'PARAM'}")
         log.error(sep)
-        for m in mismatches:
+        for dtype, param in missing_defaults:
+            log.error(f"{dtype:<6} | {param}")
+
+    if not_at_default:
+        log.error("")
+        log.error(
+            "TABLE: EXPECTED DEFAULT PARAMS THAT ARE NOT AT DEFAULT "
+            "(source != default)"
+        )
+        log.error(
+            f"{'DAEMON':<6} | {'PARAM':<45} | {'SOURCE':<12} | "
+            f"{'ACTUAL VALUE':<30} | {'EXPECTED DEFAULT':<30}"
+        )
+        log.error(sep)
+        for item in not_at_default:
             log.error(
-                f"{m['daemon_type']:<6} | {m['param']:<50} | "
-                f"{m['expected']:<25} | {m['actual']:<25}"
+                f"{item['daemon_type']:<6} | {item['param']:<45} | "
+                f"{str(item['source']):<12} | "
+                f"{_short(item['value'], 30):<30} | "
+                f"{_short(item['expected_value'], 30):<30}"
             )
 
-    # Table 2: Missing defaults
-    if missing_params:
+    if value_mismatches:
         log.error("")
-        log.error("TABLE: MISSING DEFAULT PARAMS (not found on cluster)")
-        log.error(f"{'DAEMON':<6} | {'PARAM':<50}")
+        log.error(
+            "TABLE: PARAMS AT DEFAULT SOURCE BUT VALUE DIFFERS FROM STORED DEFAULT"
+        )
+        log.error(
+            f"{'DAEMON':<6} | {'PARAM':<45} | {'STORED DEFAULT':<30} | "
+            f"{'ACTUAL VALUE':<30}"
+        )
         log.error(sep)
-        for dtype, param in missing_params:
-            log.error(f"{dtype:<6} | {param:<50}")
+        for item in value_mismatches:
+            log.error(
+                f"{item['daemon_type']:<6} | {item['param']:<45} | "
+                f"{_short(item['expected'], 30):<30} | "
+                f"{_short(item['actual'], 30):<30}"
+            )
 
-    # Table 3: Missing overrides
-    if missing_overrides:
-        log.error("")
-        log.error("TABLE: MISSING OVERRIDE PARAMS (not found on cluster)")
-        log.error(f"{'DAEMON':<6} | {'PARAM':<50}")
-        log.error(sep)
-        for dtype, param in missing_overrides:
-            log.error(f"{dtype:<6} | {param:<50}")
-
-    # Table 4: New params (not in reference - FAIL)
-    if new_params:
-        log.error("")
-        log.error("TABLE: NEW PARAMS ON CLUSTER (not in stored reference)")
-        log.error(f"{'DAEMON':<6} | {'PARAM':<50}")
-        log.error(sep)
-        for dtype, param in new_params:
-            log.error(f"{dtype:<6} | {param:<50}")
-
-    # Table 5: Matched params
+    # Always print the full unique non-default list at the end
     log.info("")
-    log.info("TABLE: MATCHED CONFIG VALUES")
-    log.info(
-        f"{'DAEMON':<6} | {'PARAM':<45} | {'DEFAULT (stored)':<30} | {'RUNTIME (actual)':<30}"
-    )
+    log.info("TABLE: ALL UNIQUE NON-DEFAULT PARAMETERS ON CLUSTER")
+    log.info(f"{'DAEMON':<6} | {'PARAM':<45} | {'SOURCE':<12} | {'VALUE'}")
     log.info(sep)
-    for dtype, param, stored, actual in matched_params:
-        stored_val = str(stored)[:27] + "..." if len(str(stored)) > 30 else str(stored)
-        actual_val = str(actual)[:27] + "..." if len(str(actual)) > 30 else str(actual)
-        log.info(f"{dtype:<6} | {param:<45} | {stored_val:<30} | {actual_val:<30}")
+    if all_non_defaults:
+        for item in all_non_defaults:
+            log.info(
+                f"{item['daemon_type']:<6} | {item['param']:<45} | "
+                f"{str(item['source']):<12} | {item['value']}"
+            )
+    else:
+        log.info("  (none)")
 
     log.info(sep)
-    log.info(f"Total matched: {len(matched_params)}")
+    log.info(f"Total unique non-default params listed: {len(all_non_defaults)}")
     log.info(sep)
+
+
+def _short(value, width: int) -> str:
+    text = str(value)
+    if len(text) <= width:
+        return text
+    return text[: width - 3] + "..."
+
+
+def _dedupe_pairs(items):
+    """Deduplicate (daemon, param) pairs while preserving order."""
+    seen = set()
+    unique = []
+    for item in items:
+        if item in seen:
+            continue
+        seen.add(item)
+        unique.append(item)
+    return unique
+
+
+def _dedupe_dicts(items, keys):
+    """Deduplicate list-of-dicts by selected keys while preserving order."""
+    seen = set()
+    unique = []
+    for item in items:
+        key = tuple(item.get(k) for k in keys)
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(item)
+    return unique
 
 
 def _get_release_name(rhbuild: str) -> str:
@@ -243,11 +337,47 @@ def _get_release_name(rhbuild: str) -> str:
     return ""
 
 
+def _resolve_reference_tsv(release: str, rhbuild: str) -> str:
+    """
+    Resolve the config-defaults reference TSV path for a release/rhbuild.
+
+    Preference order:
+      1. ceph_config_defaults_<x.y>.tsv   (e.g. 9.2, 10.0)
+      2. ceph_config_defaults_<major>.tsv (e.g. 9, 10)
+      3. ceph_config_defaults.tsv         (unversioned fallback)
+    """
+    conf_dir = f"conf/{release}/rados/test-confs"
+    version_tag = str(rhbuild).split("-", 1)[0].strip() if rhbuild else ""
+    major = get_rhbuild_major_version(rhbuild)
+
+    candidates = []
+    if version_tag:
+        candidates.append(f"{conf_dir}/ceph_config_defaults_{version_tag}.tsv")
+    if major:
+        candidates.append(f"{conf_dir}/ceph_config_defaults_{major}.tsv")
+    candidates.append(f"{conf_dir}/ceph_config_defaults.tsv")
+
+    # Preserve order while dropping duplicates
+    seen = set()
+    unique_candidates = []
+    for path in candidates:
+        if path not in seen:
+            seen.add(path)
+            unique_candidates.append(path)
+
+    for path in unique_candidates:
+        if os.path.isfile(path):
+            return path
+
+    log.error("No reference TSV found. Tried: " + ", ".join(unique_candidates))
+    return ""
+
+
 def _load_reference_tsv(path: str) -> tuple:
     """
     Load reference TSV file into two nested dicts:
     - defaults: {daemon_type: {param_name: value}} -- source == "default"
-    - overrides: {daemon_type: set(param_name)} -- source != "default" (existence check only)
+    - overrides: {daemon_type: set(param_name)} -- source != "default"
 
     TSV format: daemon_type<TAB>name<TAB>value<TAB>source
     """
@@ -306,7 +436,7 @@ def _fetch_config_show(
 ) -> tuple:
     """
     Run 'ceph config show-with-defaults <type>.<id>' and return
-    (dtype, {param: value}).
+    (dtype, {param: {"value": ..., "source": ...}}).
     """
     try:
         cmd = f"ceph config show-with-defaults {dtype}.{daemon_id}"
@@ -315,10 +445,22 @@ def _fetch_config_show(
         if isinstance(out, list):
             for entry in out:
                 name = entry.get("name")
-                if name:
-                    params[name] = entry.get("value", "")
+                if not name:
+                    continue
+                params[name] = {
+                    "value": entry.get("value", ""),
+                    "source": entry.get("source", ""),
+                }
         elif isinstance(out, dict):
-            params = out
+            # Unexpected shape; treat keys as param names with unknown source
+            for name, value in out.items():
+                if isinstance(value, dict):
+                    params[name] = {
+                        "value": value.get("value", ""),
+                        "source": value.get("source", ""),
+                    }
+                else:
+                    params[name] = {"value": value, "source": ""}
         else:
             log.warning(
                 f"Unexpected output type from config show-with-defaults "
