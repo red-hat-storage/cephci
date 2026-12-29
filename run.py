@@ -32,7 +32,7 @@ from ceph.utils import (
     create_onecloud_ceph_nodes,
 )
 from cephci.cluster_info import collect_ceph_coredumps, get_ceph_var_logs
-from cephci.utils.build_info import CephTestManifest
+from cephci.utils.build_info import CephTestManifest, SourceImageManifest
 from cli.performance.memory_and_cpu_utils import (
     start_logging_processes,
     stop_logging_process,
@@ -46,13 +46,16 @@ from utility.log import Log
 from utility.polarion import post_to_polarion
 from utility.retry import retry
 from utility.utils import (  # ReportPortal,
+    apply_image_name,
     check_build_overrides,
+    check_source_image_options,
     compose_container_image,
     create_run_dir,
     create_unique_test_name,
     email_results,
     generate_unique_id,
     magna_url,
+    persist_cluster_inventories,
     raise_open_file_limit,
     resolve_use_ipv6,
     setup_cluster_access,
@@ -65,7 +68,7 @@ doc = """
 A simple test suite wrapper that executes tests based on yaml test configuration
 
  Usage:
-  run.py (--rhbuild BUILD | --release ceph_release)
+  run.py (--source-image <image> | --rhbuild BUILD | --release ceph_release)
         (--platform <name>)
         (--suite <FILE>)...
         (--global-conf FILE | --cluster-conf FILE)
@@ -158,6 +161,8 @@ Options:
   --instances-name <name>           Name that will be used for instances creation
   --osp-image <image>               Image for osp instances, default value is taken from
                                     conf file
+  --source-image <image>            VM/disk image for ocpvirt: https .qcow2/.iso URL
+                                    or datasource://<namespace>/<name>
   --filestore                       To specify filestore as osd object store
   --use-ec-pool <k,m>               To use ec pools instead of replicated pools
   --hotfix-repo <repo>              To run sanity on hotfix build
@@ -663,8 +668,9 @@ def run(args):
     urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
     # Mandatory arguments
-    rhbuild = args.get("--release") or args["--rhbuild"]
+    rhbuild = args.get("--release") or args.get("--rhbuild")
     suite_files = args["--suite"]
+    source_image = args.get("--source-image")
 
     glb_file = args.get("--global-conf")
     if args.get("--cluster-conf"):
@@ -746,6 +752,9 @@ def run(args):
 
         return 0
 
+    if source_image:
+        check_source_image_options(source_image, cloud_type, args, sys.argv[1:])
+
     if glb_file is None and not reuse:
         raise Exception("Unable to gather information about cluster layout.")
 
@@ -769,16 +778,14 @@ def run(args):
         raise Exception("Require system configuration information to provision.")
 
     # Required arguments to determine the test build details
-    product: str = args.get("--product") or "redhat"
-    release: str = args.get("--release") or rhbuild
     platform: str = args["--platform"]
     build: str = args.get("--build")
+    product: str = args.get("--product") or "redhat"
+    release: str = args.get("--release") or rhbuild
+    ctm = None
 
     # Upstream
     upstream_build = args.get("--upstream-build")
-    if upstream_build:
-        product = "community"
-        release = upstream_build
 
     # FixMe: We should be using product for differentiation.
     ibm_build = False
@@ -798,45 +805,64 @@ def run(args):
             item.split("=")[0]: item.split("=")[1] for item in custom_config
         }
 
-    if "ibm-build" in custom_config_dict.keys():
-        ibm_build = bool(custom_config_dict["ibm-build"])
-        if ibm_build:
-            if upstream_build:
-                msg = "The following are not compatible --upstream-build and"
-                msg += " --custom-config ibm-build=True. Please rectify."
-                raise RuntimeError(msg)
+    if source_image:
+        if "crimson" in custom_config_dict:
+            raise RuntimeError(
+                "--source-image is mutually exclusive with --custom-config crimson=..."
+            )
 
-            product = "ibm"
+        product = "ibm"
+        ibm_build = True
+        release = "source-image"
+        rhbuild = None
+        build = None
+        ctm = SourceImageManifest(product, platform, release)
+        # Leave base_url / docker_* as None; skip CephTestManifest and
+        # check_build_overrides on this path.
+    else:
+        if upstream_build:
+            product = "community"
+            release = upstream_build
 
-    if "crimson" in custom_config_dict.keys():
-        crimson = bool(custom_config_dict["crimson"])
+        if "ibm-build" in custom_config_dict.keys():
+            ibm_build = bool(custom_config_dict["ibm-build"])
+            if ibm_build:
+                if upstream_build:
+                    msg = "The following are not compatible --upstream-build and"
+                    msg += " --custom-config ibm-build=True. Please rectify."
+                    raise RuntimeError(msg)
 
-    # Setting to released by default is not right as there is case wherein it
-    # would be unavailable. Hence switching accordingly to released or nightly.
-    if build == "released":
-        try:
-            tmp_ctm = CephTestManifest(product, release, "released", platform)
-            _ = tmp_ctm.build_info
-        except RuntimeError:
-            log.debug("Switching to nightly as released section is unavailable.")
-            build = "nightly"
+                product = "ibm"
 
-    # Now handle the manifest. At this point we are allowing failures
-    ctm: CephTestManifest = CephTestManifest(
-        product, release, build, platform, crimson=crimson
-    )
+        if "crimson" in custom_config_dict.keys():
+            crimson = bool(custom_config_dict["crimson"])
 
-    base_url = args.get("--rhs-ceph-repo")
-    docker_registry = args.get("--docker-registry")
-    docker_image = args.get("--docker-image")
-    docker_tag = args.get("--docker-tag")
+        # Setting to released by default is not right as there is case wherein it
+        # would be unavailable. Hence switching accordingly to released or nightly.
+        if build == "released":
+            try:
+                tmp_ctm = CephTestManifest(product, release, "released", platform)
+                _ = tmp_ctm.build_info
+            except RuntimeError:
+                log.debug("Switching to nightly as released section is unavailable.")
+                build = "nightly"
 
-    if not check_build_overrides(base_url, docker_registry, docker_image, docker_tag):
-        # In case the overrides are not valid, we are switching them to other inputs.
-        base_url = ctm.repository
-        docker_registry = ctm.ceph_image_dtr
-        docker_image = ctm.ceph_image_path
-        docker_tag = ctm.ceph_image_tag
+        # Now handle the manifest. At this point we are allowing failures
+        ctm = CephTestManifest(product, release, build, platform, crimson=crimson)
+
+        base_url = args.get("--rhs-ceph-repo")
+        docker_registry = args.get("--docker-registry")
+        docker_image = args.get("--docker-image")
+        docker_tag = args.get("--docker-tag")
+
+        if not check_build_overrides(
+            base_url, docker_registry, docker_image, docker_tag
+        ):
+            # In case the overrides are not valid, we are switching them to other inputs.
+            base_url = ctm.repository
+            docker_registry = ctm.ceph_image_dtr
+            docker_image = ctm.ceph_image_path
+            docker_tag = ctm.ceph_image_tag
 
     store = args.get("--store") or False
 
@@ -887,13 +913,16 @@ def run(args):
 
     cli_arguments = f"{sys.executable} {' '.join(sys.argv)}"
     log.info(f"The CLI for the current run :\n{cli_arguments}\n")
-    log.info(f"RPM Compose source - {base_url}")
-    log.info(
-        "Red Hat Ceph Image used - %s",
-        compose_container_image(docker_registry, docker_image, docker_tag),
-    )
-
-    ceph_version = [ctm.ceph_version]
+    if source_image:
+        log.info(f"Source image - {source_image}")
+        ceph_version = []
+    else:
+        log.info(f"RPM Compose source - {base_url}")
+        log.info(
+            "Red Hat Ceph Image used - %s",
+            compose_container_image(docker_registry, docker_image, docker_tag),
+        )
+        ceph_version = [ctm.ceph_version]
     distro = []
     clients = []
 
@@ -902,7 +931,9 @@ def run(args):
     if inventory_file:
         inventory = load_file(inventory_file)
 
-        if osp_image and inventory.get("instance", {}).get("create"):
+        if source_image:
+            apply_image_name(inventory, source_image)
+        elif osp_image and inventory.get("instance", {}).get("create"):
             inventory.get("instance").get("create").update({"image-name": osp_image})
 
         inv_create = inventory.get("instance", {}).get("create", {})
@@ -966,29 +997,20 @@ def run(args):
         if inventory:
             configure_ssh_user(inventory, ssh_pub_key_content)
 
-        for cluster in conf.get("globals") or []:
-            cluster_inventory_path = (cluster.get("ceph-cluster") or {}).get(
-                "inventory"
-            )
-            if not cluster_inventory_path:
-                continue
+    # configure_ssh_user stays in run.py, so it is handed over as a mutator
+    # rather than imported by utility.utils (which run.py already imports).
+    inventory_mutators = []
+    if ssh_pub_key_content:
+        inventory_mutators.append(
+            lambda inv: configure_ssh_user(inv, ssh_pub_key_content)
+        )
 
-            cluster_inventory_path = os.path.abspath(cluster_inventory_path)
-            with open(cluster_inventory_path, "r") as inv_fh:
-                cluster_inventory = yaml.safe_load(inv_fh) or {}
-
-            configure_ssh_user(cluster_inventory, ssh_pub_key_content)
-
-            # Node creation reads the cluster inventory from disk, hence the
-            # updated content is persisted and the reference updated.
-            updated_path = os.path.join(
-                run_dir, f"inventory-{os.path.basename(cluster_inventory_path)}"
-            )
-            with open(updated_path, "w") as updated_fh:
-                yaml.safe_dump(cluster_inventory, updated_fh, sort_keys=False)
-
-            cluster["ceph-cluster"]["inventory"] = updated_path
-            log.info("Updated cluster inventory: %s", updated_path)
+    persist_cluster_inventories(
+        conf,
+        run_dir,
+        mutators=inventory_mutators,
+        source_image=source_image,
+    )
 
     for cluster in conf.get("globals"):
         if cluster.get("ceph-cluster").get("inventory"):
@@ -1003,7 +1025,7 @@ def run(args):
                 distro.append(str(image_name).replace(".iso", ""))
 
         # Find the Ceph version
-        if build not in ["released", "cvp", "upstream", None]:
+        if not source_image and build not in ["released", "cvp", "upstream", None]:
             # By default, we assume the base url is taken from CI_MESSAGE
             ver_url = f"{base_url}/compose/Tools/x86_64/os/Packages/"
 
@@ -1019,7 +1041,7 @@ def run(args):
                 ceph_version.append(search_results.group(1))
 
     distro = ", ".join(list(set(distro)))
-    if build == "upstream":
+    if not source_image and build == "upstream":
         ceph_version.append(upstream_build)
 
     ceph_version = ", ".join(list(set(ceph_version)))
@@ -1046,7 +1068,7 @@ def run(args):
             polarion_default_url, details["polarion-id"]
         )
         details["testrail-id"] = var.get("testrail-id")
-        details["rhbuild"] = rhbuild
+        details["rhbuild"] = platform if source_image else rhbuild
         details["cloud-type"] = cloud_type
         details["ceph-version"] = ceph_version
         details["platform"] = platform
@@ -1155,7 +1177,11 @@ def run(args):
     tests = suite.get("tests")
     tcs = []
     jenkins_rc = 0
-    _rhcs_version = ctm.release
+    # "source-image" is not a version string; feeding it to the cluster's
+    # rhcs_version makes the setter's LooseVersion comparison raise a
+    # TypeError for every mgr/nfs object. Leave it unset so the cluster falls
+    # back to DEFAULT_RHCS_VERSION.
+    _rhcs_version = None if source_image else ctm.release
 
     # use ceph_test_data to pass around dynamic data between tests
     ceph_test_data = dict()
@@ -1222,7 +1248,18 @@ def run(args):
             if not config.get("base_url"):
                 config["base_url"] = base_url
 
-            config["rhbuild"] = f"{rhbuild}-{platform}"
+            if source_image:
+                config["rhbuild"] = platform
+                config["source_image"] = source_image
+                config["ibm_build"] = True
+                config["container_image"] = None
+            else:
+                config["rhbuild"] = f"{rhbuild}-{platform}"
+                config["container_image"] = compose_container_image(
+                    docker_registry,
+                    docker_image,
+                    docker_tag,
+                )
             config["cloud-type"] = cloud_type
 
             if skip_setup is True:
@@ -1245,14 +1282,10 @@ def run(args):
             config["skip_enabling_rhel_rpms"] = skip_enabling_rhel_rpms
             config["docker-insecure-registry"] = docker_insecure_registry
             config["skip_version_compare"] = skip_version_compare
-            config["container_image"] = compose_container_image(
-                docker_registry,
-                docker_image,
-                docker_tag,
-            )
 
             if custom_config_dict:
-                config["ibm_build"] = ibm_build
+                if not source_image:
+                    config["ibm_build"] = ibm_build
 
                 if "enable-fips-mode" in custom_config_dict:
                     config["enable_fips_mode"] = custom_config_dict["enable-fips-mode"]
@@ -1490,7 +1523,7 @@ def run(args):
 
     test_run_metadata = {
         "jenkin-url": jenkin_job_url,
-        "build": rhbuild,
+        "build": platform if source_image else rhbuild,
         "ceph-version": ceph_version,
         "base_url": base_url,
         "suite-name": suite_name,
@@ -1506,6 +1539,8 @@ def run(args):
         "instance-name": instances_name,
         "invoked-by": trigger_user,
     }
+    if source_image:
+        test_run_metadata["source-image"] = source_image
 
     if xunit_results:
         create_xunit_results(suite_name, tcs, test_run_metadata)

@@ -12,6 +12,7 @@ from copy import deepcopy
 from ipaddress import ip_address
 from string import ascii_uppercase, digits
 from typing import Any, Dict, Optional, Tuple
+from urllib.parse import urlparse
 
 import requests
 import yaml
@@ -3515,3 +3516,203 @@ def write_file_to_node(file_obj, file_name, node):
     dest_file_obj = node.remote_file(sudo=True, file_name=file_name, file_mode="w")
     dest_file_obj.write(file_obj)
     dest_file_obj.flush()
+
+
+# --- --source-image support ------------------------------------------------
+
+_DNS1123_LABEL = re.compile(r"^[a-z0-9]([-a-z0-9]*[a-z0-9])?$")
+
+SOURCE_IMAGE_CONFLICT_FLAGS = (
+    "--rhs-ceph-repo",
+    "--docker-registry",
+    "--docker-image",
+    "--docker-tag",
+    "--upstream-build",
+    "--product",
+)
+
+
+def validate_source_image(image: str) -> None:
+    """Reject values that are not an https .qcow2/.iso URL or datasource://ns/name."""
+    if not image or not isinstance(image, str):
+        raise RuntimeError("--source-image value must be a non-empty string")
+
+    if image.startswith("https://"):
+        parsed = urlparse(image)
+        if parsed.username or parsed.password:
+            raise RuntimeError(
+                "--source-image https URL must not include a username or password"
+            )
+        if not parsed.netloc:
+            raise RuntimeError(f"--source-image https URL missing host: {image}")
+        path = (parsed.path or "").lower()
+        if not path.endswith((".qcow2", ".iso")):
+            raise RuntimeError(
+                f"--source-image https URL must end with .qcow2 or .iso: {image}"
+            )
+        return
+
+    if image.startswith("http://"):
+        raise RuntimeError(
+            f"--source-image requires https:// (plain http:// is not allowed): {image}"
+        )
+
+    if image.startswith("datasource://"):
+        rest = image[len("datasource://") :]
+        parts = rest.split("/")
+        if len(parts) != 2 or not parts[0] or not parts[1]:
+            raise RuntimeError(
+                f"--source-image datasource must be datasource://<namespace>/<name>: {image}"
+            )
+        for label, part in (("namespace", parts[0]), ("name", parts[1])):
+            if len(part) > 63 or not _DNS1123_LABEL.match(part):
+                raise RuntimeError(
+                    f"--source-image datasource {label} is not a valid DNS-1123 label: {part!r}"
+                )
+        return
+
+    raise RuntimeError(
+        f"--source-image must be an https:// .qcow2/.iso URL or datasource://<namespace>/<name>: {image}"
+    )
+
+
+def check_source_image_options(
+    source_image: str, cloud_type: str, args: dict, argv: list
+) -> None:
+    """Reject --source-image combined with the build-selection options.
+
+    Args:
+        source_image: the --source-image value.
+        cloud_type: the resolved --cloud value.
+        args: the parsed docopt arguments.
+        argv: the raw CLI arguments, excluding the program name.
+
+    Raises:
+        RuntimeError: if the cloud is unsupported, a conflicting option is
+            given, or the image value is malformed.
+    """
+    if cloud_type != "ocpvirt":
+        raise RuntimeError("--source-image requires --cloud ocpvirt")
+
+    conflicts = [flag for flag in SOURCE_IMAGE_CONFLICT_FLAGS if args.get(flag)]
+
+    # --build carries a docopt default, so only an explicit CLI value conflicts.
+    if any(arg == "--build" or arg.startswith("--build=") for arg in argv):
+        conflicts.append("--build")
+
+    if conflicts:
+        raise RuntimeError(
+            f"--source-image is mutually exclusive with {', '.join(conflicts)}"
+        )
+
+    validate_source_image(source_image)
+
+
+def apply_image_name(inventory: dict, image: str) -> None:
+    """Set instance.create.image-name and override any node-level image-name."""
+    # An empty inventory still has to receive the image; only a missing one
+    # is skipped.
+    if inventory is None:
+        return
+    create = inventory.setdefault("instance", {}).setdefault("create", {})
+    create["image-name"] = image
+    _override_node_images(inventory, image)
+
+
+def override_cluster_image(ceph_cluster: dict, image: str) -> None:
+    """Override the ceph-cluster level image-name along with the nodeN ones.
+
+    create_ocpvirt_ceph_nodes resolves the image as
+    ``ceph_cluster["image-name"] or inv_create["image-name"]``, so a cluster
+    level key takes precedence over the rewritten inventory and would silently
+    win over --source-image. It is only replaced when already present; when
+    absent the inventory value applies, and that is set by apply_image_name.
+    """
+    if not ceph_cluster:
+        return
+
+    if "image-name" in ceph_cluster:
+        current = ceph_cluster["image-name"]
+        if isinstance(current, dict):
+            current["ocpvirt"] = image
+        else:
+            ceph_cluster["image-name"] = image
+        log.info("Applied --source-image to ceph-cluster image-name")
+
+    _override_node_images(ceph_cluster, image)
+
+
+def _override_node_images(mapping: dict, image: str) -> None:
+    """Replace nodeN image-name so it cannot override --source-image."""
+    if not mapping:
+        return
+    for key, node in mapping.items():
+        if not (
+            isinstance(key, str)
+            and key.startswith("node")
+            and key[4:].isdigit()
+            and isinstance(node, dict)
+            and "image-name" in node
+        ):
+            continue
+        current = node["image-name"]
+        if isinstance(current, dict):
+            current["ocpvirt"] = image
+        else:
+            node["image-name"] = image
+        log.info("Applied --source-image to %s image-name", key)
+
+
+def persist_cluster_inventories(
+    conf: dict,
+    run_dir: str,
+    mutators: list = None,
+    source_image: str = None,
+) -> None:
+    """Persist inventory mutations and repoint the conf at the rewritten copies.
+
+    Node creation reloads the cluster inventory from disk, so --source-image
+    and --ssh-pub-key cannot mutate it in memory. Every mutation is applied in
+    a single pass; rewriting in two passes would read back the first copy and
+    nest it.
+
+    Args:
+        conf: the parsed global conf.
+        run_dir: directory the rewritten inventories are written to.
+        mutators: callables taking the loaded inventory dict, applied in order.
+        source_image: the --source-image value, when given.
+    """
+    mutators = list(mutators or [])
+    if source_image:
+        mutators.insert(0, lambda inv: apply_image_name(inv, source_image))
+
+    if not mutators:
+        return
+
+    for idx, cluster in enumerate(conf.get("globals") or []):
+        ceph_cluster = cluster.get("ceph-cluster") or {}
+
+        if source_image:
+            override_cluster_image(ceph_cluster, source_image)
+
+        cluster_inventory_path = ceph_cluster.get("inventory")
+        if not cluster_inventory_path:
+            continue
+
+        cluster_inventory_path = os.path.abspath(cluster_inventory_path)
+        with open(cluster_inventory_path, "r") as inv_fh:
+            cluster_inventory = yaml.safe_load(inv_fh) or {}
+
+        for mutate in mutators:
+            mutate(cluster_inventory)
+
+        # Keyed on the cluster index: two clusters whose inventory paths share
+        # a basename would otherwise clobber each other's copy.
+        updated_path = os.path.join(
+            run_dir, f"inventory-{idx}-{os.path.basename(cluster_inventory_path)}"
+        )
+        with open(updated_path, "w") as updated_fh:
+            yaml.safe_dump(cluster_inventory, updated_fh, sort_keys=False)
+
+        cluster["ceph-cluster"]["inventory"] = updated_path
+        log.info("Updated cluster inventory: %s", updated_path)
