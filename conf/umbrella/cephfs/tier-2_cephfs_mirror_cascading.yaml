@@ -1,0 +1,116 @@
+# Topology 2 — Cascading 3-site CephFS mirroring (A → B → C)
+# Site A (ceph1): origin — cephfs-mirror + client
+# Site B (ceph2): dual-role intermediate — cephfs-mirror + client
+# Site C (ceph3): sink — client only
+globals:
+  - ceph-cluster:
+      name: ceph1
+      node1:
+        role:
+          - _admin
+          - mon
+          - mgr
+          - installer
+          - mds
+      node2:
+        role:
+          - mon
+          - mgr
+          - mds
+      node3:
+        role:
+          - mon
+          - osd
+          - mds
+        no-of-volumes: 4
+        disk-size: 15
+      node4:
+        role:
+          - osd
+          - mds
+        no-of-volumes: 4
+        disk-size: 15
+      node5:
+        role:
+          - osd
+          - mds
+        no-of-volumes: 4
+        disk-size: 15
+      node6:
+        role:
+          - cephfs-mirror
+      node7:
+        role: client
+  - ceph-cluster:
+      name: ceph2
+      node1:
+        role:
+          - _admin
+          - mon
+          - mgr
+          - installer
+          - mds
+      node2:
+        role:
+          - mon
+          - mgr
+          - mds
+      node3:
+        role:
+          - mon
+          - osd
+          - mds
+        no-of-volumes: 4
+        disk-size: 15
+      node4:
+        role:
+          - osd
+          - mds
+        no-of-volumes: 4
+        disk-size: 15
+      node5:
+        role:
+          - osd
+          - mds
+        no-of-volumes: 4
+        disk-size: 15
+      node6:
+        role:
+          - cephfs-mirror
+      node7:
+        role: client
+  - ceph-cluster:
+      name: ceph3
+      node1:
+        role:
+          - _admin
+          - mon
+          - mgr
+          - installer
+          - mds
+      node2:
+        role:
+          - mon
+          - mgr
+          - mds
+      node3:
+        role:
+          - mon
+          - osd
+          - mds
+        no-of-volumes: 4
+        disk-size: 15
+      node4:
+        role:
+          - osd
+          - mds
+        no-of-volumes: 4
+        disk-size: 15
+      node5:
+        role:
+          - osd
+          - mds
+        no-of-volumes: 4
+        disk-size: 15
+      node6:
+        role: client
