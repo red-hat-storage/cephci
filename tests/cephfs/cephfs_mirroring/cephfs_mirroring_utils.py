@@ -3173,10 +3173,17 @@ def wait_for_idle(
     timeout=300,
     interval=15,
     expected_snap_name=None,
+    fsid=None,
+    filesystem_id=None,
+    asok_files=None,
+    peer_uuid=None,
 ):
     """Poll asok peer status until path reaches idle state or timeout.
 
     Single canonical implementation shared across all 9.2 test modules.
+
+    Pass *fsid* / *filesystem_id* / *asok_files* / *peer_uuid* when polling in a
+    loop so each iteration skips expensive daemon-status rediscovery.
 
     Args:
         fs_mirroring_utils: CephfsMirroringUtils instance.
@@ -3188,6 +3195,7 @@ def wait_for_idle(
         interval (int): Poll interval in seconds (default 15).
         expected_snap_name (str, optional): If provided, requires idle state
             AND last_synced_snap name matching this snapshot.
+        fsid, filesystem_id, asok_files, peer_uuid: optional pre-fetched values.
 
     Returns:
         dict: Path status at idle state.
@@ -3200,7 +3208,13 @@ def wait_for_idle(
     while elapsed < timeout:
         try:
             peer_status = fs_mirroring_utils.get_fs_mirror_peer_status_using_asok(
-                cephfs_mirror_node, source_client, fs_name
+                cephfs_mirror_node,
+                source_client,
+                fs_name,
+                fsid=fsid,
+                filesystem_id=filesystem_id,
+                asok_files=asok_files,
+                peer_uuid=peer_uuid,
             )
             path_status = peer_status.get(path_key, {})
             state = path_status.get("state", "unknown")
@@ -3531,3 +3545,65 @@ def checkpoint_rm(client, fs_name, path, snap_name, check_ec=True):
         f"checkpoint remove ({snap_name}): stdout='{out.strip()}', stderr='{err.strip()}'"
     )
     return out.strip() if check_ec else (out.strip(), err.strip())
+
+
+def get_cephfs_mirror_client_id(client):
+    """Return ``client.<cephfs-mirror daemon_name>`` from ``ceph orch ps``.
+
+    Example::
+
+        client.cephfs-mirror.ceph1-host-node6.pdcvef
+    """
+    out, _ = client.exec_command(
+        sudo=True,
+        cmd="ceph orch ps --daemon_type=cephfs-mirror --format json",
+    )
+    data = json.loads(out or "[]")
+    if not data:
+        raise CommandFailed("No cephfs-mirror daemon in orch ps")
+    daemon_name = data[0].get("daemon_name")
+    if not daemon_name:
+        raise CommandFailed("orch ps missing daemon_name: %s" % data[0])
+    entity = "client.%s" % daemon_name
+    log.info("Resolved cephfs-mirror client id: %s", entity)
+    return entity
+
+
+def restart_cephfs_mirror_daemon(
+    client, cephfs_mirror_nodes=None, ceph_cluster=None, wait_secs=30
+):
+    """Restart cephfs-mirror via orch and wait until the daemon is running."""
+    log.info("Restarting cephfs-mirror daemon")
+    client.exec_command(sudo=True, cmd="ceph orch restart cephfs-mirror")
+    if cephfs_mirror_nodes:
+        CephfsMirroringUtils.wait_for_daemon_running(
+            client, cephfs_mirror_nodes, ceph_cluster=ceph_cluster
+        )
+    else:
+        time.sleep(wait_secs)
+
+
+def set_checkpoint_keep_count(
+    client,
+    keep_count,
+    cephfs_mirror_nodes=None,
+    ceph_cluster=None,
+):
+    """Set ``cephfs_mirror_checkpoint_keep_count`` and restart the mirror daemon."""
+    entity = get_cephfs_mirror_client_id(client)
+    cmd = "ceph config set %s cephfs_mirror_checkpoint_keep_count %s" % (
+        entity,
+        keep_count,
+    )
+    log.info("Setting checkpoint keep_count=%s via: %s", keep_count, cmd)
+    client.exec_command(sudo=True, cmd=cmd)
+    restart_cephfs_mirror_daemon(client, cephfs_mirror_nodes, ceph_cluster)
+
+
+def reset_checkpoint_keep_count(client, cephfs_mirror_nodes=None, ceph_cluster=None):
+    """Remove ``cephfs_mirror_checkpoint_keep_count`` (back to default) and restart."""
+    entity = get_cephfs_mirror_client_id(client)
+    cmd = "ceph config rm %s cephfs_mirror_checkpoint_keep_count" % entity
+    log.info("Resetting checkpoint keep_count to default via: %s", cmd)
+    client.exec_command(sudo=True, cmd=cmd, check_ec=False)
+    restart_cephfs_mirror_daemon(client, cephfs_mirror_nodes, ceph_cluster)
