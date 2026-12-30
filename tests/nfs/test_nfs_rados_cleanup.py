@@ -8,8 +8,9 @@ Scenarios (suite ``config.scenario``):
   * cross_cluster_isolation — Reg: remove A; A empty; B durable objects intact
 
 Clusters are created via orch YAML apply on all NFS-role hosts with
-hardcoded ports (never default 2049). Removed-cluster namespaces must be
-fully empty (incl. grace/rec-*). Live peer asserts durable objects only.
+hardcoded ports (never default 2049 / gRPC 50051). Removed-cluster
+namespaces must be fully empty (incl. grace/rec-*). Live peer asserts
+durable objects only.
 """
 
 import json
@@ -94,7 +95,13 @@ def _cluster_cfg(config, key):
     block = config.get(f"cluster_{key}") or config.get(key) or {}
     if not isinstance(block, dict):
         raise ConfigError(f"config.cluster_{key} must be a mapping")
-    for field in ("service_id", "port", "monitoring_port", "cluster_qos_port"):
+    for field in (
+        "service_id",
+        "port",
+        "monitoring_port",
+        "cluster_qos_port",
+        "grpc_port",
+    ):
         if block.get(field) in (None, ""):
             raise ConfigError(f"config.cluster_{key}.{field} is required")
     service_id = str(block["service_id"])
@@ -107,10 +114,12 @@ def _cluster_cfg(config, key):
         "port": int(block["port"]),
         "monitoring_port": int(block["monitoring_port"]),
         "cluster_qos_port": int(block["cluster_qos_port"]),
+        # IBMCEPH-21532: default 50051 collides when two NFS services share hosts.
+        "grpc_port": int(block["grpc_port"]),
     }
 
 
-def _nfs_spec(service_id, hosts, port, monitoring_port, cluster_qos_port):
+def _nfs_spec(service_id, hosts, port, monitoring_port, cluster_qos_port, grpc_port):
     return {
         "service_type": "nfs",
         "service_id": service_id,
@@ -122,12 +131,13 @@ def _nfs_spec(service_id, hosts, port, monitoring_port, cluster_qos_port):
             "port": int(port),
             "monitoring_port": int(monitoring_port),
             "cluster_qos_port": int(cluster_qos_port),
+            "grpc_port": int(grpc_port),
         },
     }
 
 
 def _apply_nfs_spec(installer, hosts, cluster, nfs_nodes=None):
-    """Apply NFS orch YAML via shared helper (non-default ports + qos)."""
+    """Apply NFS orch YAML via shared helper (non-default ports + qos + gRPC)."""
     sid = cluster["service_id"]
     spec = _nfs_spec(
         sid,
@@ -135,6 +145,7 @@ def _apply_nfs_spec(installer, hosts, cluster, nfs_nodes=None):
         cluster["port"],
         cluster["monitoring_port"],
         cluster["cluster_qos_port"],
+        cluster["grpc_port"],
     )
     if not create_nfs_via_file_and_verify(
         installer,
@@ -505,6 +516,8 @@ def _scenario_cross_cluster_isolation(installer, hosts, config, nfs_nodes=None):
         raise ConfigError("cluster_a and cluster_b service_id must differ")
     if cluster_a["port"] == cluster_b["port"]:
         raise ConfigError("cluster_a and cluster_b port must differ")
+    if cluster_a["grpc_port"] == cluster_b["grpc_port"]:
+        raise ConfigError("cluster_a and cluster_b grpc_port must differ")
 
     _deploy_cluster(installer, hosts, cluster_a, nfs_nodes=nfs_nodes)
     _deploy_cluster(installer, hosts, cluster_b, nfs_nodes=nfs_nodes)
