@@ -248,6 +248,16 @@ tests:
       config:
         script-name: ../nfs_ganesha/nfs_cluster.py
         config-file-name: ../../nfs_ganesha/config/nfs_mount_creation.yaml
+
+  - test:
+      name: Import files from NFS into RGW
+      desc: Write files on the NFS mount and verify the same objects from S3
+      polarion-id: CEPH-10914
+      module: sanity_rgw.py
+      config:
+        script-name: ../nfs_ganesha/test_nfs_import_to_rgw.py
+        config-file-name: ../../nfs_ganesha/config/test_nfs_import_to_rgw.yaml
+
   - test:
       name: NFS export delete
       desc: NFS cluster and exports delete

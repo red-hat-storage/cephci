@@ -494,3 +494,32 @@ tests:
       module: sanity_rgw.py
       name: test_sse_kms_kmip_gklm_per_bucket_encryption_multipart_object_upload
       polarion-id: CEPH-83592485
+
+  - test:
+      name: GC with resharding, no PUT failure
+      desc: Create 30 buckets with 20 objects while GC and resharding are enabled
+      polarion-id: CEPH-83574873
+      module: sanity_rgw.py
+      config:
+        script-name: test_gc_with_resharding.py
+        config-file-name: test_gc_resharding_bucket.yaml
+        timeout: 21600
+
+  - test:
+      name: GC with resharding on a versioned bucket
+      desc: Create 30 buckets with 30 objects and 5 versions while GC and resharding are enabled
+      polarion-id: CEPH-83574873
+      module: sanity_rgw.py
+      config:
+        script-name: test_gc_with_resharding.py
+        config-file-name: test_gc_resharding_versioned_bucket.yaml
+        timeout: 28800
+
+  - test:
+      name: RGW anonymous user cache access
+      desc: List a public-read bucket without credentials and check the anonymous user in the RGW log
+      polarion-id: CEPH-83573607
+      module: sanity_rgw.py
+      config:
+        script-name: test_anonymous_user_cache.py
+        config-file-name: test_anonymous_user_cache.yaml
