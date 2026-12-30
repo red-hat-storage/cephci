@@ -1,0 +1,123 @@
+#============================================================
+# Test-Case: Encrypted OSD key rotation with /tmp noexec (IBMCEPH-23458 / 8.1z10)
+# Jira status: MODIFIED
+#
+# Cluster Configuration:
+#    conf/squid/upgrades/1admin-3node-1client-upgrade.yaml
+#
+# Note: Lab hosts should mount /tmp with noexec for the primary run.
+#       Validate correct OSD container stop before cryptsetup.
+#============================================================
+
+tests:
+  - test:
+      name: setup install pre-requisistes
+      desc: Setup phase to deploy the required pre-requisites for running the tests.
+      module: install_prereq.py
+      abort-on-fail: true
+
+  - test:
+      name: Confirm /tmp mount options
+      desc: Record whether /tmp is mounted noexec before upgrade/rotation
+      module: exec.py
+      config:
+        sudo: True
+        check_status: False
+        commands:
+          - "mount | grep -E '[[:space:]]/tmp[[:space:]]' || true"
+          - "findmnt -T /tmp || true"
+
+  - test:
+      name: Bootstrap cluster and deploy services with label placements.
+      desc: Bootstrap cluster and deploy services with label placements.
+      polarion-id: CEPH-83573777
+      module: test_cephadm.py
+      config:
+        verify_cluster_health: true
+        steps:
+          - config:
+              command: bootstrap
+              service: cephadm
+              args:
+                mon-ip: node1
+                orphan-initial-daemons: true
+                skip-monitoring-stack: true
+          - config:
+              command: add_hosts
+              service: host
+              args:
+                attach_ip_address: true
+                labels: apply-all-labels
+          - config:
+              command: apply
+              service: mgr
+              args:
+                placement:
+                  label: mgr
+          - config:
+              command: apply
+              service: mon
+              args:
+                placement:
+                  label: mon
+          - config:
+              command: apply
+              service: osd
+              args:
+                all-available-devices: true
+      destroy-cluster: false
+      abort-on-fail: true
+
+  - test:
+      name: Configure client1
+      desc: Configure the RGW,RBD client system
+      module: test_client.py
+      polarion-id: CEPH-83573777
+      config:
+        command: add
+        id: client.1
+        node: node4
+        install_packages:
+          - ceph-common
+        copy_admin_keyring: true
+      destroy-cluster: false
+      abort-on-fail: true
+
+  - test:
+      name: Baseline encrypted OSD containers
+      desc: Record OSD daemon/container state before key rotation upgrade
+      module: exec.py
+      config:
+        sudo: True
+        check_status: True
+        commands:
+          - "ceph orch ps --daemon-type osd"
+          - "ceph osd stat"
+          - "ceph health detail"
+
+  - test:
+      name: Upgrade cluster to latest ceph version
+      desc: Upgrade/rotate encrypted OSD keys while /tmp may be noexec
+      module: test_cephadm_upgrade.py
+      polarion-id: CEPH-83573791,CEPH-83573790
+      config:
+        command: start
+        service: upgrade
+        base_cmd_args:
+          verbose: true
+        verify_cluster_health: true
+      destroy-cluster: false
+      abort-on-fail: true
+
+  - test:
+      name: Verify OSD reactivation after rotation
+      desc: Confirm OSDs unlock/reactivate without mount or container-stop failures
+      module: exec.py
+      config:
+        sudo: True
+        check_status: True
+        commands:
+          - "ceph orch ps --daemon-type osd"
+          - "ceph osd stat"
+          - "ceph health detail"
+          - "ceph versions"
