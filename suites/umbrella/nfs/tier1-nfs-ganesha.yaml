@@ -572,7 +572,8 @@ tests:
   # NFS orch rm warning + .nfs RADOS cleanup (IBMCEPH-14094 / CEPH-83574582).
   # Umbrella/10.0 only (not mirrored to suites/tentacle or backward).
   # Polarion category TCs: CEPH-83633554 (Acceptance A-01..A-03), CEPH-83633555 (Regression R-01..R-02).
-  # One service_id per row (isolation); ports hardcoded (no 2049 defaults); all nfs-role hosts.
+  # One service_id per row (isolation); ports hardcoded (no 2049 / gRPC 50051
+  # defaults; IBMCEPH-21532); all nfs-role hosts.
   - test:
       name: NFS orch rm warning and RADOS leftovers
       desc: orch rm removes daemon only, prints warning, leaves durable .nfs objects
@@ -586,6 +587,7 @@ tests:
           port: 62050
           monitoring_port: 62550
           cluster_qos_port: 63050
+          grpc_port: 63550
 
   - test:
       name: NFS cluster rm after orch rm cleans namespace
@@ -600,15 +602,13 @@ tests:
           port: 62050
           monitoring_port: 62550
           cluster_qos_port: 63050
+          grpc_port: 63550
 
   - test:
       name: NFS same-name recreate without stale exports
       desc: After full cleanup, recreate same id must not inherit prior exports
       module: test_nfs_rados_cleanup.py
       polarion-id: CEPH-83633554
-      # Known fail until IBMCEPH-21921 is fixed (ghost exports on same-id recreate).
-      # abort-on-fail: false = suite continues on Fail; when 21921 is fixed this row
-      # should Pass without changing this flag. Optional later: set true to gate the suite.
       abort-on-fail: false
       config:
         scenario: same_name_recreate
@@ -617,6 +617,7 @@ tests:
           port: 62050
           monitoring_port: 62550
           cluster_qos_port: 63050
+          grpc_port: 63550
 
   - test:
       name: NFS cluster rm alone fully cleans
@@ -631,6 +632,7 @@ tests:
           port: 62050
           monitoring_port: 62550
           cluster_qos_port: 63050
+          grpc_port: 63550
 
   - test:
       name: NFS cross-cluster .nfs namespace isolation
@@ -645,11 +647,13 @@ tests:
           port: 62050
           monitoring_port: 62550
           cluster_qos_port: 63050
+          grpc_port: 63550
         cluster_b:
           service_id: nfs-rados-iso-b
           port: 62051
           monitoring_port: 62551
           cluster_qos_port: 63051
+          grpc_port: 63551
 
   - test:
       name: NFS root reads allowed under root_squash
