@@ -247,6 +247,30 @@ tests:
       clusters:
         ceph-pri:
           config:
+            script-name: ../rest/test_rest_bucket_ops.py
+            config-file-name: ../../rest/configs/test_rest_bucket_ops.yaml
+            timeout: 900
+      desc: Exercise S3 REST bucket APIs mirroring boto/aws/s3cmd (acl/policy/versioning/cors/lifecycle/tagging/website/encryption/logging/notification/object-lock/PAB/replication/accelerate/delete)
+      module: sanity_rgw_multisite.py
+      name: Test S3 REST bucket operations
+      polarion-id: CEPH-83623503
+
+  - test:
+      clusters:
+        ceph-pri:
+          config:
+            script-name: ../rest/test_admin_api_bucket_ops.py
+            config-file-name: ../../rest/configs/test_admin_api_bucket_ops.yaml
+            timeout: 900
+      desc: Exercise AdminOps REST bucket APIs (info/index/link/unlink/policy/quota/ratelimit/remove)
+      module: sanity_rgw_multisite.py
+      name: Test AdminOps REST bucket operations
+      polarion-id: CEPH-83623503
+
+  - test:
+      clusters:
+        ceph-pri:
+          config:
             script-name: test_sync_status_local_source_zone.py
             config-file-name: test_sync_status_local_source_zone.yaml
       desc: Verify radosgw-admin sync status rejects local/invalid source zone
