@@ -333,9 +333,14 @@ def test_tenancy(primary_rgw_node, secondary_rgw_node, user_name):
     )
 
 
-def test_sync_via_bucket_stats(primary_rgw_node, secondary_rgw_node):
+def test_sync_via_bucket_stats(
+    primary_rgw_node, secondary_rgw_node, tertiary_rgw_node=None
+):
     """
     verify and monitor sync consistency via bucket stats across sites.
+
+    Supports 2-way (primary/secondary) and 3-way (primary/secondary/tertiary)
+    multisite deployments.
     """
     bucket_stat_pri_doc = json.loads(
         primary_rgw_node.exec_command(cmd="sudo radosgw-admin bucket stats")[0]
@@ -349,8 +354,25 @@ def test_sync_via_bucket_stats(primary_rgw_node, secondary_rgw_node):
     total_buckets_sec = json.loads(
         secondary_rgw_node.exec_command(cmd="sudo radosgw-admin bucket list | wc -l")[0]
     )
-    if total_buckets_pri == total_buckets_sec:
-        log.info("Number of buckets same on both sites, test data consistency now")
+    bucket_stat_ter_doc = None
+    total_buckets_ter = None
+    if tertiary_rgw_node:
+        bucket_stat_ter_doc = json.loads(
+            tertiary_rgw_node.exec_command(cmd="sudo radosgw-admin bucket stats")[0]
+        )
+        total_buckets_ter = json.loads(
+            tertiary_rgw_node.exec_command(
+                cmd="sudo radosgw-admin bucket list | wc -l"
+            )[0]
+        )
+
+    buckets_synced = total_buckets_pri == total_buckets_sec
+    if tertiary_rgw_node:
+        buckets_synced = buckets_synced and total_buckets_pri == total_buckets_ter
+
+    if buckets_synced:
+        sites = "all sites" if tertiary_rgw_node else "both sites"
+        log.info(f"Number of buckets same on {sites}, test data consistency now")
         for bucket in range(0, total_buckets_pri - 2):
             primary_objects = (
                 bucket_stat_pri_doc[bucket]["usage"]
@@ -373,10 +395,31 @@ def test_sync_via_bucket_stats(primary_rgw_node, secondary_rgw_node):
                 .get("size_actual", 0)
             )
             bucket_name = bucket_stat_sec_doc[bucket]["bucket"]
-            if (
+            consistent = (
                 primary_objects == secondary_objects
                 and primary_size_actual == secondary_size_actual
-            ):
+            )
+            if tertiary_rgw_node:
+                tertiary_bucket = next(
+                    (b for b in bucket_stat_ter_doc if b.get("bucket") == bucket_name),
+                    None,
+                )
+                if tertiary_bucket is None:
+                    raise Exception(
+                        f"bucket {bucket_name} not found on tertiary site, test failure."
+                    )
+                tertiary_objects = (
+                    tertiary_bucket["usage"].get("rgw.main", {}).get("num_objects", 0)
+                )
+                tertiary_size_actual = (
+                    tertiary_bucket["usage"].get("rgw.main", {}).get("size_actual", 0)
+                )
+                consistent = (
+                    consistent
+                    and primary_objects == tertiary_objects
+                    and primary_size_actual == tertiary_size_actual
+                )
+            if consistent:
                 log.info(f"bucket stats for bucket {bucket_name} is consistent")
 
             else:
