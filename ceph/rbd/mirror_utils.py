@@ -19,31 +19,74 @@ def compare_image_size_primary_secondary(rbd_primary, rbd_secondary, image_spec_
             image_spec = spec["pool"] + "/" + spec["namespace"] + "/" + spec["image"]
         else:
             image_spec = spec["pool"] + "/" + spec["image"]
+        image_name = spec["image"]
         image_config = {"image-spec": image_spec}
-        rbd_du = rbd_primary.image_usage(**image_config, format="json")
-        for images in json.loads(rbd_du[0])["images"]:
-            primary_image_size = images["used_size"]
-            log.info(
-                "Image size for "
-                + image_spec
-                + " at primary is: "
-                + str(primary_image_size)
-            )
 
-        rbd_du = rbd_secondary.image_usage(**image_config, format="json")
-        for images in json.loads(rbd_du[0])["images"]:
-            secondary_image_size = images["used_size"]
-            log.info(
-                "Image size for "
-                + image_spec
-                + " at secondary is: "
-                + str(secondary_image_size)
-            )
+        primary_image_size = _rbd_du_used_size_for_image(
+            rbd_primary.image_usage(**image_config, format="json")[0],
+            image_name,
+            image_spec,
+            "primary",
+        )
+        secondary_image_size = _rbd_du_used_size_for_image(
+            rbd_secondary.image_usage(**image_config, format="json")[0],
+            image_name,
+            image_spec,
+            "secondary",
+        )
 
         if primary_image_size != secondary_image_size:
             raise Exception(
                 "Image size for " + image_spec + " does not match on both clusters"
             )
+
+
+def _rbd_du_used_size_for_image(rbd_du_out, image_name, image_spec, site_label):
+    """
+    Pick used_size for the base image from ``rbd du --format json``.
+
+    ``rbd du`` may list the image plus snap entries (name contains ``@``).
+    Logging/comparing every entry overwrote the real size with a later snap
+    size of 0 and produced contradictory log lines.
+    """
+    try:
+        images = json.loads(rbd_du_out)["images"]
+    except Exception as exc:
+        raise Exception(
+            f"Invalid rbd du JSON for {image_spec} on {site_label}: {exc}; "
+            f"raw={rbd_du_out}"
+        ) from exc
+
+    chosen = None
+    fallback = None
+    for entry in images:
+        name = entry.get("name") or ""
+        if "@" in name:
+            continue
+        # Exact basename match, or path ending with /<image>
+        if name == image_name or name.endswith("/" + image_name) or name == image_spec:
+            chosen = entry
+            break
+        if fallback is None:
+            fallback = entry
+    if chosen is None:
+        chosen = fallback
+
+    if chosen is None:
+        raise Exception(
+            f"No base-image entry in rbd du for {image_spec} on {site_label}; "
+            f"entries={images}"
+        )
+
+    used = chosen.get("used_size")
+    log.info(
+        "Image size for %s at %s is: %s (du name=%s)",
+        image_spec,
+        site_label,
+        used,
+        chosen.get("name"),
+    )
+    return used
 
 
 def check_mirror_consistency(
