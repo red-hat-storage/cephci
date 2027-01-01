@@ -50,11 +50,27 @@ The v1 keys (``errors``, ``last_error``) stay; ``errors`` now mirrors
 ``error_stats.total`` so existing readers keep working. "list" ops carry no
 traffic yet (they arrive with the listing mode) but the op type is declared
 now so consumers can be written against one schema shape.
+
+Concurrency (``concurrency`` config key, default 1): N op threads per
+worker, each running the fill/steady op loop against the shared store. The
+s3 transport sizes its boto3 connection pool to match and disables SDK
+retries (``max_attempts=1``, mirroring test_rgw_scale_pressure's client) so
+every attempt surfaces in the latency/error stats exactly once - SDK
+retries would hide the transient errors and distort the p99 the ladder
+gates watch. The main thread stays the director (mode file, apply-once
+knob overrides, stats flush), so the mode-file contract and the v1 stats
+keys behave identically at any concurrency, and ``concurrency`` is
+recorded in the stats JSON. At concurrency=1 op ordering matches the old
+inline loop (exact fill limits, no read/delete races); above 1, the fill
+limit may overshoot by up to one object per thread, and a racing read can
+surface a just-deleted object as a NoSuchKey error - documented
+concurrency semantics, not bugs.
 """
 
 from __future__ import annotations
 
 import argparse
+import itertools
 import json
 import os
 import random
@@ -340,14 +356,15 @@ class NfsStore(object):
 
     def __init__(self, cfg):
         self.dir = cfg["dir"]
-        self.seq = 0
+        # itertools.count: next() is atomic, so concurrent op threads can
+        # never generate the same object name (A1.2)
+        self.seq = itertools.count()
 
     def setup(self):
         os.makedirs(self.dir, exist_ok=True)
 
     def write(self, data):
-        name = "obj-{0:08d}".format(self.seq)
-        self.seq += 1
+        name = "obj-{0:08d}".format(next(self.seq))
         tmp = os.path.join(self.dir, ".{0}.tmp".format(name))
         final = os.path.join(self.dir, name)
         with open(tmp, "wb") as fh:
@@ -375,17 +392,28 @@ class S3Store(object):
 
     def __init__(self, cfg):
         import boto3  # noqa: imported here so other transports need no boto3
+        from botocore.config import Config
 
         s3cfg = cfg["s3"]
+        # concurrency-sized pool, SDK retries off: the worker counts and
+        # times every attempt itself (A1.2, mirroring
+        # test_rgw_scale_pressure's client config)
+        max_pool = max(8, int(cfg.get("concurrency", 1)))
         self.client = boto3.client(
             "s3",
             endpoint_url=s3cfg["endpoint"],
             aws_access_key_id=s3cfg["access_key"],
             aws_secret_access_key=s3cfg["secret_key"],
             region_name=s3cfg.get("region", "us-east-1"),
+            config=Config(
+                connect_timeout=30,
+                read_timeout=600,
+                retries={"max_attempts": 1},
+                max_pool_connections=max_pool,
+            ),
         )
         self.bucket = s3cfg["bucket"]
-        self.seq = 0
+        self.seq = itertools.count()
 
     def setup(self):
         self.setup_error = ""
@@ -399,8 +427,7 @@ class S3Store(object):
             self.setup_error = str(exc)
 
     def write(self, data):
-        name = "obj-{0:08d}".format(self.seq)
-        self.seq += 1
+        name = "obj-{0:08d}".format(next(self.seq))
         self.client.put_object(Bucket=self.bucket, Key=name, Body=data)
         return name
 
@@ -430,7 +457,7 @@ class RadosStore(object):
         rcfg = cfg["rados"]
         self.pool = rcfg["pool"]
         self.prefix = rcfg.get("prefix", "")
-        self.seq = 0
+        self.seq = itertools.count()
 
     def setup(self):
         pass
@@ -444,8 +471,7 @@ class RadosStore(object):
         )
 
     def write(self, data):
-        name = "{0}obj-{1:08d}".format(self.prefix, self.seq)
-        self.seq += 1
+        name = "{0}obj-{1:08d}".format(self.prefix, next(self.seq))
         fd, path = tempfile.mkstemp(prefix="burst-")
         try:
             with os.fdopen(fd, "wb") as fh:
@@ -531,13 +557,16 @@ def main():
     # (bounded memory for multi-day soaks)
     latency = OpLatencyStats(int(cfg.get("latency_ring_size", 4096)))
     error_stats = ErrorStats(int(cfg.get("error_ring_size", 16)))
+    # A1.2: op threads per worker (1 = the historical serial worker)
+    concurrency = max(1, int(cfg.get("concurrency", 1)))
 
-    def next_blob():
-        return os.urandom(random.randint(size_lo, size_hi))
+    def next_blob(rng):
+        return os.urandom(rng.randint(size_lo, size_hi))
 
     stats = {
         "version": STATS_VERSION,
         "transport": cfg.get("transport", "nfs"),
+        "concurrency": concurrency,
         "pid": os.getpid(),
         "mode": mode,
         "started_at": time.time(),
@@ -605,105 +634,172 @@ def main():
 
     # Stagger worker starts so 15-30 clients do not act in lockstep.
     time.sleep(random.uniform(0, float(cfg.get("start_jitter_max", 10))))
+
+    # Concurrency (A1.2): op threads do the store IO while the main thread
+    # stays the director - mode file, apply-once knob overrides, stats
+    # flush - so the mode-file contract and the v1 stats keys behave
+    # identically at any concurrency. At concurrency=1 the single op
+    # thread keeps the old inline loop's ordering guarantees (exact fill
+    # limits, no read/delete races).
+    stats_lock = threading.Lock()
+    index_lock = threading.Lock()
+    stop_event = threading.Event()
+
+    def fill_unit(rng):
+        if fill_limit and stats["fill_bytes_written"] >= fill_limit:
+            time.sleep(5)  # share written; wait for mode change
+            return
+        data = next_blob(rng)
+        try:
+            name = timed_op(latency, "write", store.write, data)
+        except Exception as exc:
+            record_error(exc, "write")
+            time.sleep(1)
+            return
+        with stats_lock:
+            stats["fill_ops_write"] += 1
+            stats["fill_bytes_written"] += len(data)
+        if name:
+            with index_lock:
+                # cap the index in fill mode too: names are only needed
+                # for the steady-mode read mix, and a long fill
+                # (fleet-scale suite: ~460k objects) would grow the list
+                # without bound
+                names.append(name)
+                if len(names) > index_cap:
+                    names.pop(0)
+            with stats_lock:
+                stats["objects"] = len(names)
+
+    def steady_unit(rng):
+        with index_lock:
+            do_read = bool(names) and rng.random() < read_ratio
+            target = rng.choice(names) if do_read else None
+        if do_read:
+            try:
+                blob = timed_op(latency, "read", store.read, target)
+            except Exception as exc:
+                record_error(exc, "read")
+                time.sleep(1)
+                return
+            with stats_lock:
+                stats["steady_ops_read"] += 1
+                stats["steady_bytes_read"] += len(blob)
+        else:
+            data = next_blob(rng)
+            try:
+                name = timed_op(latency, "write", store.write, data)
+            except Exception as exc:
+                record_error(exc, "write")
+                time.sleep(1)
+                return
+            with stats_lock:
+                stats["steady_ops_write"] += 1
+                stats["steady_bytes_written"] += len(data)
+            if name:
+                with index_lock:
+                    names.append(name)
+                    if len(names) > index_cap:
+                        names.pop(0)
+                with stats_lock:
+                    stats["objects"] = len(names)
+        # delete stream: after the read/write op, with probability
+        # delete_ratio retire one previously written object (the read mix
+        # only ever targets live objects this way). The victim is removed
+        # from the index before the op and restored if the delete fails,
+        # so at concurrency > 1 two threads can never delete the same
+        # name; a racing read may still surface a just-deleted object as
+        # a NoSuchKey error - documented concurrency semantics.
+        if delete_ratio and rng.random() < delete_ratio:
+            with index_lock:
+                if names:
+                    victim = rng.choice(names)
+                    names.remove(victim)
+                else:
+                    victim = None
+            if victim is None:
+                return
+            try:
+                timed_op(latency, "delete", store.delete, victim)
+            except Exception as exc:
+                with index_lock:
+                    names.append(victim)
+                record_error(exc, "delete")
+                time.sleep(1)
+                return
+            with stats_lock:
+                stats["steady_ops_delete"] += 1
+                stats["objects"] = len(names)
+
+    def op_thread():
+        # own RNG: threads share nothing random, so concurrent draws never
+        # interleave on one generator
+        rng = random.Random()
+        while not stop_event.is_set():
+            current = mode
+            if current == "stop":
+                break
+            try:
+                if current == "fill":
+                    fill_unit(rng)
+                elif current == "steady":
+                    steady_unit(rng)
+                else:
+                    time.sleep(0.5)
+            except Exception as exc:
+                # a bug in a unit, not an op error: keep the thread alive
+                # but make it visible in the error taxonomy
+                record_error(exc, "loop")
+                time.sleep(1)
+
+    threads = [
+        threading.Thread(target=op_thread, name="client-io-op-%d" % i, daemon=True)
+        for i in range(concurrency)
+    ]
+    for t in threads:
+        t.start()
+
     last_stats = 0.0
     last_raw = None
-
-    while True:
-        raw, new_mode, overrides = read_directives(mode_file, mode)
-        # apply a directive line exactly once: the fill bump must not
-        # double-add while the same line sits in the mode file
-        if raw is not None and raw != last_raw:
-            last_raw = raw
-            mode = new_mode
-            if "fill_delta" in overrides:
-                fill_limit += overrides["fill_delta"]
-                stats["last_fill_bump_bytes"] = overrides["fill_delta"]
-            if "read_ratio" in overrides:
-                read_ratio = overrides["read_ratio"]
-                stats["read_ratio"] = read_ratio
-            if "delete_ratio" in overrides:
-                delete_ratio = overrides["delete_ratio"]
-                stats["delete_ratio"] = delete_ratio
-        stats["mode"] = mode
-        if mode == "stop":
-            break
-
-        if mode == "fill":
-            if fill_limit and stats["fill_bytes_written"] >= fill_limit:
-                time.sleep(5)  # share written; wait for mode change
-            else:
-                data = next_blob()
-                try:
-                    name = timed_op(latency, "write", store.write, data)
-                except Exception as exc:
-                    record_error(exc, "write")
-                    time.sleep(1)
-                else:
-                    stats["fill_ops_write"] += 1
-                    stats["fill_bytes_written"] += len(data)
-                    if name:
-                        names.append(name)
-                        # cap the index in fill mode too: names are only
-                        # needed for the steady-mode read mix, and a long
-                        # fill (fleet-scale suite: ~460k objects) would
-                        # grow the list without bound
-                        if len(names) > index_cap:
-                            names.pop(0)
-                        stats["objects"] = len(names)
-        elif mode == "steady":
-            if names and random.random() < read_ratio:
-                try:
-                    blob = timed_op(
-                        latency, "read", store.read, random.choice(names)
-                    )
-                except Exception as exc:
-                    record_error(exc, "read")
-                    time.sleep(1)
-                else:
-                    stats["steady_ops_read"] += 1
-                    stats["steady_bytes_read"] += len(blob)
-            else:
-                data = next_blob()
-                try:
-                    name = timed_op(latency, "write", store.write, data)
-                except Exception as exc:
-                    record_error(exc, "write")
-                    time.sleep(1)
-                else:
-                    stats["steady_ops_write"] += 1
-                    stats["steady_bytes_written"] += len(data)
-                    if name:
-                        names.append(name)
-                        if len(names) > index_cap:
-                            names.pop(0)
-                        stats["objects"] = len(names)
-            # delete stream: after the read/write op, with probability
-            # delete_ratio retire one previously written object (the
-            # read mix only ever targets live objects this way)
-            if delete_ratio and names and random.random() < delete_ratio:
-                victim = random.choice(names)
-                try:
-                    timed_op(latency, "delete", store.delete, victim)
-                except Exception as exc:
-                    record_error(exc, "delete")
-                    time.sleep(1)
-                else:
-                    names.remove(victim)
-                    stats["steady_ops_delete"] += 1
-                    stats["objects"] = len(names)
-
-        now = time.time()
-        if now - last_stats >= stats_interval:
-            stats["updated_at"] = now
-            stats["latency"] = latency.snapshot()
-            stats["error_stats"] = error_stats.snapshot()
-            atomic_json(stats_file, stats)
-            last_stats = now
+    try:
+        while True:
+            raw, new_mode, overrides = read_directives(mode_file, mode)
+            # apply a directive line exactly once: the fill bump must not
+            # double-add while the same line sits in the mode file
+            if raw is not None and raw != last_raw:
+                last_raw = raw
+                mode = new_mode
+                if "fill_delta" in overrides:
+                    fill_limit += overrides["fill_delta"]
+                    stats["last_fill_bump_bytes"] = overrides["fill_delta"]
+                if "read_ratio" in overrides:
+                    read_ratio = overrides["read_ratio"]
+                    stats["read_ratio"] = read_ratio
+                if "delete_ratio" in overrides:
+                    delete_ratio = overrides["delete_ratio"]
+                    stats["delete_ratio"] = delete_ratio
+            stats["mode"] = mode
+            if mode == "stop":
+                break
+            now = time.time()
+            if now - last_stats >= stats_interval:
+                with stats_lock:
+                    stats["updated_at"] = now
+                    stats["latency"] = latency.snapshot()
+                    stats["error_stats"] = error_stats.snapshot()
+                    atomic_json(stats_file, stats)
+                last_stats = now
+            time.sleep(0.2)  # mode-file poll cadence
+    finally:
+        stop_event.set()
+        for t in threads:
+            t.join(timeout=30)
 
     stats["updated_at"] = time.time()
-    stats["latency"] = latency.snapshot()
-    stats["error_stats"] = error_stats.snapshot()
-    atomic_json(stats_file, stats)
+    with stats_lock:
+        stats["latency"] = latency.snapshot()
+        stats["error_stats"] = error_stats.snapshot()
+        atomic_json(stats_file, stats)
     return 0
 
 

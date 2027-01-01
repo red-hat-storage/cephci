@@ -8,9 +8,13 @@ the error detail ring, and timed_op's latency-even-on-failure contract.
 """
 
 import os
+import shutil
 import socket
 import sys
+import tempfile
 import threading
+
+import pytest
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.join(REPO, "tests", "cephadm"))
@@ -174,3 +178,51 @@ def test_timed_op_records_latency_even_on_failure():
 
     assert w.timed_op(stats, "read", lambda: "blob") == "blob"
     assert stats.snapshot()["read"]["n"] == 1
+
+
+def test_nfs_store_names_unique_under_threads():
+    """Concurrent op threads must never generate the same object name
+    (A1.2): 4 threads x 100 writes -> 400 unique files on disk."""
+    d = tempfile.mkdtemp(prefix="worker-store-")
+    try:
+        store = w.NfsStore({"dir": d})
+        store.setup()
+        names = []
+        lock = threading.Lock()
+
+        def writer(count):
+            got = [store.write(b"x" * 8) for _ in range(count)]
+            with lock:
+                names.extend(got)
+
+        threads = [threading.Thread(target=writer, args=(100,)) for _ in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        assert len(names) == 400
+        assert len(set(names)) == 400
+        assert len(os.listdir(d)) == 400
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def test_s3_store_pool_sized_to_concurrency():
+    """The boto3 client mirrors test_rgw_scale_pressure's config: no SDK
+    retries (each attempt surfaces once in the error/latency stats) and a
+    connection pool sized to the concurrency knob."""
+    pytest.importorskip("boto3")
+    store = w.S3Store(
+        {
+            "s3": {
+                "endpoint": "http://127.0.0.1:1",
+                "access_key": "x",
+                "secret_key": "y",
+                "bucket": "b",
+            },
+            "concurrency": 4,
+        }
+    )
+    config = store.client.meta.config
+    assert config.max_pool_connections == 8  # max(8, concurrency)
+    assert config.retries == {"max_attempts": 1}

@@ -247,6 +247,49 @@ def test_client_io_worker_state_machine():
     assert error_stats["total"] == stats["errors"] == 0
     assert sum(error_stats["classes"].values()) == 0
     assert error_stats["recent"] == []
+    # default concurrency keeps the serial op-ordering guarantees
+    assert stats["concurrency"] == 1
+
+
+def test_client_io_worker_concurrency():
+    """concurrency=4: same state machine, ops from 4 op threads.
+
+    The fill limit may overshoot by up to one object per thread (documented
+    semantics), steady mixes read/write across threads, and the accounting
+    invariants (errors=0, byte counts, latency n >= successful ops) hold.
+    """
+    workdir = tempfile.mkdtemp(prefix="burst-worker-dir-")
+    stats = _run_worker(
+        {
+            "transport": "nfs",
+            "dir": workdir,
+            "mode": "fill",
+            "read_ratio": 0.7,
+            "object_size": 4096,
+            "fill_bytes_limit": 8 * 4096,
+            "stats_interval": 0.2,
+            "start_jitter_max": 0,
+            "index_cap": 100,
+            "concurrency": 4,
+        },
+        # cumulative thresholds: 8 fill + >=204 steady ops
+        [("fill", 8), ("steady", 212)],
+    )
+    assert stats["errors"] == 0, stats.get("last_error")
+    assert stats["concurrency"] == 4
+    assert 8 <= stats["fill_ops_write"] <= 12, stats["fill_ops_write"]
+    assert stats["fill_bytes_written"] == stats["fill_ops_write"] * 4096
+    ops = stats["steady_ops_read"] + stats["steady_ops_write"]
+    assert ops >= 200
+    assert stats["mode"] == "stop"
+    # latency: every attempt timed (n can exceed the success counters)
+    latency = stats["latency"]
+    assert latency["write"]["n"] >= stats["fill_ops_write"] + stats["steady_ops_write"]
+    assert latency["read"]["n"] >= stats["steady_ops_read"]
+    assert latency["write"]["p50"] > 0
+    for op in client_io_worker.OP_TYPES:
+        block = latency[op]
+        assert sum(block["bucket_counts"]) == block["n"]
 
 
 def test_summarize_agent_stats_deltas():

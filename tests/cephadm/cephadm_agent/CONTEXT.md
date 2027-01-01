@@ -179,6 +179,17 @@ client_error/server_error/other plus a last-N detail ring). The v1 keys
 so existing gate/report readers work unchanged. These blocks are the
 contract for the workload-ladder percentiles and the A2 soak collector.
 
+Concurrency (`concurrency` config key, default 1, recorded in stats): N op
+threads run the fill/steady loops while the main thread stays the director
+(mode file, apply-once overrides, stats flush) — the mode-file contract and
+the v1 stats keys behave identically at any concurrency, and `concurrency=1`
+keeps the serial ordering guarantees (exact fill limits, no read/delete
+races). The s3 transport sizes its boto3 pool to match and disables SDK
+retries (`max_attempts=1`, mirroring `test_rgw_scale_pressure`), so every
+attempt surfaces once in the latency/error stats. Above 1: fill limits may
+overshoot by up to one object per thread, and a racing read can surface a
+just-deleted object as NoSuchKey — documented semantics, not bugs.
+
 Topology numbers come from the cluster conf (roles + `location` zone
 labels); `scale.*` in the suite yaml only carries counts/knobs for
 verification and timeouts, so the 249 and 591 suites differ only in those
