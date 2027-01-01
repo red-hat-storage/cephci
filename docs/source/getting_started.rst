@@ -183,6 +183,153 @@ connections succeed post deployment. The public key defaults to
       --ssh-private-key <path-to-private-key> \
       --ssh-pub-key <path-to-public-key>
 
+Provisioning and deployment
+===========================
+
+**run-deploy.py** is a standalone utility that provisions the systems of a cluster
+and, optionally, deploys Ceph on them. It creates the instances described by the
+cluster configuration, connects to them over SSH and writes the provisioned
+systems to the file given by **--store-file**. Supported clouds are **ibmc**,
+**aws**, **onecloud** and **ocpvirt**.
+
+It has two modes, selected only by **--ceph-conf**:
+
+* **Provision** (no **--ceph-conf**): the systems are created and the cluster
+  conf is written. Nothing is installed and no test is run.
+* **Provision + deploy** (**--ceph-conf** with **--release**): after the cluster
+  conf is written, Ceph is deployed on the new systems.
+
+.. warning:: The utility never deletes existing instances. Use a unique
+   **--instances-name** for every invocation.
+
+::
+
+    python run-deploy.py --cluster-conf <cluster_conf_file> \
+      --inventory <inventory_file> \
+      --cloud <ibmc|aws|onecloud|ocpvirt> \
+      --cloud-cred <cred_file> \
+      --instances-name <name> \
+      --store-file <path-to-cluster-conf-output> \
+      [--ceph-conf <ceph_conf_file> --release <version> [--product <name>]]
+
+The options are:
+
+* **--cloud-cred** has the same format as the **--osp-cred** file of **run.py**.
+  For **onecloud** it defaults to **~/osp-cred-ci-2.yaml**.
+* **--image** overrides the image of the inventory files. It is the image name for
+  **ibmc**, **aws** (AMI id) and **ocpvirt**, and the numeric image id for
+  **onecloud**. Image names set in the cluster configuration, and the
+  **default_image_id** of the **onecloud** credentials, take precedence.
+* **--custom-config** passes the cloud options, for example
+  **ibmc_vpc=<name>**, **aws_vpc=<name>**, **onecloud_site=<site>**,
+  **use_ipv6=true**. **ocpvirt** requires **ocpvirt_namespace=<name>**. In a deploy
+  run the options are also given to the install steps, for example
+  **insecure-registry=true**, **enable-fips-mode=true** or
+  **podman-auth-file=<path>**.
+* **--ssh-private-key** and **--ssh-pub-key** behave as in **run.py**.
+* **--ceph-conf** is the Ceph deployment configuration file, see below.
+* **--release** is the Ceph release, for example **9.1**, or **reef**, **squid**
+  or **tentacle** for the **community** product.
+* **--product** is **community**, **redhat** or **ibm**. It defaults to **redhat**.
+* **--ceph-conf** and **--release** are used together: **--release** is required
+  with **--ceph-conf**, and **--release** and **--product** are rejected without it.
+  The **--ceph-conf** file must exist and be readable. **--store-file** must not be
+  the same file as **--cluster-conf**. These rules are checked before any system
+  is created.
+* The operating system is defined by the inventory. For **onecloud**, set **arch** in
+  the inventory or **default_arch** in the credentials when the architecture needs to
+  be selected.
+
+Cluster conf output
+-------------------
+
+The file given by **--store-file** is a cluster configuration in the static
+(**baremetal**) format of **run.py**, with one entry per provisioned cluster
+(hostname, IP, roles, data disks and the path of the SSH private key of each
+node). It is written after the systems are provisioned and before the deploy
+starts, and it is not rewritten afterwards. A failed deploy therefore keeps the
+file and the systems. The file holds no credentials and no key contents, only the
+path of the SSH private key. When no key path is known (no key in the cloud
+credentials), the write fails after provisioning and asks for
+**--ssh-private-key**; the systems are not deleted. Windows clients are skipped.
+
+The provisioned systems can be used by **run.py** with the **baremetal** cloud
+type; this replaces the former **--reuse** pickle handoff ::
+
+    python run.py --cloud baremetal --cluster-conf <store-file> ...
+
+.. note:: With **--cloud baremetal**, **install_prereq.py** also runs two
+   non-fatal CA certificate updates on every node.
+
+Deploying onto existing systems, passing the generated file back to
+**run-deploy.py** as **--cluster-conf**, or re-running a deploy on a partially
+deployed cluster is not supported. Recreate the systems instead.
+
+Deploying Ceph
+--------------
+
+The deploy runs if and only if **--ceph-conf** is passed. The stages are fixed and
+always run in this order: pre-requisites, cephadm deploy, clients. The first failing
+step stops the run and the exit code is **1**. A per-step summary is printed
+at the end.
+
+Registry and subscription (CDN) credentials are never read from the ceph-conf. They
+are taken from **~/.cephci.yaml**, which must exist on the machine running
+**run-deploy.py**.
+
+The ceph-conf is a YAML file with the keys below. Unknown keys are rejected. The
+**cephadm** and **client** contents are the **config:** blocks of the matching
+steps in **suites/tentacle/smoke/bvt.yaml**. A ceph-conf names the node layout
+(**node1**, **node4**, ...) of its cluster configuration, so each example states the
+compatible one in a header comment.
+
+* **repo** (required): the RPM repository. For **--product community** it must be
+  the URL of a **.repo** file, which is downloaded to the nodes. For **redhat** and
+  **ibm** it is the compose base URL.
+* **image** (required): the cephadm container image, **<registry>/<name>:<tag>** or
+  **<registry>/<name>@sha256:<hex>**.
+* **prereq** (optional): the config of the **install_prereq.py** step, which always
+  runs first. Without it the module defaults apply, which register the systems
+  with subscription-manager using **~/.cephci.yaml**. Set
+  **skip_subscription: true** here to skip the registration, and **add-repo** for
+  an additional repository.
+* **cephadm** (required): the config of the **test_cephadm.py** step, with a
+  non-empty **steps** list. The optional **ceph_config** (a mapping of sections to
+  options) is merged into the **config** of every **bootstrap** step; the values of
+  the step win.
+* **client** (optional): a list, one **test_client.py** step per item, run in order.
+  Required keys are **id**, **node** (one node name) and **copy_admin_keyring**;
+  optional keys are **install_packages** (default **ceph-common**), **caps**,
+  **copy_ceph_conf** and **store-keyring**. Clients are always added, never removed.
+
+Only installs from a custom repository and image are supported. CDN or released
+builds, and bootstrap steps that pin a baseline (**rhcs-version**, **release** or
+**custom_repo: cdn** in the step **args**), are rejected.
+
+The steps never delete a cluster: the step level keys (**destroy-cluster**,
+**recreate-cluster**, ...) cannot be set and clients cannot be removed. This does
+not cover commands written in **cephadm.steps**, for example a **shell** step
+running **ceph orch ... rm**.
+
+Example for IBM Cloud, provisioning and deploying with
+**conf/deploy/tentacle-cephadm-bvt.yaml** (edit its **repo** and **image**), followed
+by a test run on the deployed cluster ::
+
+    python run-deploy.py --cluster-conf conf/tentacle/smoke/1admin-4node-1client-bvt.yaml \
+      --inventory conf/inventory/ibm-rhel-9.6.yaml \
+      --cloud ibmc \
+      --cloud-cred <cred_file> \
+      --instances-name myrun \
+      --custom-config ibmc_vpc=<vpc_name> \
+      --store-file rerun/myrun.yaml \
+      --ceph-conf conf/deploy/tentacle-cephadm-bvt.yaml \
+      --release 9.1 \
+      --product redhat
+
+    python run.py --cloud baremetal --cluster-conf rerun/myrun.yaml ...
+
+Omit **--ceph-conf**, **--release** and **--product** to provision only.
+
 
 Examples
 ========

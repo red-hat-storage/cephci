@@ -1,0 +1,94 @@
+# ===============================================================================
+# Compatible cluster-conf: conf/tentacle/smoke/1admin-4node-1client-bvt.yaml
+#
+# Provision and deploy with run-deploy.py:
+#   run-deploy.py \
+#     --cluster-conf conf/tentacle/smoke/1admin-4node-1client-bvt.yaml \
+#     --inventory conf/inventory/rhel-9-latest.yaml \
+#     --cloud ibmc \
+#     --cloud-cred ~/.cephci.yaml \
+#     --instances-name test-cluster \
+#     --store-file /tmp/cluster.yaml \
+#     --ceph-conf conf/deploy/tentacle-cephadm-bvt.yaml \
+#     --release 9.1 \
+#     --product redhat
+# ===============================================================================
+
+# Base RPM repository URL and cephadm container image
+repo: https://download.example.com/ceph/rpm-tentacle/
+image: registry.example.com/ceph/ceph:latest
+
+# 1. Pre-requisite step configuration
+# (optional; install_prereq.py runs with defaults if omitted)
+# prereq:
+#   skip_subscription: false
+#   # add-repo: https://download.example.com/ceph/custom.repo
+
+# 2. Cephadm deployment steps (test_cephadm.py)
+cephadm:
+  # Optional additional cluster config merged into cephadm bootstrap:
+  # ceph_config:
+  #   global:
+  #     osd_pool_default_size: 2
+  #   mon:
+  #     mon_allow_pool_delete: true
+  steps:
+    - config:
+        command: bootstrap
+        service: cephadm
+        args:
+          mon-ip: node1
+    - config:
+        command: add_hosts
+        service: host
+        args:
+          attach_ip_address: true
+          labels: apply-all-labels
+    - config:
+        command: apply
+        service: osd
+        args:
+          all-available-devices: true
+    - config:
+        command: apply
+        service: rgw
+        pos_args:
+          - rgw.1
+        args:
+          placement:
+            label: rgw
+    - config:
+        args:
+          - "ceph fs volume create cephfs"
+        command: shell
+    - config:
+        args:
+          placement:
+            label: mds
+        base_cmd_args:
+          verbose: true
+        command: apply
+        pos_args:
+          - cephfs
+        service: mds
+    - config:
+        args:
+          - "ceph osd pool create rbd"
+        command: shell
+    - config:
+        args:
+          - "rbd pool init rbd"
+        command: shell
+
+# 3. Client configuration (test_client.py)
+client:
+  - id: client.1
+    node: node4
+    copy_admin_keyring: true
+    # install_packages:
+    #   - ceph-common
+    # caps:
+    #   mon: "allow *"
+    #   osd: "allow *"
+    # copy_ceph_conf: true
+    # store-keyring: false
