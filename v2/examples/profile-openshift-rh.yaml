@@ -1,0 +1,85 @@
+# Example provider profile for OpenShift Virtualization (provider: openshift-rh).
+#
+# Copy to conf/compute/<name>.yaml and adjust the values to your cluster.
+# The profile is selected by filename: --profile <name> (no extension).
+#
+# Cluster access (token, server, namespace, storage-class) lives in the
+# secrets file (see secrets.yaml.example); this profile only overrides the
+# namespace and describes images and the common cloud-init template.
+
+provider: openshift-rh
+namespace: cephci                        # project where VMIs are created
+storage-class: ocs-storagecluster-ceph-rbd  # storage class for data volumes
+
+# Optional driver settings (lab topology, so they live here — not in secrets):
+# access-modes: [ReadWriteOnce]     # DataVolume accessModes
+# root-disk-size: 100Gi             # default root disk size (provider default
+#                                   # applies when omitted or a node group
+#                                   # sets storage.boot.size)
+# network-cidr: 10.10.0.0/16        # subnet hint for cephadm public_network;
+#                                   # /24 of the guest IP is assumed otherwise
+# insecure-skip-tls-verify: false   # true disables TLS verification for the
+#                                   # API server (token auth always verifies
+#                                   # by default; kubeconfig auth follows the
+#                                   # kubeconfig unless this is set)
+
+# No `datacenters` on this provider: VMs are placed by the cluster scheduler.
+# Network roles are therefore a flat map (no zone level).
+#
+# Role names are free-form; `default` is the conventional primary.
+# - `default` (or an empty value) maps to the pod network (masquerade).
+# - any other value is a Multus networkName, i.e. <namespace>/<name> of a
+#   NetworkAttachmentDefinition.
+networks:
+  default: default
+  cluster: cephci/ceph-cluster-net
+  virtual: cephci/ceph-daemon-net
+
+vm:
+  # Default VirtualMachineClusterInstancetype. SUT node groups may instead
+  # use inline sizing (compute.flavor.openshift-rh: {cpu, ram}), which is
+  # supported by this provider only.
+  profile: "cx.2xlarge"
+  userData:
+    # Common cloud-config template; same rules as the cloud-ibm profile —
+    # a SUT node group `userData` replaces it entirely, and SSH public keys
+    # are injected by the orchestrator from the secrets file.
+    default: |
+      #cloud-config
+      no_ssh_fingerprints: true
+      disable_root: false
+      ssh_pwauth: false
+      timezone: Etc/UTC
+      package_update: true
+
+      groups:
+        - cephuser
+
+      users:
+        - name: cephuser
+          primary-group: cephuser
+          sudo: ALL=(root) NOPASSWD:ALL
+          shell: /bin/bash
+        - name: root
+
+      packages:
+        - lvm2
+        - chrony
+        - yum-utils
+        - podman
+        - wget
+
+      runcmd:
+        - touch /ceph-qa-ready
+
+# Supported image keys -> image sources. Values are CDI DataVolume sources:
+#   - datasource://<namespace>/<name>   (a CDI DataSource; full URL required)
+#   - https://...                       (HTTP source)
+#   - docker://... or a registry path   (registry source)
+# `default` is the fallback when neither the SUT config nor --image pins one.
+# Image keys are resolved here; there is no separate `datasources` map.
+images:
+  default: datasource://cephci/rhel-102-server-amd64-kvm
+  rhel-latest: datasource://cephci/rhel-102-server-amd64-kvm
+  rhel-102: datasource://cephci/rhel-102-server-amd64-kvm
+  rhel-98: datasource://cephci/rhel-98-server-amd64-kvm
