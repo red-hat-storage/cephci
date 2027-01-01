@@ -381,6 +381,32 @@ All parsers are pure module-level functions; the pack tests
 installer/cluster nodes, including the crash-watcher once-only
 semantics, the MDS up:resolve flag, and the mirror pid-change watchdog.
 
+### Harness self-timing + orch-wedge detection (HRN-A4)
+
+Audit T5's two blind spots are closed: the 83696–83704 "poll succeeded,
+took four minutes" shape and 21431's SSH→agent-switch orch wedge used
+to run undetected until timeouts.
+
+- **PollTimer** (scale_helpers): every monitor poll — health detail,
+  mgr dump, orch ps, the mgr-host ps, orch status, agent-stats — is
+  timed and lands in per-command p50/p99/max summaries. A poll slower
+  than `poll_stall_warn_sec` (default 120 s, 0 disables) logs a POLL
+  STALL and records it as a stall event. Stalls are alerts/evidence by
+  default; turning them into a case gate is a per-profile A6 decision.
+- **OrchWedgeProbe** (scale_burst_ops, rides the orch-status poller at
+  `orch_wedge_poll_sec`/300 s): reads the active mgr's
+  `dump_ops_in_flight` on its host (via `cephadm enter`) and alerts when
+  the oldest op stuck `queued for module` exceeds
+  `orch_wedge_queue_age_sec` (default 900 s) — the state string comes
+  from MgrOpRequest itself, so this is the literal 21431 signature.
+  Best effort: when the surface is unavailable on a deployment the probe
+  records an absent sample and the poll-duration stall alert remains
+  the primary signal.
+- Every case report gains `poll_latencies` (monitor/orch/agent_stats
+  p50/p99/max + stall events) and `orch_wedge` (probe summary +
+  events). `parse_ops_in_flight` handles both the JSON-formatter and
+  text-table TrackedOp dump forms (pure, unit-tested).
+
 Topology numbers come from the cluster conf (roles + `location` zone
 labels); `scale.*` in the suite yaml only carries counts/knobs for
 verification and timeouts, so the 249 and 591 suites differ only in those

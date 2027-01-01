@@ -82,6 +82,66 @@ class HealthSample:
     capacity_codes: Optional[List[str]] = None
 
 
+class PollTimer:
+    """HRN-A4: per-poll duration stats with stall alerts (audit T5).
+
+    Every monitor poll wraps its fabric call in ``timed()``; durations
+    land in the per-command p50/p99/max summary, and a poll slower than
+    ``warn_sec`` raises a stall event - the "poll succeeded, took four
+    minutes" failure shape (mgr 83696-83704) must be visible in the
+    artifacts, not just the success bit. A stall is an ALERT by default
+    (logged + recorded); turning it into a case gate is A6's call, made
+    per profile.
+    """
+
+    def __init__(self, name: str, warn_sec: float = 120.0):
+        self.name = name
+        self.warn_sec = float(warn_sec or 0)
+        self._lock = threading.Lock()
+        self._durations: Dict[str, List[float]] = {}
+        self.stalls: List[Dict[str, Any]] = []
+
+    def timed(self, label: str, fn, *args, **kwargs):
+        """Run fn, recording its duration under label; exceptions pass
+        through (the duration of a failed poll is still a signal)."""
+        t0 = time.monotonic()
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            self.record(label, time.monotonic() - t0)
+
+    def record(self, label: str, duration: float) -> None:
+        with self._lock:
+            self._durations.setdefault(label, []).append(duration)
+        if self.warn_sec and duration > self.warn_sec:
+            event = {"ts": utc_now(), "poll": label, "duration_sec": round(duration, 2)}
+            with self._lock:
+                self.stalls.append(event)
+            log.warning(
+                "POLL STALL: {0} took {1:.1f}s (> {2:.0f}s threshold) - mgr "
+                "CLI stall class (83696-83704)".format(label, duration, self.warn_sec)
+            )
+
+    def summary(self) -> Dict[str, Any]:
+        with self._lock:
+            durations = {k: sorted(v) for k, v in self._durations.items()}
+            stalls = list(self.stalls)
+        out: Dict[str, Any] = {}
+        for label, values in durations.items():
+            out[label] = {
+                "n": len(values),
+                "p50": round(values[len(values) // 2], 3) if values else None,
+                "p99": (
+                    round(values[min(int(len(values) * 0.99), len(values) - 1)], 3)
+                    if values
+                    else None
+                ),
+                "max": round(values[-1], 3) if values else None,
+            }
+        out["stalls"] = stalls
+        return out
+
+
 @dataclass
 class MgrRssSample:
     ts: str
@@ -129,10 +189,13 @@ class BackgroundMonitor:
         # monitor exactly as before (the built-in mgr path is untouched -
         # the TC-B* gates consume it)
         packs: Optional[List[DaemonPack]] = None,
+        # HRN-A4: poll-duration stall alerts; 0 disables
+        poll_stall_warn_sec: float = 120.0,
     ):
         self.installer = installer
         self.ceph_cluster = ceph_cluster
         self.pmon = PackMonitor(list(packs)) if packs else None
+        self.poll_timer = PollTimer("monitor", poll_stall_warn_sec)
         self.health_interval = health_interval
         self.rss_interval = rss_interval
         self.watch_health = watch_health
@@ -196,6 +259,10 @@ class BackgroundMonitor:
         """Per-daemon pack summaries for the case report ({} w/o packs)."""
         return self.pmon.summaries() if self.pmon else {}
 
+    def poll_summary(self) -> Dict[str, Any]:
+        """A4.1: poll-duration p50/p99/max + stall events for the report."""
+        return self.poll_timer.summary()
+
     def agent_down_events(self) -> List[HealthSample]:
         with self._lock:
             return [s for s in self.health_samples if s.agent_down]
@@ -244,7 +311,11 @@ class BackgroundMonitor:
             self._stop.wait(1.0)
 
     def _sample_health(self) -> None:
-        out, _ = shell(self.installer, "ceph health detail -f json")
+        # A4.1: every poll is timed - a slow-but-successful poll is the
+        # 83696-83704 failure shape
+        out, _ = self.poll_timer.timed(
+            "ceph health detail", shell, self.installer, "ceph health detail -f json"
+        )
         health = json.loads(out)
         checks = health.get("checks", {}) or {}
         agent = checks.get(AGENT_HEALTH_WARNING)
@@ -280,12 +351,19 @@ class BackgroundMonitor:
             self.health_samples.append(sample)
 
     def _sample_rss(self) -> None:
-        mgr_out, _ = shell(self.installer, "ceph mgr dump -f json")
+        mgr_out, _ = self.poll_timer.timed(
+            "ceph mgr dump", shell, self.installer, "ceph mgr dump -f json"
+        )
         dump = json.loads(mgr_out)
         active = dump.get("active_name", "")
         active_addrs = dump.get("active_addrs", {}) or {}
         # Find hostname for active mgr via orch ps
-        mgr_ps_out, _ = shell(self.installer, "ceph orch ps --daemon-type mgr -f json")
+        mgr_ps_out, _ = self.poll_timer.timed(
+            "ceph orch ps",
+            shell,
+            self.installer,
+            "ceph orch ps --daemon-type mgr -f json",
+        )
         mgrs = json.loads(mgr_ps_out)
         hostname = ""
         for m in mgrs:
@@ -309,7 +387,9 @@ class BackgroundMonitor:
             node = get_node_for_host(self.ceph_cluster, hostname)
             if node is not None:
                 # Match mantle sample_mgr_proc.sh: pgrep ceph-mgr RSS
-                out, _ = node.exec_command(
+                out, _ = self.poll_timer.timed(
+                    "ps ceph-mgr",
+                    node.exec_command,
                     sudo=True,
                     cmd=(
                         "pid=$(pgrep -n -x ceph-mgr || true); "

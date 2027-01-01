@@ -45,6 +45,7 @@ from cephadm_agent.utils.collate_scale_timings import (
 from cephadm_agent.utils.daemon_packs import build_monitor_packs
 from cephadm_agent.utils.scale_helpers import (
     BackgroundMonitor,
+    PollTimer,
     TimingRecord,
     get_active_mgr_hostname,
     online_hostnames,
@@ -542,6 +543,185 @@ def retarget_sample_hosts(
 # ---------------------------------------------------------------------------
 
 
+# ---------------------------------------------------------------------------
+# HRN-A4: orch-wedge detection (audit T5, 21431's shape)
+# ---------------------------------------------------------------------------
+
+
+def parse_ops_in_flight(text: str) -> Dict[str, Any]:
+    """`ceph daemon mgr.X dump_ops_in_flight` -> the wedge view (pure).
+
+    Handles both the JSON-formatter output and the text-table form of the
+    TrackedOp dump. A mgr CLI op stuck with the ``queued for module``
+    state (MgrOpRequest::_get_state_string surfaces it inside the op's
+    description) means the cephadm module is wedged; ``age`` is the
+    wall-clock seconds since that op was initiated - 21431's
+    SSH->agent-switch wedge shows up here as an ever-growing age.
+    """
+    ops: List[Dict[str, Any]] = []
+    stripped = (text or "").strip()
+    if stripped.startswith("{"):
+        try:
+            data = json.loads(stripped)
+            root = data.get("ops_in_flight", {}) or {}
+            for op in root.get("ops", []) or data.get("ops", []) or []:
+                ops.append(
+                    {
+                        "description": str(op.get("description", "")),
+                        "age": op.get("age"),
+                    }
+                )
+        except ValueError:
+            ops = []
+    if not ops and stripped:
+        # text form: blocks open at 'description:' and carry an 'age:' line
+        current: Optional[Dict[str, Any]] = None
+        for line in stripped.splitlines():
+            key, _, val = line.strip().partition(": ")
+            if key == "description":
+                if current:
+                    ops.append(current)
+                current = {"description": val, "age": None}
+            elif key == "age" and current is not None:
+                try:
+                    current["age"] = float(val)
+                except ValueError:
+                    pass
+        if current:
+            ops.append(current)
+    queued = [o for o in ops if "queued for module" in o["description"]]
+    ages = [float(o["age"]) for o in queued if o["age"] is not None]
+    return {
+        "num_ops": len(ops),
+        "queued_for_module_ops": len(queued),
+        "max_queued_for_module_age_sec": max(ages) if ages else None,
+        "absent": not stripped,
+    }
+
+
+class OrchWedgeProbe:
+    """A4.2: alerts when the active mgr has an op stuck queued for module.
+
+    Best effort by design: the probe reads the mgr's dump_ops_in_flight
+    on the active mgr's host (via cephadm enter); when that surface is
+    unavailable on a deployment the poll-duration stall alert in
+    OrchestrationTimer remains the primary wedge signal. A wedged probe
+    never raises - it records an absent sample.
+    """
+
+    def __init__(
+        self,
+        installer,
+        ceph_cluster,
+        threshold_sec: float = 900.0,
+        interval: float = 300.0,
+    ):
+        self.installer = installer
+        self.ceph_cluster = ceph_cluster
+        self.threshold_sec = float(threshold_sec)
+        self.interval = float(interval)
+        self.samples: List[Dict[str, Any]] = []
+        self.events: List[Dict[str, Any]] = []
+        self._last_run = 0.0
+
+    def due(self, now: Optional[float] = None) -> bool:
+        return (now or time.time()) - self._last_run >= self.interval
+
+    def _active_mgr(self) -> Tuple[str, str, str]:
+        """(active_name, daemon_id, hostname) via the ceph CLI."""
+        try:
+            out, _ = shell_t(self.installer, "ceph mgr dump -f json", 300)
+            active = json.loads(out or "{}").get("active_name", "")
+        except Exception:
+            return "", "", ""
+        try:
+            out, _ = shell_t(
+                self.installer, "ceph orch ps --daemon-type mgr -f json", 300
+            )
+            mgrs = json.loads(out or "[]")
+        except Exception:
+            return active, "", ""
+        for m in mgrs:
+            if m.get("daemon_id") == active or m.get("is_active"):
+                return active, str(m.get("daemon_id", "")), str(m.get("hostname", ""))
+        if active:
+            for m in mgrs:
+                if (
+                    active.startswith(m.get("hostname", ""))
+                    or m.get("hostname", "") in active
+                ):
+                    return (
+                        active,
+                        str(m.get("daemon_id", "")),
+                        str(m.get("hostname", "")),
+                    )
+        return active, "", ""
+
+    def probe(self) -> Dict[str, Any]:
+        self._last_run = time.time()
+        sample: Dict[str, Any] = {
+            "t": time.time(),
+            "ts": utc_now(),
+            "active_mgr": "",
+            "num_ops": None,
+            "queued_for_module_ops": None,
+            "wedge_age_sec": None,
+            "absent": True,
+        }
+        active, daemon_id, hostname = self._active_mgr()
+        sample["active_mgr"] = active
+        node = (
+            get_node_for_host(self.ceph_cluster, hostname)
+            if (daemon_id and hostname)
+            else None
+        )
+        if node is not None:
+            try:
+                out, _ = node.exec_command(
+                    sudo=True,
+                    cmd=(
+                        "cephadm enter --name mgr.{0} -- ceph daemon mgr.{0} "
+                        "dump_ops_in_flight 2>/dev/null"
+                    ).format(daemon_id),
+                    timeout=120,
+                    check_ec=False,
+                )
+                sample.update(parse_ops_in_flight(out or ""))
+                sample["wedge_age_sec"] = sample.get("max_queued_for_module_age_sec")
+            except Exception as exc:
+                log.info("orch wedge probe unavailable: {0}".format(exc))
+        self.samples.append(sample)
+        age = sample.get("wedge_age_sec")
+        if age is not None and age > self.threshold_sec:
+            event = {
+                "ts": utc_now(),
+                "active_mgr": active,
+                "queued_age_sec": round(age, 1),
+                "queued_ops": sample.get("queued_for_module_ops"),
+            }
+            self.events.append(event)
+            log.warning(
+                "ORCH WEDGE: oldest op queued for module on {0} is {1:.0f}s old "
+                "(> {2:.0f}s) - 21431's shape".format(active, age, self.threshold_sec)
+            )
+        return sample
+
+    def summary(self) -> Dict[str, Any]:
+        max_age = None
+        for s in self.samples:
+            if s.get("wedge_age_sec") is not None:
+                max_age = (
+                    s["wedge_age_sec"]
+                    if max_age is None
+                    else max(max_age, s["wedge_age_sec"])
+                )
+        return {
+            "probes": len(self.samples),
+            "events": list(self.events),
+            "max_queued_for_module_age_sec": max_age,
+        }
+
+
 class OrchestrationTimer:
     """
     Records the wall time of every orchestration operation.
@@ -552,10 +732,19 @@ class OrchestrationTimer:
     explicit ops are visible in the artifacts.
     """
 
-    def __init__(self, installer, interval: float = 30.0, cmd_timeout: float = 14400):
+    def __init__(
+        self,
+        installer,
+        interval: float = 30.0,
+        cmd_timeout: float = 14400,
+        poll_stall_warn_sec: float = 120.0,
+        wedge_probe: Optional[OrchWedgeProbe] = None,
+    ):
         self.installer = installer
         self.interval = interval
         self.cmd_timeout = cmd_timeout
+        self.poll_timer = PollTimer("orch", poll_stall_warn_sec)
+        self.wedge_probe = wedge_probe
         self.ops: List[TimingRecord] = []
         self.status_samples: List[Dict[str, Any]] = []
         self._lock = threading.Lock()
@@ -649,14 +838,28 @@ class OrchestrationTimer:
             ],
         }
 
+    def _poll_once(self) -> None:
+        """One orch-status poll, timed (A4.1); the wedge probe rides along
+        at its own cadence (A4.2). The poll keeps its 120 s timeout so a
+        wedged orchestrator cannot wedge the poller too."""
+        out, _ = self.poll_timer.timed(
+            "ceph orch status", shell_t, self.installer, "ceph orch status -f json", 120
+        )
+        status = json.loads(out) if out.strip() else {}
+        status["ts"] = utc_now()
+        with self._lock:
+            self.status_samples.append(status)
+        if self.wedge_probe is not None and self.wedge_probe.due():
+            self.wedge_probe.probe()
+
+    def poll_summary(self) -> Dict[str, Any]:
+        """A4.1: poll-duration p50/p99/max + stall events."""
+        return self.poll_timer.summary()
+
     def _poll_loop(self) -> None:
         while not self._stop.is_set():
             try:
-                out, _ = shell_t(self.installer, "ceph orch status -f json", 120)
-                status = json.loads(out) if out.strip() else {}
-                status["ts"] = utc_now()
-                with self._lock:
-                    self.status_samples.append(status)
+                self._poll_once()
             except Exception as exc:
                 log.warning("orch status poll failed: {0}".format(exc))
             self._stop.wait(self.interval)
@@ -745,10 +948,17 @@ class AgentStatsSampler:
     CLI (available=False) instead of failing.
     """
 
-    def __init__(self, installer, interval: float = 60.0, cmd_timeout: float = 300.0):
+    def __init__(
+        self,
+        installer,
+        interval: float = 60.0,
+        cmd_timeout: float = 300.0,
+        poll_stall_warn_sec: float = 120.0,
+    ):
         self.installer = installer
         self.interval = interval
         self.cmd_timeout = cmd_timeout
+        self.poll_timer = PollTimer("agent_stats", poll_stall_warn_sec)
         self.samples: List[Dict[str, Any]] = []
         self.poll_failures = 0
         self._reset_supported = True
@@ -801,14 +1011,25 @@ class AgentStatsSampler:
         )
 
     def snapshot_once(self) -> Dict[str, Any]:
-        """One-shot poll (used by TCs at key moments); also cached here."""
-        out, _ = shell_t(
-            self.installer, "ceph cephadm agent-stats -f json", self.cmd_timeout
+        """One-shot poll (used by TCs at key moments); also cached here.
+        Timed (A4.1): the agent-stats CLI goes through the active mgr, so
+        a slow poll is the same 83696-83704 stall class as a slow health
+        poll."""
+        out, _ = self.poll_timer.timed(
+            "ceph cephadm agent-stats",
+            shell_t,
+            self.installer,
+            "ceph cephadm agent-stats -f json",
+            self.cmd_timeout,
         )
         stats = json.loads(out) if out.strip() else {}
         with self._lock:
             self.samples.append(stats)
         return stats
+
+    def poll_summary(self) -> Dict[str, Any]:
+        """A4.1: poll-duration p50/p99/max + stall events."""
+        return self.poll_timer.summary()
 
     def first(self) -> Dict[str, Any]:
         with self._lock:
@@ -2113,14 +2334,27 @@ def run_burst_case(
         # HRN-A3: opt-in per-daemon packs (scale.monitor_packs list);
         # absent key -> no packs -> existing suites unchanged
         packs=build_monitor_packs(ceph_cluster, installer, scale),
+        # HRN-A4: poll-duration stall alerts (0 disables)
+        poll_stall_warn_sec=float(scale.get("poll_stall_warn_sec", 120) or 0),
     )
     orch = OrchestrationTimer(
         installer,
         interval=float(scale["orch_status_poll_sec"]),
         cmd_timeout=float(scale["orch_cmd_timeout"]),
+        poll_stall_warn_sec=float(scale.get("poll_stall_warn_sec", 120) or 0),
+        # HRN-A4: orch-wedge detection - an op stuck queued-for-module on
+        # the active mgr (21431's shape); alert above the age threshold
+        wedge_probe=OrchWedgeProbe(
+            installer,
+            ceph_cluster,
+            threshold_sec=float(scale.get("orch_wedge_queue_age_sec", 900) or 0),
+            interval=float(scale.get("orch_wedge_poll_sec", 300)),
+        ),
     )
     agent_stats = AgentStatsSampler(
-        installer, interval=float(scale["agent_stats_poll_sec"])
+        installer,
+        interval=float(scale["agent_stats_poll_sec"]),
+        poll_stall_warn_sec=float(scale.get("poll_stall_warn_sec", 120) or 0),
     )
     # re-measure per case: zero the mgr-side agent-stats window so the
     # case summary's first->last deltas describe this case, not the whole
@@ -2140,6 +2374,14 @@ def run_burst_case(
         results["orch_ops_summary"] = orch.ops_summary()
         results["agent_stats"] = agent_stats.summary()
         results["pack_summaries"] = monitor.pack_summaries()
+        # HRN-A4: poll latency p50/p99/max per command + stall events, and
+        # the orch-wedge view - the 83696-83704 / 21431 evidence
+        results["poll_latencies"] = {
+            "monitor": monitor.poll_summary(),
+            "orch": orch.poll_summary(),
+            "agent_stats": agent_stats.poll_summary(),
+        }
+        results["orch_wedge"] = orch.wedge_probe.summary() if orch.wedge_probe else {}
 
         # Enforce the gates BEFORE reporting/publishing so a failed case
         # produces exactly one report, carrying error=None only when the
