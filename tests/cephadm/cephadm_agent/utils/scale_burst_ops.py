@@ -1221,7 +1221,39 @@ def worker_paths(node) -> Dict[str, str]:
     }
 
 
+def check_transport_pinned(cfg: Dict[str, Any]) -> None:
+    """A1.8 / audit T9: perf-ladder profiles must never run on rados.
+
+    RadosStore shells out to the ``rados`` CLI per op - it measures
+    subprocess overhead, not the protocol under test - so a ladder run
+    configured for the rados fallback is a config error, not a perf
+    result. Suites set ``perf_ladder: true`` in the worker config (or the
+    suite-level ``scale.perf_ladder`` knob mapped into it); this fails at
+    deployment time, before any worker starts.
+    """
+    if cfg.get("perf_ladder") and cfg.get("transport") == "rados":
+        raise RuntimeError(
+            "perf ladder profiles must pin transport s3/nfs (audit T9): "
+            "rados shells out per op and measures subprocess overhead, "
+            "not the protocol under test"
+        )
+
+
+def transport_gate_from_stats(stats: Dict[str, Any]) -> Optional[str]:
+    """Post-run view of the T9 pin for a perf-ladder worker.
+
+    Returns a failure reason when the worker's stats show the rados
+    fallback was used despite the pin, else None. The ladder phases (A6)
+    call this per worker when collecting step artifacts; the transport is
+    recorded in every stats flush.
+    """
+    if stats.get("transport") == "rados":
+        return "rados transport used on a perf-ladder profile (T9 pin)"
+    return None
+
+
 def start_worker(node, cfg: Dict[str, Any]) -> None:
+    check_transport_pinned(cfg)
     push_worker_script(node)
     paths = worker_paths(node)
     write_remote_file(node, paths["config"], json.dumps(cfg, indent=2))

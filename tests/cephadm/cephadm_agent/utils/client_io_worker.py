@@ -12,11 +12,16 @@ mode file (plain text):
                       accumulated ``fill_bytes_written`` carries over)
     steady          - mixed IO: ``read_ratio`` (default 0.7) reads of
                       previously written objects, the rest new writes
-    steady read=<r> delete=<d>
-                    - same, applying the read/write mix and/or the delete
-                      ratio (per steady iteration, after the read/write op,
-                      a previously written object is deleted with
-                      probability <d>) until the next directive line
+    steady read=<r> delete=<d> list=<l> burst=<on>/<off>
+                    - same, applying the read/write mix, the delete ratio
+                      (per steady iteration, after the read/write op, a
+                      previously written object is deleted with probability
+                      <d>), the listing ratio (with probability <l> the
+                      iteration lists the namespace instead of a
+                      read/write, timed under the "list" op type), and/or a
+                      burst/idle duty cycle (<on> seconds of ops then <off>
+                      seconds idle, per op thread) until the next directive
+                      line
     stop            - exit cleanly after writing final stats
 
 Bare mode words keep the previous knob values; a line is applied once (when
@@ -66,6 +71,38 @@ inline loop (exact fill limits, no read/delete races); above 1, the fill
 limit may overshoot by up to one object per thread, and a racing read can
 surface a just-deleted object as a NoSuchKey error - documented
 concurrency semantics, not bugs.
+
+Workload profile knobs (config JSON, all optional):
+
+    object_size / object_size_range
+                    fixed or [lo, hi] random write sizes. Large payloads
+                    (> 64 KiB) are built from a repeating 1 MiB random
+                    seed block with a per-op salt instead of os.urandom
+                    per op, so 64 MiB large-file streams (the ladder's
+                    large-file profile is object_size=67108864) stay cheap
+                    in CPU and RAM. NOTE: such payloads are compressible -
+                    a pool with compression enabled would overstate
+                    throughput (none of our shapes use one).
+    shared_read_target / shared_read_size
+                    hot-object mode (G6): every steady read targets this
+                    one object instead of the random index. The worker
+                    provisions it at init if missing (idempotent; across
+                    the fleet the last writer wins) with shared_read_size
+                    bytes (default 64 MiB). Reads of it count as steady
+                    reads and additionally in ``steady_ops_read_hot`` so
+                    the per-step amplification is visible.
+    access_skew_alpha
+                    Pareto rank-skew over the steady read index (A1.7):
+                    1.0 (default) is uniform; larger values concentrate
+                    reads on the head of the index (alpha ~= 7 gives an
+                    80/20 split). Applies to reads only - delete victims
+                    stay uniform.
+    list_prefix / list_delimiter / list_cap
+                    filters for the listing op: key/directory prefix
+                    (default "obj-", the worker's own namespace), S3
+                    delimiter for common-prefix grouping (ignored on
+                    nfs/rados), and a per-op entry cap (0 = unbounded,
+                    which is the G7 full-listing measurement).
 """
 
 from __future__ import annotations
@@ -275,6 +312,40 @@ def timed_op(latency, op_type, fn, *args):
         latency.record(op_type, time.monotonic() - start)
 
 
+def skewed_choice(rng, items, alpha):
+    """Pick from ``items`` with a Pareto rank skew (A1.7); head is hottest.
+
+    ``alpha`` = 1.0 is uniform; larger values concentrate picks on the
+    head of the list (alpha ~= 7 gives an 80/20 split over the first 20%
+    of the index). Bounded and pure, so the unit tests can pin the
+    distribution with a seeded rng.
+    """
+    if not items:
+        return None
+    if alpha > 1.0:
+        idx = int(len(items) * (1.0 - rng.random() ** (1.0 / alpha)))
+        return items[min(idx, len(items) - 1)]
+    return rng.choice(items)
+
+
+def build_payload(seed_block, size):
+    """Payload of exactly ``size`` bytes for one write (A1.5).
+
+    Small payloads (<= 64 KiB, the small-file ladder profile) keep
+    os.urandom per op. Larger ones repeat the 1 MiB random seed block with
+    a per-op 32-byte salt - os.urandom at 64 MiB per op costs ~0.5 s of
+    client CPU and RAM that the measured protocol path never sees. The
+    repeating content is compressible; none of our shapes enable pool
+    compression (docstring notes this).
+    """
+    if size <= 65536:
+        return os.urandom(size)
+    reps, rem = divmod(size, len(seed_block))
+    blob = bytearray(seed_block * reps + seed_block[:rem])
+    blob[:32] = os.urandom(32)
+    return bytes(blob)
+
+
 def load_json(path, default):
     try:
         with open(path, "r", encoding="utf-8") as fh:
@@ -297,12 +368,13 @@ def parse_mode_line(value):
     Grammar (all knobs optional, order-free after the mode word):
 
         fill [ +<bytes> ]
-        steady [ read=<ratio> ] [ delete=<ratio> ]
+        steady [ read=<ratio> ] [ delete=<ratio> ] [ list=<ratio> ]
+               [ burst=<on_seconds>/<off_seconds> ]
         stop
 
     Override keys: fill_delta (bytes added to this worker's fill limit),
-    read_ratio, delete_ratio. A bare mode word carries no overrides, so the
-    worker keeps its current knob values.
+    read_ratio, delete_ratio, list_ratio, burst_on, burst_off. A bare mode
+    word carries no overrides, so the worker keeps its current knob values.
     """
     parts = value.split()
     if not parts or parts[0] not in ("fill", "steady", "stop"):
@@ -336,6 +408,12 @@ def parse_mode_line(value):
                     overrides["read_ratio"] = float(raw)
                 elif key == "delete":
                     overrides["delete_ratio"] = float(raw)
+                elif key == "list":
+                    overrides["list_ratio"] = float(raw)
+                elif key == "burst":
+                    on_raw, _, off_raw = raw.partition("/")
+                    overrides["burst_on"] = float(on_raw)
+                    overrides["burst_off"] = float(off_raw)
             except ValueError:
                 pass
         i += 1
@@ -386,6 +464,15 @@ class NfsStore(object):
         os.replace(tmp, final)
         return name
 
+    def put_named(self, name, data):
+        """Write a caller-chosen name (hot-object provisioning)."""
+        tmp = os.path.join(self.dir, ".{0}.tmp".format(name))
+        final = os.path.join(self.dir, name)
+        with open(tmp, "wb") as fh:
+            fh.write(data)
+        os.replace(tmp, final)
+        return name
+
     def read(self, name):
         with open(os.path.join(self.dir, name), "rb") as fh:
             return fh.read()
@@ -399,6 +486,22 @@ class NfsStore(object):
         except OSError:
             names = []
         return sorted(names)[:cap]
+
+    def list_op(self, prefix, delimiter, cap):
+        """Streaming listing (A1.4): count matching entries, never
+        materializing the directory (G7's 1M/10M/100M axis). The
+        delimiter argument is ignored on this transport."""
+        count = 0
+        try:
+            with os.scandir(self.dir) as entries:
+                for entry in entries:
+                    if entry.name.startswith(prefix):
+                        count += 1
+                        if cap and count >= cap:
+                            break
+        except OSError:
+            pass
+        return count
 
 
 class S3Store(object):
@@ -449,6 +552,10 @@ class S3Store(object):
         self.client.put_object(Bucket=self.bucket, Key=name, Body=data)
         return name
 
+    def put_named(self, name, data):
+        self.client.put_object(Bucket=self.bucket, Key=name, Body=data)
+        return name
+
     def read(self, name):
         resp = self.client.get_object(Bucket=self.bucket, Key=name)
         return resp["Body"].read()
@@ -466,6 +573,26 @@ class S3Store(object):
                 break
             kwargs["ContinuationToken"] = resp.get("NextContinuationToken")
         return names[:cap]
+
+    def list_op(self, prefix, delimiter, cap):
+        """Streaming listing (A1.4): paginate list_objects_v2 with the
+        prefix/delimiter filters, counting entries across pages without
+        materializing them. With a delimiter, rolled-up CommonPrefixes
+        count as entries too (G7's prefix/delimiter axis)."""
+        count = 0
+        kwargs = {"Bucket": self.bucket, "Prefix": prefix}
+        if delimiter:
+            kwargs["Delimiter"] = delimiter
+        while True:
+            resp = self.client.list_objects_v2(**kwargs)
+            count += len(resp.get("Contents", []))
+            if delimiter:
+                count += len(resp.get("CommonPrefixes", []))
+            if not resp.get("IsTruncated"):
+                return count
+            if cap and count >= cap:
+                return count
+            kwargs["ContinuationToken"] = resp.get("NextContinuationToken")
 
 
 class RadosStore(object):
@@ -499,6 +626,16 @@ class RadosStore(object):
             os.unlink(path)
         return name
 
+    def put_named(self, name, data):
+        fd, path = tempfile.mkstemp(prefix="burst-")
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(data)
+            self._rados(["put", name, path])
+        finally:
+            os.unlink(path)
+        return name
+
     def read(self, name):
         fd, path = tempfile.mkstemp(prefix="burst-")
         os.close(fd)
@@ -511,6 +648,35 @@ class RadosStore(object):
 
     def delete(self, name):
         self._rados(["rm", name])
+
+    def list_op(self, prefix, delimiter, cap):
+        """Streaming listing (A1.4) over ``rados ls`` output, filtered by
+        prefix client-side (the CLI has no server-side prefix flag) and
+        never materialized. Delimiter is ignored on this transport."""
+        count = 0
+        try:
+            proc = subprocess.Popen(
+                ["rados", "-p", self.pool, "ls"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+            )
+        except OSError as exc:
+            raise RuntimeError(
+                "rados CLI unavailable on this client ({0}); install "
+                "ceph-common on the client or use the s3 transport".format(exc)
+            )
+        try:
+            for line in proc.stdout:
+                if line.strip().startswith(prefix):
+                    count += 1
+                    if cap and count >= cap:
+                        break
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+            proc.wait()
+        return count
 
     def list_names(self, cap):
         try:
@@ -577,9 +743,25 @@ def main():
     error_stats = ErrorStats(int(cfg.get("error_ring_size", 16)))
     # A1.2: op threads per worker (1 = the historical serial worker)
     concurrency = max(1, int(cfg.get("concurrency", 1)))
+    # A1.3: hot-object mode (G6) - all steady reads target this object
+    shared_target = str(cfg.get("shared_read_target") or "")
+    shared_size = int(cfg.get("shared_read_size", 64 * 1024 * 1024))
+    # A1.4: listing-op knobs (G7's 1M/10M/100M axis)
+    list_prefix = str(cfg.get("list_prefix", "obj-"))
+    list_delimiter = str(cfg.get("list_delimiter", ""))
+    list_cap = int(cfg.get("list_cap", 0))
+    # A1.7: Pareto rank-skew over the read index (1.0 = uniform)
+    skew_alpha = float(cfg.get("access_skew_alpha", 1.0))
+    # A1.5: large payloads repeat this 1 MiB random seed block instead of
+    # paying os.urandom per op
+    seed_block = os.urandom(min(max(size_hi, 1024), 1024 * 1024))
+    # steady mix knobs settable from the mode file (director owns rebinding)
+    list_ratio = 0.0
+    burst_on = 0.0
+    burst_off = 0.0
 
     def next_blob(rng):
-        return os.urandom(rng.randint(size_lo, size_hi))
+        return build_payload(seed_block, rng.randint(size_lo, size_hi))
 
     stats = {
         "version": STATS_VERSION,
@@ -591,16 +773,26 @@ def main():
         "updated_at": time.time(),
         "read_ratio": read_ratio,
         "delete_ratio": delete_ratio,
+        "list_ratio": list_ratio,
+        "burst_on_s": burst_on,
+        "burst_off_s": burst_off,
         "fill_ops_write": 0,
         "fill_bytes_written": 0,
         "steady_ops_read": 0,
+        "steady_ops_read_hot": 0,
         "steady_ops_write": 0,
         "steady_ops_delete": 0,
+        "steady_ops_list": 0,
+        "steady_list_entries": 0,
+        "last_list_entries": 0,
         "steady_bytes_read": 0,
         "steady_bytes_written": 0,
         "errors": 0,
         "last_error": "",
         "objects": 0,
+        "shared_read_target": shared_target,
+        "shared_read_target_provisioned": False,
+        "access_skew_alpha": skew_alpha,
         "latency": latency.snapshot(),
         "error_stats": error_stats.snapshot(),
     }
@@ -650,6 +842,20 @@ def main():
         # non-fatal (usually 'bucket already exists'), kept for triage
         stats["last_error"] = "bucket setup: {0}".format(setup_error)
 
+    if shared_target:
+        # A1.3: provision the shared read target if missing. Idempotent:
+        # across the fleet every worker that finds it absent writes it,
+        # last writer wins. A provisioning failure is not fatal here - the
+        # per-op read will surface it in the error taxonomy.
+        try:
+            store.read(shared_target)
+        except Exception:
+            try:
+                store.put_named(shared_target, build_payload(seed_block, shared_size))
+                stats["shared_read_target_provisioned"] = True
+            except Exception as exc:
+                record_error(exc, "init")
+
     # Stagger worker starts so 15-30 clients do not act in lockstep.
     time.sleep(random.uniform(0, float(cfg.get("start_jitter_max", 10))))
 
@@ -690,9 +896,37 @@ def main():
                 stats["objects"] = len(names)
 
     def steady_unit(rng):
+        # A1.4: with probability list_ratio the iteration is a namespace
+        # listing instead of a read/write (G7's admin/listing axis)
+        if list_ratio and rng.random() < list_ratio:
+            try:
+                count = timed_op(
+                    latency,
+                    "list",
+                    store.list_op,
+                    list_prefix,
+                    list_delimiter,
+                    list_cap,
+                )
+            except Exception as exc:
+                record_error(exc, "list")
+                time.sleep(1)
+                return
+            with stats_lock:
+                stats["steady_ops_list"] += 1
+                stats["steady_list_entries"] += count
+                stats["last_list_entries"] = count
+            return
         with index_lock:
-            do_read = bool(names) and rng.random() < read_ratio
-            target = rng.choice(names) if do_read else None
+            if shared_target:
+                # A1.3: hot-object mode - every read targets the shared
+                # object, independent of the local index
+                do_read = rng.random() < read_ratio
+                target = shared_target
+            else:
+                do_read = bool(names) and rng.random() < read_ratio
+                # A1.7: Pareto rank-skew over the read index
+                target = skewed_choice(rng, names, skew_alpha) if do_read else None
         if do_read:
             try:
                 blob = timed_op(latency, "read", store.read, target)
@@ -703,6 +937,8 @@ def main():
             with stats_lock:
                 stats["steady_ops_read"] += 1
                 stats["steady_bytes_read"] += len(blob)
+                if shared_target:
+                    stats["steady_ops_read_hot"] += 1
         else:
             data = next_blob(rng)
             try:
@@ -753,10 +989,26 @@ def main():
         # own RNG: threads share nothing random, so concurrent draws never
         # interleave on one generator
         rng = random.Random()
+        # A1.7: burst/idle duty-cycle state (steady only) - <on> seconds of
+        # ops, then <off> seconds idle, repeating; 0/0 disables it
+        burst_on_phase = True
+        burst_deadline = None
         while not stop_event.is_set():
             current = mode
             if current == "stop":
                 break
+            if current == "steady" and (burst_on or burst_off):
+                now = time.monotonic()
+                if burst_deadline is None:
+                    burst_deadline = now + (burst_on if burst_on_phase else burst_off)
+                elif now >= burst_deadline:
+                    burst_on_phase = not burst_on_phase
+                    burst_deadline = now + (burst_on if burst_on_phase else burst_off)
+                if not burst_on_phase:
+                    stop_event.wait(min(0.5, burst_deadline - now))
+                    continue
+            else:
+                burst_deadline = None
             try:
                 if current == "fill":
                     fill_unit(rng)
@@ -783,10 +1035,12 @@ def main():
         while True:
             raw, new_mode, overrides = read_directives(mode_file, mode)
             # apply a directive line exactly once: the fill bump must not
-            # double-add while the same line sits in the mode file
+            # double-add while the same line sits in the mode file. Knobs
+            # are rebound BEFORE the mode so an op thread can never see
+            # the new mode with the previous step's mix (e.g. steady with
+            # list_ratio still 0 would run read/write ops mid-listing-step).
             if raw is not None and raw != last_raw:
                 last_raw = raw
-                mode = new_mode
                 if "fill_delta" in overrides:
                     fill_limit += overrides["fill_delta"]
                     stats["last_fill_bump_bytes"] = overrides["fill_delta"]
@@ -796,6 +1050,15 @@ def main():
                 if "delete_ratio" in overrides:
                     delete_ratio = overrides["delete_ratio"]
                     stats["delete_ratio"] = delete_ratio
+                if "list_ratio" in overrides:
+                    list_ratio = overrides["list_ratio"]
+                    stats["list_ratio"] = list_ratio
+                if "burst_on" in overrides:
+                    burst_on = overrides["burst_on"]
+                    burst_off = overrides["burst_off"]
+                    stats["burst_on_s"] = burst_on
+                    stats["burst_off_s"] = burst_off
+                mode = new_mode
             stats["mode"] = mode
             if mode == "stop":
                 break

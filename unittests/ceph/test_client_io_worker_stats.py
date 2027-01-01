@@ -8,6 +8,7 @@ the error detail ring, and timed_op's latency-even-on-failure contract.
 """
 
 import os
+import random
 import shutil
 import socket
 import sys
@@ -229,3 +230,95 @@ def test_s3_store_pool_sized_to_concurrency():
     config = store.client.meta.config
     assert config.max_pool_connections == 8  # max(8, concurrency)
     assert config.retries == {"total_max_attempts": 1, "mode": "standard"}
+
+
+def test_skewed_choice_distribution():
+    """A1.7: alpha=1 is uniform; larger alpha concentrates picks on the
+    head (alpha=7 -> the top decile takes roughly half the draws)."""
+    rng = random.Random(1234)
+    items = list(range(100))
+    assert w.skewed_choice(rng, [], 7.0) is None
+    head_uniform = sum(1 for _ in range(5000) if w.skewed_choice(rng, items, 1.0) < 10)
+    assert 300 <= head_uniform <= 700  # ~500 expected
+    head_skew = sum(1 for _ in range(5000) if w.skewed_choice(rng, items, 7.0) < 10)
+    assert head_skew >= 2000  # 1 - 0.9**7 ~= 0.52 expected
+    # bounds hold at extreme alpha
+    for _ in range(100):
+        pick = w.skewed_choice(rng, items, 50.0)
+        assert 0 <= pick < 100
+
+
+def test_build_payload():
+    """A1.5: small payloads (<= 64 KiB) stay os.urandom; larger ones
+    repeat the seed block with a per-op salt header."""
+    seed = os.urandom(65536)
+    small = w.build_payload(seed, 4096)
+    assert len(small) == 4096
+    size = 3 * 65536 + 5  # above the seed-block threshold
+    large1 = w.build_payload(seed, size)
+    large2 = w.build_payload(seed, size)
+    assert len(large1) == size
+    # body repeats the seed; only the 32-byte salt differs per op
+    assert large1[32:] == large2[32:]
+    assert large1[:32] != large2[:32]
+    # the second full seed copy (past the salted first copy) is intact
+    assert large1[65536 : 2 * 65536] == seed
+
+
+def test_nfs_store_list_op_prefix_and_cap():
+    """A1.4: streaming listing honours the prefix filter and the cap
+    without materializing the directory."""
+    d = tempfile.mkdtemp(prefix="worker-list-")
+    try:
+        store = w.NfsStore({"dir": d})
+        store.setup()
+        for i in range(5):
+            store.put_named("obj-{0}".format(i), b"x")
+        store.put_named("other-1", b"x")
+        assert store.list_op("obj-", "", 0) == 5
+        assert store.list_op("obj-", "", 3) == 3
+        assert store.list_op("other-", "", 0) == 1
+        assert store.list_op("missing-", "", 0) == 0
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+class _FakeS3Pages:
+    """Minimal list_objects_v2 stand-in serving preloaded pages."""
+
+    def __init__(self, pages):
+        self._pages = pages
+
+    def list_objects_v2(self, **kwargs):
+        return self._pages.pop(0)
+
+
+def test_s3_store_list_op_pagination_and_delimiter():
+    """A1.4: the listing op counts keys + common prefixes across pages
+    and stops early at the cap."""
+    store = object.__new__(w.S3Store)
+    store.bucket = "b"
+    store.client = _FakeS3Pages(
+        [
+            {
+                "Contents": [{"Key": "obj-1"}, {"Key": "obj-2"}],
+                "CommonPrefixes": [{"Prefix": "dir/"}],
+                "IsTruncated": True,
+                "NextContinuationToken": "t",
+            },
+            {"Contents": [], "CommonPrefixes": [], "IsTruncated": False},
+        ]
+    )
+    assert store.list_op("obj-", "/", 0) == 3
+    store.client = _FakeS3Pages(
+        [
+            {
+                "Contents": [{"Key": "obj-1"}, {"Key": "obj-2"}],
+                "CommonPrefixes": [],
+                "IsTruncated": True,
+                "NextContinuationToken": "t",
+            },
+        ]
+    )
+    # cap reached on the first page: pagination stops
+    assert store.list_op("obj-", "", 2) == 2
