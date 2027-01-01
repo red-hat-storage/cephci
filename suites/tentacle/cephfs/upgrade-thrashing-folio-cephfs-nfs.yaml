@@ -5,8 +5,21 @@
 # PURPOSE:
 #   Same 7-phase upgrade thrashing workflow as suites/tentacle/rados/
 #   upgrade-thrashing-folio.yaml, but services limited to CephFS + NFS
-#   (RGW/RBD/SMB/NVMeOF off). Use with mini-folio conf.
-#   Bootstrap 9.1z0 -> upgrade to 9.2 stable/released.
+#   (RGW/RBD/SMB/NVMeOF off). Prefer 3AZ zone-label conf:
+#     conf/tentacle/cephfs/upgrade-thrashing-folio-3az.yaml
+#   (fallback: conf/tentacle/rados/upgrade-thrashing-folio.yaml).
+#   Bootstrap uses apply-spec host location (zone zone1/zone2/zone3), same
+#   pattern as suites/tentacle/nfs/tier-2_nfs_test-3-AZ-Cluster.yaml.
+#   Bootstrap 9.1 rc (platform rhel-10) -> upgrade to 9.2 rc.
+#
+# SITE / ZONE MAP (Folio is one L2; crush zone on OSD hosts only):
+#   zone1 OSDs: node15-17 (folio15-17)
+#   zone2 OSDs: node18-20 (folio18-20)
+#   zone3 OSDs: node21,23,24 (folio21,23,24)
+#   Service hosts (node2-5,8,11-14): orch labels, no crush zone location.
+#   node22 (folio22): client — short disk shelf (5 vs 8 NVMe).
+#   NFS zone labels (conf): nfs_z1=node2-4, nfs_z2=node5/8/11, nfs_z3=node12-14.
+#   MDS uses umbrella label:mds (not site-wise).
 #
 # PHASES:
 #   P1   - Client & service setup: create pools, deploy all services, mount
@@ -27,9 +40,9 @@
 #   P7   - Report generation: log tables + interactive HTML with charts
 #
 # UPGRADE PATH (folio single-hop):
-#   Bootstrap at 9.1z0 -> upgrade thrashing hop: 9.1z0 to 9.2 stable/released.
-#   One full 7-phase workflow (setup + fill + staggered upgrade + verify + cleanup).
-#
+#   Bootstrap at 9.1 rc (rhel-10) -> upgrade thrashing hop to 9.2 rc
+#   (rhel-10). One full 7-phase workflow.
+##
 # STAGGERED UPGRADE:
 #   The upgrade_phases key splits Phase 4 into N sequential sub-phases with
 #   cooldown windows between them. Each phase entry specifies:
@@ -90,16 +103,16 @@
 #       daemon_types: "mon,mgr"    # upgrade only these daemon types
 #       hosts: "node3,node4"       # upgrade only daemons on these hosts
 #       services: "mon,mgr"        # upgrade only these services
-#     Example (manifest-based):
+#     Example (manifest-based; ibm/10.0.yaml sections: stable|nightly):
 #       args:
-#         rhcs-version: "9.0"
-#         release: released
-#         platform: rhel-9
-#     Example (custom build):
+#         rhcs-version: "10.0"
+#         release: stable
+#         platform: rhel-10
+#     Example (custom build pin — prefer manifest when possible):
 #       args:
-#         custom_image: cp.stg.icr.io/cp/ibm-ceph/ceph-9-rhel9:9.1-2.TEST.tag
-#         custom_repo: https://public.dhe.ibm.com/.../rhel9/x86_64/
-#         platform: rhel-9
+#         custom_image: preprod.icr.io/cp/ibm-ceph/ceph-10-rhel10:<tag>
+#         custom_repo: https://.../IBM-CEPH-9.10.0-...-rhel10.repo
+#         platform: rhel-10
 #
 #   ---------------------------------------------------------------------------
 #   upgrade_params:
@@ -313,6 +326,16 @@
 #     tail_latency_percentiles: ["50:90:95:99:99.9:99.99"]  FIO percentile buckets
 #
 #   ---------------------------------------------------------------------------
+#   crush:  (Phase 1, before pools)
+#     failure_domain_rule: [false]
+#     failure_domain: [host]  host|rack|zone|datacenter|... (Folio 3AZ: zone)
+#     rule_name / root: optional (defaults ugt_replicated_<fd>, default)
+#     Example:
+#       crush:
+#         failure_domain_rule: true
+#         failure_domain: zone
+#
+#   ---------------------------------------------------------------------------
 #   scale:
 #     Per-service resource counts and topology. Defaults from io_tier profile.
 #     Larger values simulate production-scale but increase setup time.
@@ -333,12 +356,28 @@
 #     nfs:
 #       cluster_count:         [1]       Number of NFS-Ganesha clusters
 #       daemons_per_cluster:   [1]       Daemons per NFS cluster
-#       base_port:             [2049]    Starting port for NFS clusters; each
-#                                        cluster gets base_port + index (e.g.
-#                                        2049, 2050, ... 2068 for 20 clusters).
-#                                        Required when cluster_count > 1 to
-#                                        enable daemon colocation on the same
-#                                        host with unique ports.
+#       placement_mode:        [count]   "site" rotates spanning labels
+#                                        (site_labels); "count_per_label" uses
+#                                        zone_labels + count_per_label (customer
+#                                        orch shape); omit/other = today's
+#                                        count / single-host placement
+#       site_labels:           [nfs-DC1, nfs-DC2, nfs-DC3]
+#                                        Used only when placement_mode: site.
+#                                        Each label must span one host per AZ.
+#                                        daemons_per_cluster should match hosts
+#                                        per label (typically 3).
+#       zone_labels:           [nfs_z1, nfs_z2, nfs_z3]
+#                                        Used only when placement_mode:
+#                                        count_per_label. Each label is hosts
+#                                        in one AZ only (mutually exclusive).
+#       count_per_label:       [1]       Daemons per zone label (CPL mode).
+#       base_port:             [2049]    Starting NFS data port; unique per
+#                                        cluster (base_port + index).
+#       base_monitoring_port:  [9587]    Prometheus exporter base (colocation).
+#       base_cqos_port:        [31311]   Cluster QoS port base — must be unique
+#                                        per colocated cluster (IBMCEPH-18028).
+#                                        Policy via features.nfs.qos_* →
+#                                        orch cluster_qos_config (IBM Cloud shape).
 #       nfs_versions:          ["3", "4.1", "4.2"]  NFS protocol versions
 #     Example:
 #       scale:
@@ -395,12 +434,22 @@
 #       are dedicated to this churn. UpgradeIOManager excludes mount_prefix
 #       from bg IO / integrity / fill mount discovery.
 #
+#     Port allocation (avoids CEPHADM_DAEMON_PLACE_FAIL vs scale.nfs):
+#       At create time, par_ops unions (1) scale.nfs reserved ranges,
+#       (2) live ``ceph orch ls --service-type nfs`` ports, (3) in-process
+#       reservations, then picks free (port, monitoring_port, cluster_qos_port).
+#       Creates via orch apply (CLI lacks cluster_qos_port; default 31311
+#       collides under colocation — IBMCEPH-18028 class).
+#     base_port / base_monitoring_port / base_cqos_port: scan starts
+#       [defaults = scale.nfs bases + cluster_count + 50]. Suite may pin
+#       them above known scale ranges.
+#
 #     enabled: (true/false) [false]
 #     svg: (string) [par_ops]  Stable subvolumegroup (never deleted mid-run)
 #     nfs_prefix: (string) [par_nfs]  Prefix for throwaway NFS cluster ids
-#     base_port: (int) [2100]  Stable NFS port; throwaways use base_port+10..
-#       Folio hops use 2100; Cali holistic uses 2060 to avoid colliding with
-#       the suite's own NFS service ports.
+#     base_port: (int) [scale.nfs base+count+50]  NFS data-port scan start
+#     base_monitoring_port: (int) [scale mon+count+50]
+#     base_cqos_port: (int) [scale cqos+count+50]
 #     max_live_nfs_clusters: (int) [2]  Cap on concurrent throwaway NFS
 #       clusters (stable par_nfs_stable is not counted)
 #     seed_subvol_count: (int) [3]  Distinct seed subvols (par_sv0..) ≈
@@ -437,7 +486,9 @@
 #         enabled: true
 #         svg: par_ops
 #         nfs_prefix: par_nfs
-#         base_port: 2100
+#         base_port: 2200
+#         base_monitoring_port: 12000
+#         base_cqos_port: 32000
 #         max_live_nfs_clusters: 2
 #         seed_subvol_count: 3
 #         mount_prefix: /mnt/par_
@@ -509,7 +560,7 @@ tests:
 
   - test:
       name: cluster deployment
-      desc: Bootstrap cluster at 9.1z0 for folio upgrade thrashing to 9.2.
+      desc: Bootstrap 9.1 rc (rhel-10) with 3AZ host locations (zone1/zone2/zone3) for folio thrashing.
       module: test_cephadm.py
       abort-on-fail: true
       config:
@@ -523,60 +574,64 @@ tests:
               args:
                 mon-ip: node2
                 rhcs-version: 9.1
-                release: z0
-                platform: rhel-9
-
-  - test:
-      name: Add hosts
-      desc: Add all host nodes with IP address
-      module: test_host.py
-      abort-on-fail: true
-      config:
-        command: add_hosts
-        service: host
-        args:
-          nodes:
-            - node2
-            - node3
-            - node4
-            - node5
-            - node8
-            - node11
-            - node12
-            - node13
-            - node14
-            - node15
-            - node16
-            - node17
-            - node18
-            - node19
-            - node20
-            - node21
-            - node22
-            - node23
-            - node24
-          attach_ip_address: true
-          labels: apply-all-labels
-
-  - test:
-      name: Mgr and Mon deployment
-      desc: Add Mgr and Mon daemons
-      module: test_cephadm.py
-      abort-on-fail: true
-      config:
-        steps:
-          - config:
-              command: apply
-              service: mgr
-              args:
-                placement:
-                  label: mgr
-          - config:
-              command: apply
-              service: mon
-              args:
-                placement:
-                  label: mon
+                release: rc
+                platform: rhel-10
+                # OSD hosts only get crush zone location (keeps osd tree clean of
+                # weight-0 mon/mds/nfs hosts under zone*). Service hosts are still
+                # added (labels) but without location — they land under root as
+                # empty host buckets (cephadm always creates a crush host entry).
+                apply-spec:
+                  # --- OSD nodes: zone crush location ---
+                  - service_type: host
+                    address: true
+                    labels: apply-all-labels
+                    nodes:
+                      - node15
+                      - node16
+                      - node17
+                    location:
+                      root: default
+                      zone: zone1
+                  - service_type: host
+                    address: true
+                    labels: apply-all-labels
+                    nodes:
+                      - node18
+                      - node19
+                      - node20
+                    location:
+                      root: default
+                      zone: zone2
+                  - service_type: host
+                    address: true
+                    labels: apply-all-labels
+                    nodes:
+                      - node21
+                      - node23
+                      - node24
+                    location:
+                      root: default
+                      zone: zone3
+                  # --- Service / converged hosts: labels only, no zone location ---
+                  - service_type: host
+                    address: true
+                    labels: apply-all-labels
+                    nodes:
+                      - node2
+                      - node3
+                      - node4
+                      - node5
+                      - node8
+                      - node11
+                      - node12
+                      - node13
+                      - node14
+                  - service_type: mon
+                    placement:
+                      label: mon
+                  - service_type: mgr
+                    placement:
+                      label: mgr
 
   - test:
       name: OSD deployment
@@ -598,28 +653,11 @@ tests:
                   spec:
                     data_devices:
                       all: true
+                    # IBM 9.1: multiple OSDs per device (DriveGroupSpec)
+                    osds_per_device: 2
 
-  - test:
-      name: MDS Service deployment with spec
-      # Initial volume only; max_mds / second FS / scaled MDS is test Phase 1
-      desc: Add MDS services using spec file
-      module: test_cephadm.py
-      config:
-        steps:
-          - config:
-              command: shell
-              args:
-                - ceph fs volume create cephfs_direct
-          - config:
-              command: apply_spec
-              service: orch
-              validate-spec-services: true
-              specs:
-                - service_type: mds
-                  service_id: cephfs_direct
-                  placement:
-                    label: mds
-                    count_per_host: 4
+  # MDS / CephFS volumes: created and scaled in thrash Phase 1
+  # (scale.cephfs active_mds / mds_count_per_host) — no bootstrap MDS step.
 
   - test:
       name: Configure client admin
@@ -737,6 +775,29 @@ tests:
           mgr: "allow *"
 
   - test:
+      name: Configure client admin
+      desc: folio22 (node22) — ex-OSD with fewer disks; extra IO client
+      module: test_client.py
+      abort-on-fail: true
+      config:
+        command: add
+        id: client.6
+        node: node22
+        install_packages:
+          - ceph-common
+          - ceph-base
+          - ceph-fuse
+          - fio
+          - nfs-utils
+          - samba-client
+        copy_admin_keyring: true
+        caps:
+          mon: "allow *"
+          osd: "allow *"
+          mds: "allow *"
+          mgr: "allow *"
+
+  - test:
       name: Enable logging to file
       module: rados_prep.py
       config:
@@ -744,30 +805,33 @@ tests:
       desc: Change config options to enable logging to file
 
   # -----------------------------------------------------------------------
-  # Upgrade thrashing: 9.1z0 -> 9.2 stable
+  # Upgrade thrashing: 9.1 rc -> 9.2 rc
   #
   # Full 7-phase workflow. Staggered Phase 4 with MDS cache drain cooldowns.
-  # Bootstrap already at 9.1z0; this hop upgrades to 9.2 and cleans up.
+  # Bootstrap already at 9.1 rc (rhel-10); hop upgrades to 9.2 rc.
   # -----------------------------------------------------------------------
   - test:
-      name: "Upgrade thrashing CephFS+NFS 9.1z0 -> 9.2 stable"
+      name: "Upgrade thrashing CephFS+NFS 9.1 rc -> 9.2 rc"
       desc: >
-        CephFS+NFS focused: full 7-phase upgrade thrashing from 9.1z0 to 9.2. CephFS (cephfs_direct/cephfs_nfs, 24 active MDS) + 100 NFS clusters x 2 daemons; RGW/RBD off.
+        CephFS+NFS focused: full 7-phase upgrade thrashing from 9.1 rc to 9.2 rc
+        (rhel-10). CephFS (cephfs_direct/cephfs_nfs, 24 active MDS) + 100 NFS
+        clusters x 3 daemons (nfs_z* count_per_label); RGW/RBD off.
       module: upgrade_thrashing.test_upgrade_thrashing.py
       abort-on-fail: true
       config:
         # =================================================================
         # IO TIER
         # =================================================================
-        io_tier: saturation
+        io_tier: extreme
 
         # =================================================================
         # UPGRADE TARGET & STAGGERED UPGRADE ARGS
         # =================================================================
         args:
+          # 9.2 rc via qe-ceph-manifest ibm/9.2.yaml [rc]
           rhcs-version: "9.2"
-          release: released
-          platform: rhel-9
+          release: rc
+          platform: rhel-10
 
         # =================================================================
         # UPGRADE PARAMS
@@ -822,7 +886,7 @@ tests:
         # PHASE TIMING AND THRESHOLDS
         # =================================================================
         phase_timing:
-          pre_upgrade_baseline_sec: 1800
+          pre_upgrade_baseline_sec: 1200
           post_upgrade_baseline_sec: 1800
           upgrade_timeout_sec: 43200
           warmup_discard_sec: 60
@@ -938,6 +1002,13 @@ tests:
           include_small_write: true
           tail_latency_percentiles: "50:90:95:99:99.9:99.99"
 
+        # CRUSH FD before pools (OSD host locations are zone=zone1/2/3).
+        # Replicated → ugt_replicated_zone. EC → host (k+m vs 3 zones).
+        crush:
+          failure_domain_rule: true
+          failure_domain: zone
+          ec_failure_domain: host
+
         # =================================================================
         # SCALE CONFIGURATION
         # =================================================================
@@ -957,14 +1028,25 @@ tests:
           nfs:
             filesystem: cephfs_nfs
             cluster_count: 100
-            daemons_per_cluster: 2
-            base_port: 2049               # ports 2049-2148; keep parallel_ops above this
+            # Customer-like: 1 daemon per AZ zone label (3 daemons/cluster).
+            placement_mode: count_per_label
+            zone_labels:
+              - nfs_z1
+              - nfs_z2
+              - nfs_z3
+            count_per_label: 1
+            # For report math only; CPL placement ignores this (3 zones x 1).
+            daemons_per_cluster: 3
+            base_port: 2049               # data 2049-2148; keep parallel_ops above this
+            base_monitoring_port: 9587    # 9587-9686
+            base_cqos_port: 31311         # 31311-31410 (unique under colocation)
             nfs_versions:
               # - "3"
               - "4.1"
               - "4.2"
             # mounts_per_version: 2       # code default; retains root_squash coverage
-            # Result: 100 clusters x 2 daemons = 200 NFS daemons; ports 2049-2148
+            # Result: 100 clusters x 3 daemons = 300 NFS daemons (~33/host on 9
+            # zone hosts); unique data/monitoring/CQOS ports. Needs 9.1+.
 
         # =================================================================
         # SERVICES
@@ -981,7 +1063,10 @@ tests:
           enabled: true
           svg: par_ops
           nfs_prefix: par_nfs
-          base_port: 2200                 # above scale.nfs ports 2049-2148
+          # Scan starts; live orch + scale.nfs ranges still uniquify at create
+          base_port: 2200                 # above scale.nfs data 2049-2148
+          base_monitoring_port: 12000     # above scale mon 9587-9686
+          base_cqos_port: 32000           # above scale cqos 31311-31410
           max_live_nfs_clusters: 5
           seed_subvol_count: 3
           mount_prefix: /mnt/par_
@@ -1000,6 +1085,11 @@ tests:
             snap_schedule: true
             snapshot_visibility: true
             readonly_status: true
+            # Temporary workaround for IBMCEPH-21603/IBMCEPH-11692
+            # (cephadm service-list dictionary mutation race; observed as
+            # "dictionary changed size during iteration"):
+            # continue with successfully created exports only.
+            allow_partial_exports: true
           nfs:
             cluster_lifecycle: true
             cluster_config: true
@@ -1032,8 +1122,12 @@ tests:
             dir_fragmentation: true
 
           nfs:
-            qos_bandwidth: false  # IBMCEPH-18028: Cqos_Port conflict crashes co-located daemons
-            qos_iops: false       # IBMCEPH-18028
+            # Unique cluster_qos_port mitigates IBMCEPH-18028 under colocation.
+            # Bandwidth-only QoS across all three qos_type policies.
+            # IOPS coverage paused: mount timeouts reproduced at 100-cluster
+            # scale; engineering Jira pending. FeatureManager verifies BW.
+            qos_bandwidth: true
+            # qos_iops: true  # Re-enable after pending mount-timeout Jira is fixed.
             multiple_exports: true
             root_squash: true
             # IBMCEPH-17898: set-export-default + exports → Ganesha syntax error / crash loop
