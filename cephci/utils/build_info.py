@@ -248,3 +248,59 @@ class CephTestManifest:
             raise RuntimeError("Unable to process the Ceph QE manifest file")
         except KeyError:
             raise RuntimeError("Unknown build_type provided.")
+
+
+class SourceImageManifest:
+    """Minimal stand-in used when --source-image skips CephTestManifest.
+
+    Exposes product/platform/release for metadata. Accessing build-backed
+    properties raises a clear error so suites that need compose/CDN details
+    fail early instead of with AttributeError on None.
+    """
+
+    def __init__(self, product: str, platform: str, release: str) -> None:
+        self.product = product
+        self.platform = platform
+        self._release = release
+
+    @property
+    def release(self):
+        return self._release
+
+    @property
+    def repository(self):
+        return None
+
+    @property
+    def build_info(self):
+        raise RuntimeError(
+            "--source-image does not provide CephTestManifest build details; "
+            "suites that require compose/CDN/manifest metadata are unsupported"
+        )
+
+    @property
+    def ceph_version(self):
+        return self.build_info["version"]
+
+    @property
+    def ceph_image(self):
+        return self.build_info["images"]["ceph-base"]
+
+    @property
+    def ceph_image_dtr(self):
+        return None
+
+    @property
+    def ceph_image_path(self):
+        return None
+
+    @property
+    def ceph_image_tag(self):
+        return None
+
+    @property
+    def repo_id(self):
+        raise RuntimeError(
+            "--source-image does not provide a subscription repo id; "
+            "suites that enable CDN repos are unsupported"
+        )
