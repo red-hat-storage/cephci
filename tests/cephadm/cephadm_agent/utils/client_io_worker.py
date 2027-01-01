@@ -103,6 +103,10 @@ Workload profile knobs (config JSON, all optional):
                     delimiter for common-prefix grouping (ignored on
                     nfs/rados), and a per-op entry cap (0 = unbounded,
                     which is the G7 full-listing measurement).
+
+Architecture (thread model, locking, stats pipeline, suite workflow) is
+documented in tests/cephadm/cephadm_agent/CONTEXT.md, section "client_io_
+worker architecture and workflow"; the semantics above are the contract.
 """
 
 from __future__ import annotations

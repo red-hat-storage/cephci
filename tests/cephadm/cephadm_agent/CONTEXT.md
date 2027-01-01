@@ -209,6 +209,94 @@ enables pool compression). The suite-side T9 pin
 the worker config) refuses the rados fallback at deploy time — perf
 ladders must run s3/nfs.
 
+### client_io_worker architecture and workflow
+
+The worker is a single stdlib-only file (boto3 only for the s3 transport)
+pushed to each client by `push_worker_script` and run under `nohup` —
+one file, one config JSON, no broker, no daemon beyond the process
+itself. Everything below is enforced by
+`unittests/ceph/test_client_io_worker_stats.py` and the worker
+state-machine tests in `test_agent_scale_burst.py`.
+
+Process model (concurrency = N op threads, default 1):
+
+```
+            mode file (plain text, suite-written, last-value-wins)
+                          │  poll every 0.2 s
+                          ▼
+   ┌─────────────── MAIN THREAD = director ───────────────┐
+   │  read_directives → apply-once knob overrides         │
+   │  (fill_delta / read= / delete= / list= / burst=)     │
+   │  knobs are rebound BEFORE the mode, so no op thread  │
+   │  can run a new mode with the previous step's mix     │
+   │  stats flush every stats_interval (atomic json.dump) │
+   └──────────────┬───────────────────────────────────────┘
+                  │ mode / fill_limit / ratios (GIL-atomic rebinds)
+                  ▼ stop_event
+   ┌──────────── N op threads (daemon) ───────────────────┐
+   │  each: own random.Random, own burst duty-cycle state │
+   │  fill_unit / steady_unit → timed_op(store.*)         │
+   │  per-thread 1 s backoff on op errors                 │
+   └──────────────┬───────────────────────────────────────┘
+                  │ timed samples + classified errors
+                  ▼
+   OpLatencyStats (ring + log2 buckets)   ErrorStats (classes + ring)
+   thread-safe via internal locks; flushed into stats.json by the director
+```
+
+Control plane = the mode file. Poll-based and last-value-wins by design:
+a worker that dies and restarts mid-soak re-reads current state and
+rejoins (no missed events, no replay logic), and debugging a 4-day run
+is `cat mode.json`. A directive line applies exactly once (the fill bump
+must not double-add while the same line sits in the file).
+
+Data plane = the stores (nfs / s3 / rados). Thread safety: object names
+come from `itertools.count` (atomic `next()`); the s3 client's boto3 pool
+is sized to `max(8, concurrency)` with SDK retries fully off
+(`max_attempts: 0` — botocore normalizes the RGW suite's
+`max_attempts: 1` to 2 total attempts, i.e. one hidden retry, which an
+engine gating on per-attempt stats must not have).
+
+Shared state and locking: `stats_lock` guards counter updates;
+`index_lock` guards the `names` index (delete victims are removed before
+the op and restored on failure, so two threads never delete the same
+name); the latency/error stats objects carry their own locks; the
+director-rebound scalars (mode, fill_limit, ratios) need no lock under
+the GIL. Never hold `stats_lock` and `index_lock` together.
+
+Stats pipeline: every op attempt — success or failure — is timed by
+`timed_op` and lands in the per-op-type ring (rolling nearest-rank
+p50/p95/p99, matching the RGW suite's percentile convention) and the
+lifetime log2 bucket histogram; failures additionally increment the
+matching error class. The director snapshots both blocks into `stats.json`
+at every flush; `read_worker_stats` / the collate helper / the A6 ladder
+gates consume them. Rolling (not cumulative) percentiles are deliberate:
+a multi-day soak trend gate must see degradation, not an average frozen
+on early samples.
+
+Lifecycle: config JSON → store init with bounded retries (every failure
+recorded in stats — an init crash is never silent, run 249/test5's
+lesson) → optional shared-read-target provisioning (idempotent) →
+start jitter → op threads start → phases driven by mode file →
+`stop` → director joins threads (30 s cap; daemon threads cannot wedge
+process exit) → final stats flush.
+
+Workflow with the suite (per client):
+
+```
+start_worker(node, cfg)     push script + config; nohup; mode starts "fill"
+set_worker_mode(node, ...   fill / "fill +<bytes>" / "steady read=.. list=.."
+                             burst=.." / "stop" — plain printf to the file)
+read_worker_stats(node)     cat stats.json (10 s cadence by default)
+worker_alive / stop_worker  kill -0 liveness; stop → final stats
+```
+
+Extension points: new steady-mix modes extend `parse_mode_line` (knob
+keys) + `steady_unit` (one branch) + the director apply-once block;
+new transports implement write/put_named/read/delete/list_names/list_op.
+The A2 soak collector builds on the stats v2 blocks; the A6 ladder
+phases set `perf_ladder` and consume the percentile gates.
+
 Topology numbers come from the cluster conf (roles + `location` zone
 labels); `scale.*` in the suite yaml only carries counts/knobs for
 verification and timeouts, so the 249 and 591 suites differ only in those
