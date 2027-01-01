@@ -132,7 +132,19 @@ def clamp_soak_duration(scale: Dict[str, Any], desired: float) -> float:
     TC-B4 completes with a full report even when the pre-soak phases
     (install/bootstrap/burst/fill/failover) ran long. Falls back to the
     configured duration when no anchor or no budget is configured.
+
+    A2.3: a detached multi-day soak (``soak_days`` set) is EXEMPT - the
+    soak outlives the job (the collector and workers run under nohup on
+    the cluster, and a later gate-suite job evaluates the slope), so
+    clamping to this job's wall clock would defeat the whole point.
     """
+    if scale.get("soak_days"):
+        log.info(
+            "detached multi-day soak (soak_days={0}); soak clamping disabled".format(
+                scale["soak_days"]
+            )
+        )
+        return desired
     budget = float(scale.get("suite_time_budget_sec") or 0)
     reserve = float(scale.get("soak_gate_reserve_sec") or 600)
     minimum = float(scale.get("soak_min_duration") or 0)
@@ -1219,6 +1231,223 @@ def worker_paths(node) -> Dict[str, str]:
         "log": "{0}/worker.log".format(base),
         "pid": "{0}/worker.pid".format(base),
     }
+
+
+# ---------------------------------------------------------------------------
+# detached multi-day soak (HRN-A2): collector on the installer
+# ---------------------------------------------------------------------------
+
+SOAK_DIR = "/root/agent_scale_soak"
+SOAK_SCRIPT = "soak_collector.py"
+
+
+def soak_paths() -> Dict[str, str]:
+    return {
+        "script": "{0}/{1}".format(SOAK_DIR, SOAK_SCRIPT),
+        "config": "{0}/soak_config.json".format(SOAK_DIR),
+        "control": "{0}/control".format(SOAK_DIR),
+        "status": "{0}/status.json".format(SOAK_DIR),
+        "samples": "{0}/samples.jsonl".format(SOAK_DIR),
+        "agent_stats": "{0}/agent_stats.jsonl".format(SOAK_DIR),
+        "state": "{0}/soak_state.json".format(SOAK_DIR),
+        "log": "{0}/soak_collector.log".format(SOAK_DIR),
+        "pid": "{0}/soak_collector.pid".format(SOAK_DIR),
+    }
+
+
+def push_soak_collector(installer) -> None:
+    """Copy soak_collector.py from the repo to the installer."""
+    local = os.path.join(os.path.dirname(os.path.abspath(__file__)), SOAK_SCRIPT)
+    with open(local, "r", encoding="utf-8") as fh:
+        content = fh.read()
+    installer.exec_command(sudo=True, cmd="mkdir -p {0}".format(SOAK_DIR))
+    write_remote_file(installer, soak_paths()["script"], content)
+
+
+def active_mgr_hostname(installer) -> str:
+    """Hostname of the active mgr (suite-side twin of the collector's
+    resolver, for the ssh canary and logging)."""
+    out, _ = shell_t(installer, "ceph mgr dump -f json", 300)
+    try:
+        active = json.loads(out or "{}").get("active_name", "")
+    except ValueError:
+        return ""
+    out, _ = shell_t(installer, "ceph orch ps --daemon-type mgr -f json", 300)
+    try:
+        mgrs = json.loads(out or "[]")
+    except ValueError:
+        return ""
+    for m in mgrs:
+        if m.get("daemon_id") == active or m.get("is_active"):
+            return m.get("hostname", "")
+    if active:
+        for m in mgrs:
+            if (
+                active.startswith(m.get("hostname", ""))
+                or m.get("hostname", "") in active
+            ):
+                return m.get("hostname", "")
+    return ""
+
+
+def discover_mgr_ssh(installer, scale: Dict[str, Any]) -> Optional[str]:
+    """Find an ssh invocation that reaches cluster hosts from the installer.
+
+    Returns a command template with a {host} placeholder, or None. An
+    explicit ``soak_ssh_cmd`` in the suite config wins; otherwise the
+    cephadm-managed identity (/var/lib/ceph/cephadm/cephadm.ssh_key) is
+    tried with the common cephadm users, then plain root ssh. A canary
+    echo through the candidate verifies it before the collector relies
+    on it for days.
+    """
+    host = active_mgr_hostname(installer)
+    if not host:
+        log.warning("soak ssh discovery: cannot resolve the active mgr host")
+        return None
+    explicit = str(scale.get("soak_ssh_cmd") or "").strip()
+    candidates = [explicit] if explicit else []
+    for user in ("root", "cephadm"):
+        candidates.append(
+            "ssh -i /var/lib/ceph/cephadm/cephadm.ssh_key -o StrictHostKeyChecking=no "
+            "-o BatchMode=yes -o ConnectTimeout=15 {0}@{{host}}".format(user)
+        )
+    candidates.append(
+        "ssh -o StrictHostKeyChecking=no -o BatchMode=yes -o ConnectTimeout=15 root@{host}"
+    )
+    for tpl in candidates:
+        if not tpl:
+            continue
+        try:
+            out, _ = installer.exec_command(
+                sudo=True,
+                cmd="{0} 'echo soak-canary-ok'".format(tpl.format(host=host)),
+                timeout=60,
+                check_ec=False,
+            )
+        except Exception as exc:
+            log.info("soak ssh canary failed ({0}): {1}".format(tpl, exc))
+            continue
+        if "soak-canary-ok" in (out or ""):
+            log.info("soak ssh canary OK: {0}".format(tpl))
+            return tpl
+        log.info("soak ssh canary rejected: {0}".format(tpl))
+    return None
+
+
+def start_soak_collector(
+    installer, scale: Dict[str, Any], ssh_cmd: str
+) -> Dict[str, Any]:
+    """Deploy + nohup the collector on the installer; wait for the first
+    heartbeat (status.json rewritten every sample cycle). Returns it."""
+    paths = soak_paths()
+    push_soak_collector(installer)
+    cfg = {
+        "mode": str(scale.get("soak_mode", "remote-ps")),
+        "pgrep": str(scale.get("soak_pgrep", "ceph-mgr")),
+        "ssh_cmd": ssh_cmd or "",
+        "ceph": "cephadm shell -- ceph",
+        "out_dir": SOAK_DIR,
+        "sample_interval": float(scale.get("soak_sample_interval", 30)),
+        "agent_stats": bool(scale.get("soak_agent_stats", True)),
+        "agent_stats_interval": float(scale.get("soak_agent_stats_interval", 60)),
+        "fsync_every": 10,
+    }
+    if cfg["mode"] == "remote-ps" and not cfg["ssh_cmd"]:
+        raise AssertionError(
+            "remote-ps needs a working ssh template: set soak_ssh_cmd in the "
+            "suite yaml, or fix the canary discovery (see discover_mgr_ssh)"
+        )
+    write_remote_file(installer, paths["config"], json.dumps(cfg, indent=2))
+    installer.exec_command(sudo=True, cmd="printf 'run' > {0}".format(paths["control"]))
+    installer.exec_command(
+        sudo=True,
+        # < /dev/null: same nohup stdin rule as the IO workers (run 249)
+        cmd=(
+            "cd {0} && nohup python3 {1} --config {2} < /dev/null > {3} 2>&1 & "
+            "echo $! > {4}"
+        ).format(
+            SOAK_DIR, paths["script"], paths["config"], paths["log"], paths["pid"]
+        ),
+        timeout=120,
+    )
+    deadline = time.time() + max(90.0, 3 * cfg["sample_interval"] + 60.0)
+    while time.time() < deadline:
+        status = read_soak_status(installer)
+        if status:
+            log.info("soak collector heartbeat: {0}".format(status))
+            return status
+        time.sleep(10)
+    out, _ = installer.exec_command(
+        sudo=True, cmd="tail -n 30 {0}".format(paths["log"]), check_ec=False
+    )
+    raise AssertionError(
+        "soak collector did not report a heartbeat; log tail:\n{0}".format(out or "")
+    )
+
+
+def soak_collector_alive(installer) -> bool:
+    paths = soak_paths()
+    out, _ = installer.exec_command(
+        sudo=True,
+        cmd='pid=$(cat {0} 2>/dev/null); [ -n "$pid" ] && kill -0 $pid && echo alive'.format(
+            paths["pid"]
+        ),
+        check_ec=False,
+    )
+    return "alive" in (out or "")
+
+
+def read_soak_status(installer) -> Dict[str, Any]:
+    out, _ = installer.exec_command(
+        sudo=True, cmd="cat {0}".format(soak_paths()["status"]), check_ec=False
+    )
+    try:
+        return json.loads(out) if out and out.strip() else {}
+    except ValueError:
+        return {}
+
+
+def fetch_soak_text(installer, which: str) -> str:
+    out, _ = installer.exec_command(
+        sudo=True, cmd="cat {0}".format(soak_paths()[which]), check_ec=False
+    )
+    return out or ""
+
+
+def write_soak_state(installer, state: Dict[str, Any]) -> None:
+    write_remote_file(installer, soak_paths()["state"], json.dumps(state, indent=2))
+
+
+def read_soak_state(installer) -> Dict[str, Any]:
+    out, _ = installer.exec_command(
+        sudo=True, cmd="cat {0}".format(soak_paths()["state"]), check_ec=False
+    )
+    try:
+        return json.loads(out) if out and out.strip() else {}
+    except ValueError:
+        return {}
+
+
+def stop_soak_collector(installer, timeout: float = 120.0) -> None:
+    """Clean stop via the control file; kill fallback after the timeout."""
+    paths = soak_paths()
+    installer.exec_command(
+        sudo=True, cmd="printf 'stop' > {0}".format(paths["control"])
+    )
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if not soak_collector_alive(installer):
+            log.info("soak collector stopped cleanly")
+            return
+        time.sleep(5)
+    installer.exec_command(
+        sudo=True,
+        cmd='pid=$(cat {0}); [ -n "$pid" ] && kill -9 $pid || true'.format(
+            paths["pid"]
+        ),
+        check_ec=False,
+    )
+    log.warning("soak collector did not stop within {0:.0f}s; killed".format(timeout))
 
 
 def check_transport_pinned(cfg: Dict[str, Any]) -> None:

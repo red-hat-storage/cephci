@@ -1,0 +1,85 @@
+---
+# ==================================================================================
+# Tier-level: 3
+# Test-Suite: tier3-cephadm-agent-scale-soak-gate-249.yaml
+#
+# HRN-A2: detached multi-day soak - GATE job.
+#
+# Runs days after tier3-cephadm-agent-scale-soak-249.yaml, against the
+# SAME LIVE cluster (the collector and IO workers have been running
+# under nohup since that job ended). This case reads the collector's
+# samples.jsonl, enforces the RSS slope gate (23394/20993 sign-off:
+# sustained KB/hour drift; failover/restart segments regressed
+# separately), summarizes the agent-stats trend, stops the IO workers
+# and the collector, and emits the evidence report.
+#
+# Gate knobs are read from soak_state.json (written by the start job),
+# so this suite only needs the cluster topology to re-attach.
+#
+# NOTE - cluster re-attachment: this suite deliberately contains no
+# install/bootstrap; run it with the invocation your Jenkins flow uses
+# to target an existing cluster (same conf + ibmc_vpc). If re-attaching
+# run.py to a live VPC is not supported by the current job templates,
+# the gate can be evaluated WITHOUT cephci at all:
+#   ssh <installer> 'cat /root/agent_scale_soak/samples.jsonl' > samples.jsonl
+#   python3 - <<'EOF'
+#   from soak_gate import evaluate_soak, parse_samples
+#   print(evaluate_soak(parse_samples(open("samples.jsonl").read()),
+#                       max_rss_slope_kb_per_hour=51200))
+#   EOF
+# (see CONTEXT.md "Detached multi-day soak" for the full no-cephci
+# runbook, including stopping the workers and collector by hand).
+# ==================================================================================
+tests:
+  - test:
+      name: Detached multi-day soak gate
+      desc: >
+        Evaluate the multi-day soak: RSS slope gate over the collector's
+        samples (segments per failover/restart, warmup exclusion, 50 MB/h
+        default gate), agent-stats first/last trend, stop the IO workers
+        and the collector, evidence report.
+      module: cephadm_agent.test_agent_scale_soak_gate.py
+      destroy-cluster: false
+      config:
+        scale:
+          expected_hosts: 219
+          expected_osds: 1080
+          zones: [zone-1, zone-2, zone-3]
+          mon_count: 3
+          mgr_count: 3
+          mds_count: 36
+          mds_max_active: 18
+          rgw_count: 45
+          nfs_clusters: 5
+          fs_name: burstfs
+          osd_service_id: burst-all-devices
+          rgw_service_id: burst
+          rgw_realm: burst
+          rgw_zonegroup: burst
+          rgw_zone: burst
+          rgw_port: 8080
+          rgw_user_id: burst-scale
+          rgw_transport: s3
+          ec_profile: fastec-2-2
+          ec_k: 2
+          ec_m: 2
+          rgw_data_pool: burst-rgw-data
+          rgw_index_pool: burst-rgw-index
+          rgw_non_ec_pool: burst-rgw-non-ec
+          nfs_service_prefix: burst-nfs-
+          nfs_base_port: 2049
+          nfs_monitoring_base_port: 19000
+          nfs_subvol_group: burstnfs
+          # gate behavior knobs (thresholds come from soak_state.json)
+          soak_stop_workers: true
+          client_max_errors: 100
+          # monitors the run_burst_case harness starts around the gate
+          health_poll_sec: 30
+          mgr_rss_poll_sec: 30
+          orch_status_poll_sec: 30
+          agent_stats_poll_sec: 60
+          fail_on_agent_down: false
+          max_mgr_rss_growth_kb: 0
+          orch_cmd_timeout: 14400
+          cmd_timeout: 1800
+          timing_share: ""

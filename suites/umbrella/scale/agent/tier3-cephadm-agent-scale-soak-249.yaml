@@ -1,0 +1,179 @@
+---
+# ==================================================================================
+# Tier-level: 3
+# Test-Suite: tier3-cephadm-agent-scale-soak-249.yaml
+#
+# HRN-A2: detached multi-day soak - START chain (249 conf).
+#
+# B1 -> B2 -> TC-B3 (fill to 20% raw + steady 70/30 IO) -> soak_start.
+# The soak_start case deploys soak_collector.py on the installer (nohup,
+# survives run.py/Jenkins job boundaries), verifies the first heartbeat,
+# writes soak_state.json with the planned gate time, and RETURNS - this
+# job ends and the collector + IO workers keep running for soak_days.
+#
+# The follow-up gate job (tier3-cephadm-agent-scale-soak-gate-249.yaml)
+# runs days later against the same live cluster and enforces the RSS
+# slope gate - the 23394/20993 sign-off criterion (sustained KB/hour
+# drift over the multi-day window; a failover or daemon restart splits
+# the series into segments so neither masks nor fakes a climb).
+#
+# Gate knobs (mirrored into soak_state.json):
+#   max_rss_slope_kb_per_hour: 51200   # 50 MB/h gate; the 20993 signature
+#                                      # is ~160 MB/h (17 GiB / 4.5 days)
+#   soak_slope_warmup_hours: 1.0       # per-segment warmup exclusion
+#   soak_slope_min_samples: 20
+#
+# Run (same inventory/custom-configs as the 249 burst suite):
+#   --cluster-conf conf/umbrella/scale/agent/249-node-agent-scale.yaml
+#   --custom-config ibmc_vpc=vpc-scale-tokyo
+#   --custom-config parallel_spawn_interval=2
+#   --custom-config parallel_max_worker=50
+#
+# If ssh discovery from the installer fails (soak_ssh_cmd unset and the
+# cephadm key canary rejected), set in the scale block:
+#   soak_ssh_cmd: "ssh -i /path/key -o StrictHostKeyChecking=no user@{host}"
+# ==================================================================================
+tests:
+  - test:
+      name: Install ceph pre-requisites
+      desc: Installation of ceph pre-requisites
+      module: install_prereq.py
+      abort-on-fail: true
+      destroy-cluster: false
+
+  - test:
+      name: Cephadm Bootstrap (1 host, use_agent)
+      desc: Bootstrap single-host cluster with mgr/cephadm/use_agent=true
+      module: test_bootstrap.py
+      config:
+        command: bootstrap
+        base_cmd_args:
+          verbose: true
+        args:
+          custom_image: true
+          mon-ip: "node1"
+          orphan-initial-daemons: true
+          config:
+            mgr:
+              mgr/cephadm/use_agent: true
+      destroy-cluster: false
+      abort-on-fail: true
+
+  - test:
+      name: Cephadm agent burst scale TC-B1 single-burst deployment
+      desc: >
+        TC-B1: add all 218 remaining CEPH hosts with ONE orch apply host
+        spec; wait hosts/agents/OSDs; deploy mon+mgr (one per zone), OSD
+        drivegroup and the monitoring stack.
+      module: cephadm_agent.test_agent_scale_burst_deploy.py
+      abort-on-fail: true
+      destroy-cluster: false
+      config:
+        scale: &soak_scale_249
+          expected_hosts: 219
+          expected_osds: 1080
+          zones: [zone-1, zone-2, zone-3]
+          mon_count: 3
+          mgr_count: 3
+          mds_count: 36
+          mds_max_active: 18
+          rgw_count: 45
+          nfs_clusters: 5
+          fs_name: burstfs
+          osd_service_id: burst-all-devices
+          rgw_service_id: burst
+          rgw_realm: burst
+          rgw_zonegroup: burst
+          rgw_zone: burst
+          rgw_port: 8080
+          rgw_user_id: burst-scale
+          rgw_transport: s3
+          ec_profile: fastec-2-2
+          ec_k: 2
+          ec_m: 2
+          rgw_data_pool: burst-rgw-data
+          rgw_index_pool: burst-rgw-index
+          rgw_non_ec_pool: burst-rgw-non-ec
+          nfs_service_prefix: burst-nfs-
+          nfs_base_port: 2049
+          nfs_monitoring_base_port: 19000
+          nfs_subvol_group: burstnfs
+          # timeouts (seconds)
+          host_timeout: 7200
+          agent_timeout: 7200
+          osd_timeout: 21600
+          service_timeout: 7200
+          mds_state_timeout: 3600
+          orch_cmd_timeout: 14400
+          cmd_timeout: 1800
+          # monitors
+          health_poll_sec: 30
+          mgr_rss_poll_sec: 30
+          orch_status_poll_sec: 30
+          agent_stats_poll_sec: 60
+          fail_on_agent_down: true
+          max_mgr_rss_growth_kb: 0
+          mgr_rss_spike_threshold_pct: 20.0
+          mgr_rss_spike_min_samples: 5
+          mgr_rss_spike_cooldown_sec: 900
+          mgr_rss_spike_max_captures: 3
+          pyspy_record_duration: 60
+          agent_stats_max_bad_metadata: 0
+          agent_stats_max_handler_errors: 0
+          min_somaxconn: 512
+          fail_on_low_somaxconn: true
+          # fill + steady IO - the full 20% raw fill (the soak's purpose
+          # is the agent-fleet load, not a quick pass)
+          fill_target_raw_percent: 20.0
+          fill_timeout: 86400
+          fill_poll_sec: 60
+          object_size: 4194304
+          read_ratio: 0.7
+          read_ratio_tolerance: 0.10
+          client_max_errors: 100
+          orch_probe_under_io: false
+          timing_share: ""
+          # ---- detached multi-day soak (HRN-A2) ----
+          soak_days: 4
+          soak_sample_interval: 30
+          soak_agent_stats: true
+          soak_agent_stats_interval: 60
+          max_rss_slope_kb_per_hour: 51200   # 50 MB/h gate (0 = report-only)
+          soak_slope_warmup_hours: 1.0
+          soak_slope_min_samples: 20
+
+  - test:
+      name: Cephadm agent burst scale TC-B2 protocol services
+      desc: >
+        TC-B2: CephFS+MDS (18 up:active / 18 up:standby-replay), RGW with
+        fastEC 2+2 data pool (45 daemons), 5 NFS clusters zone-pinned.
+      module: cephadm_agent.test_agent_scale_burst_services.py
+      abort-on-fail: true
+      destroy-cluster: false
+      config:
+        scale: *soak_scale_249
+
+  - test:
+      name: TC-B3 client fill + steady IO
+      desc: >
+        TC-B3: half the clients fill via RGW (fastEC pool), half via NFS
+        until ~20% raw; then all clients run 70% read + 30% write for the
+        rest of the suite (the workers keep running under nohup).
+      module: cephadm_agent.test_agent_scale_burst_fill.py
+      abort-on-fail: true
+      destroy-cluster: false
+      config:
+        scale: *soak_scale_249
+
+  - test:
+      name: Detached multi-day soak start
+      desc: >
+        Deploy + nohup the soak collector on the installer (active-mgr
+        RSS/CPU every 30s, agent-stats snapshots every 60s, heartbeat
+        status.json), verify the first heartbeat, write soak_state.json
+        (planned gate at +4 days) and return. The collector and the IO
+        workers survive this job's end.
+      module: cephadm_agent.test_agent_scale_soak_start.py
+      destroy-cluster: false
+      config:
+        scale: *soak_scale_249

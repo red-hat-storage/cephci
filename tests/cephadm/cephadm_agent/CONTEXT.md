@@ -297,6 +297,53 @@ new transports implement write/put_named/read/delete/list_names/list_op.
 The A2 soak collector builds on the stats v2 blocks; the A6 ladder
 phases set `perf_ladder` and consume the percentile gates.
 
+### Detached multi-day soak (HRN-A2)
+
+The multi-day defects (23394 mgr OOM @219 agents, 20993's 4-5-day RSS
+climb) are invisible to in-process monitors by construction: TC-B4's
+soak is clamped to the Jenkins wall clock and `run_burst_case` stops
+its monitors in a `finally`, resetting the trend every case (audit T2).
+A2 adds the missing cluster-side half — everything runs under `nohup`
+on the cluster and survives job boundaries:
+
+- `utils/soak_collector.py` — single stdlib file, nohup'd ON THE
+  INSTALLER by `start_soak_collector` (same deploy discipline as the IO
+  worker). Samples the active mgr's RSS/CPU every `soak_sample_interval`
+  (default 30 s) via `ceph mgr dump` + `ceph orch ps` + ssh'd `ps`
+  (canary-verified; `soak_ssh_cmd` overrides discovery; `local-ps` mode
+  for validation), snapshots `ceph cephadm agent-stats` every 60 s, and
+  appends both to JSONL in `/root/agent_scale_soak/`. Control = a stop
+  file; liveness = the `status.json` heartbeat rewritten every cycle;
+  the sampling loop NEVER exits on errors (a transient cephadm-shell
+  hiccup is a null sample, not a death).
+- `utils/soak_gate.py` — pure gate: parses the JSONL, splits segments
+  on (active_mgr, hostname, pid) so a failover or restart can neither
+  mask nor fake a climb, fits a least-squares KB/hour per segment
+  (after a per-segment warmup exclusion), and fails the run only on
+  SUSTAINED slope above `max_rss_slope_kb_per_hour` (0 = report-only,
+  per audit T3's sequencing). The 20993 signature is ~160 MB/h; the
+  suite default gate is 50 MB/h.
+- TCs: `test_agent_scale_soak_start.py` (the soak-start suite's LAST
+  case: verify workers steady, discover ssh, start the collector, write
+  `soak_state.json` with the planned gate time, return — the job ends,
+  collector + workers keep running) and `test_agent_scale_soak_gate.py`
+  (the follow-up job: enforce the slope gate, summarize the agent-stats
+  trend, stop workers + collector, emit evidence).
+- Suites: `tier3-cephadm-agent-scale-soak-249.yaml` (B1→B2→B3→soak
+  start, `soak_days: 4`) and `tier3-cephadm-agent-scale-soak-gate-249.yaml`
+  (the day-N gate job). `clamp_soak_duration` exempts `soak_days` runs
+  from the wall-clock clamp (A2.3).
+- The gate job's cluster re-attachment is an open integration question
+  with Jenkins (the yaml header documents the no-cephci fallback:
+  `cat samples.jsonl` off the installer + run `soak_gate.evaluate_soak`
+  locally, stop workers/collector by hand).
+- Acceptance harness (A2.4): `unittests/ceph/test_soak_collector.py`
+  proves the whole detect-a-climb machinery in seconds — a real leak
+  process sampled through the real ps/pgrep path by the real collector
+  trips the gate; an idle process passes. The full-scale 4-5-day
+  validation against a controlled climb runs the same code paths on the
+  rig.
+
 Topology numbers come from the cluster conf (roles + `location` zone
 labels); `scale.*` in the suite yaml only carries counts/knobs for
 verification and timeouts, so the 249 and 591 suites differ only in those
