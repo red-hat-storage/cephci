@@ -164,7 +164,301 @@ Shared logic lives in `cephadm_agent/utils/scale_burst_ops.py`; the
 client-side worker pushed to each client is
 `cephadm_agent/utils/client_io_worker.py` (stdlib-only; boto3 only for the
 s3 transport). Pure-logic coverage (labels/spec, client allocation, worker
-state machine) is in `unittests/ceph/test_agent_scale_burst.py`.
+state machine) is in `unittests/ceph/test_agent_scale_burst.py`; the stats
+v2 blocks (per-op latency percentiles, error taxonomy) are covered in
+`unittests/ceph/test_client_io_worker_stats.py`.
+
+Worker stats JSON is version 2: alongside the v1 op/byte counters it
+carries a `latency` block (per op type read/write/delete/list: rolling
+p50/p95/p99 over the last `latency_ring_size` samples plus a lifetime
+log-bucket histogram — every op attempt is timed, failed ones included, so
+a timeout shows up in p99 instead of being averaged away) and an
+`error_stats` block (per-class counters timeout/conn_refused/auth/
+client_error/server_error/other plus a last-N detail ring). The v1 keys
+(`errors`, `last_error`) are kept — `errors` mirrors `error_stats.total` —
+so existing gate/report readers work unchanged. These blocks are the
+contract for the workload-ladder percentiles and the A2 soak collector.
+
+Concurrency (`concurrency` config key, default 1, recorded in stats): N op
+threads run the fill/steady loops while the main thread stays the director
+(mode file, apply-once overrides, stats flush) — the mode-file contract and
+the v1 stats keys behave identically at any concurrency, and `concurrency=1`
+keeps the serial ordering guarantees (exact fill limits, no read/delete
+races). The s3 transport sizes its boto3 pool to match and disables SDK
+retries (`max_attempts=0` — one total attempt; botocore's standard mode
+normalizes the RGW suite's `max_attempts=1` to two total attempts, i.e. one
+hidden retry), so every attempt surfaces once in the latency/error stats.
+Above 1: fill limits may
+overshoot by up to one object per thread, and a racing read can surface a
+just-deleted object as NoSuchKey — documented semantics, not bugs.
+
+Workload profile knobs (worker config JSON; the steady-mix ones are also
+mode-file directives): `shared_read_target`/`shared_read_size` (G6
+hot-object mode — every steady read hits one shared large object,
+provisioned at init if missing, counted in `steady_ops_read_hot`);
+`list=<ratio>` in the mode file with `list_prefix`/`list_delimiter`/
+`list_cap` config (G7 listing ops — streaming, never materialized, timed
+under the `list` op type, counted in `steady_ops_list`/`
+`steady_list_entries`); `burst=<on>/<off>` in the mode file (per-op-thread
+duty cycle, gaps-register item 4 — both halves required; a one-sided
+`burst=<on>` is ignored, never half-applied); `it=<n>` in the mode file
+(ladder iteration tag — parsed but inert; it makes each iteration's raw
+line distinct so the apply-once contract re-applies `reset` per
+iteration); `access_skew_alpha` (Pareto rank-skew
+over the read index, 1.0 = uniform, ~7 ≈ 80/20); large payloads (> 64 KiB)
+repeat a 1 MiB seed block with a per-op salt instead of `os.urandom` per
+op (A1.5 — 64 MiB streams stay cheap; payloads are compressible, no shape
+enables pool compression). The suite-side T9 pin
+(`check_transport_pinned` in scale_burst_ops — set `perf_ladder: true`
+in the worker config, or suite-level `scale.perf_ladder`, which the
+TC-B3 pass-through maps into it) refuses the rados fallback at deploy
+time — perf ladders must run s3/nfs.
+
+### client_io_worker architecture and workflow
+
+The worker is a single stdlib-only file (boto3 only for the s3 transport)
+pushed to each client by `push_worker_script` and run under `nohup` —
+one file, one config JSON, no broker, no daemon beyond the process
+itself. Everything below is enforced by
+`unittests/ceph/test_client_io_worker_stats.py` and the worker
+state-machine tests in `test_agent_scale_burst.py`.
+
+Process model (concurrency = N op threads, default 1):
+
+```
+            mode file (plain text, suite-written, last-value-wins)
+                          │  poll every 0.2 s
+                          ▼
+   ┌─────────────── MAIN THREAD = director ───────────────┐
+   │  read_directives → apply-once knob overrides         │
+   │  (fill_delta / read= / delete= / list= / burst=)     │
+   │  knobs are rebound BEFORE the mode, so no op thread  │
+   │  can run a new mode with the previous step's mix     │
+   │  stats flush every stats_interval (atomic json.dump) │
+   └──────────────┬───────────────────────────────────────┘
+                  │ mode / fill_limit / ratios (GIL-atomic rebinds)
+                  ▼ stop_event
+   ┌──────────── N op threads (daemon) ───────────────────┐
+   │  each: own random.Random, own burst duty-cycle state │
+   │  fill_unit / steady_unit → timed_op(store.*)         │
+   │  per-thread 1 s backoff on op errors                 │
+   └──────────────┬───────────────────────────────────────┘
+                  │ timed samples + classified errors
+                  ▼
+   OpLatencyStats (ring + log2 buckets)   ErrorStats (classes + ring)
+   thread-safe via internal locks; flushed into stats.json by the director
+```
+
+Control plane = the mode file. Poll-based and last-value-wins by design:
+a worker that dies and restarts mid-soak re-reads current state and
+rejoins (no missed events, no replay logic), and debugging a 4-day run
+is `cat mode.json`. A directive line applies exactly once (the fill bump
+must not double-add while the same line sits in the file).
+
+Data plane = the stores (nfs / s3 / rados). Thread safety: object names
+come from `itertools.count` (atomic `next()`); the s3 client's boto3 pool
+is sized to `max(8, concurrency)` with SDK retries fully off
+(`max_attempts: 0` — botocore normalizes the RGW suite's
+`max_attempts: 1` to 2 total attempts, i.e. one hidden retry, which an
+engine gating on per-attempt stats must not have).
+
+Shared state and locking: `stats_lock` guards counter updates;
+`index_lock` guards the `names` index (delete victims are removed before
+the op and restored on failure, so two threads never delete the same
+name); the latency/error stats objects carry their own locks; the
+director-rebound scalars (mode, fill_limit, ratios) need no lock under
+the GIL. Never hold `stats_lock` and `index_lock` together.
+
+Stats pipeline: every op attempt — success or failure — is timed by
+`timed_op` and lands in the per-op-type ring (rolling nearest-rank
+p50/p95/p99, matching the RGW suite's percentile convention) and the
+lifetime log2 bucket histogram; failures additionally increment the
+matching error class. The director snapshots both blocks into `stats.json`
+at every flush; `read_worker_stats` / the collate helper / the A6 ladder
+gates consume them. Rolling (not cumulative) percentiles are deliberate:
+a multi-day soak trend gate must see degradation, not an average frozen
+on early samples.
+
+Lifecycle: config JSON → store init with bounded retries (every failure
+recorded in stats — an init crash is never silent, run 249/test5's
+lesson) → optional shared-read-target provisioning (idempotent) →
+start jitter → op threads start → phases driven by mode file →
+`stop` → director joins threads (30 s cap; daemon threads cannot wedge
+process exit) → final stats flush.
+
+Workflow with the suite (per client):
+
+```
+start_worker(node, cfg)     push script + config; nohup; mode starts "fill"
+set_worker_mode(node, ...   fill / "fill +<bytes>" / "steady read=.. list=.."
+                             burst=.." / "stop" — plain printf to the file)
+read_worker_stats(node)     cat stats.json (10 s cadence by default)
+worker_alive / stop_worker  kill -0 liveness; stop → final stats
+```
+
+Extension points: new steady-mix modes extend `parse_mode_line` (knob
+keys) + `steady_unit` (one branch) + the director apply-once block;
+new transports implement write/put_named/read/delete/list_names/list_op.
+The A2 soak collector builds on the stats v2 blocks; the A6 ladder
+phases set `perf_ladder` and consume the percentile gates.
+
+### Detached multi-day soak (HRN-A2)
+
+The multi-day defects (23394 mgr OOM @219 agents, 20993's 4-5-day RSS
+climb) are invisible to in-process monitors by construction: TC-B4's
+soak is clamped to the Jenkins wall clock and `run_burst_case` stops
+its monitors in a `finally`, resetting the trend every case (audit T2).
+A2 adds the missing cluster-side half — everything runs under `nohup`
+on the cluster and survives job boundaries:
+
+- `utils/soak_collector.py` — single stdlib file, nohup'd ON THE
+  INSTALLER by `start_soak_collector` (same deploy discipline as the IO
+  worker). Samples the active mgr's RSS/CPU every `soak_sample_interval`
+  (default 30 s) via `ceph mgr dump` + `ceph orch ps` + ssh'd `ps`
+  (canary-verified; `soak_ssh_cmd` overrides discovery; `local-ps` mode
+  for validation), snapshots `ceph cephadm agent-stats` every 60 s, and
+  appends both to JSONL in `/root/agent_scale_soak/`. Control = a stop
+  file; liveness = the `status.json` heartbeat rewritten every cycle;
+  the sampling loop NEVER exits on errors (a transient cephadm-shell
+  hiccup is a null sample, not a death).
+- `utils/soak_gate.py` — pure gate: parses the JSONL, splits segments
+  on (active_mgr, hostname, pid) so a failover or restart can neither
+  mask nor fake a climb, fits a least-squares KB/hour per segment
+  (after a per-segment warmup exclusion), and fails the run only on
+  SUSTAINED slope above `max_rss_slope_kb_per_hour` (0 = report-only,
+  per audit T3's sequencing). The 20993 signature is ~160 MB/h; the
+  suite default gate is 50 MB/h.
+- TCs: `test_agent_scale_soak_start.py` (the soak-start suite's LAST
+  case: verify workers steady, discover ssh, start the collector, write
+  `soak_state.json` with the planned gate time, return — the job ends,
+  collector + workers keep running) and `test_agent_scale_soak_gate.py`
+  (the follow-up job: enforce the slope gate, summarize the agent-stats
+  trend, stop workers + collector, emit evidence).
+- Suites: `tier3-cephadm-agent-scale-soak-249.yaml` (B1→B2→B3→soak
+  start, `soak_days: 4`) and `tier3-cephadm-agent-scale-soak-gate-249.yaml`
+  (the day-N gate job). `clamp_soak_duration` exempts `soak_days` runs
+  from the wall-clock clamp (A2.3).
+- The gate job's cluster re-attachment is an open integration question
+  with Jenkins (the yaml header documents the no-cephci fallback:
+  `cat samples.jsonl` off the installer + run `soak_gate.evaluate_soak`
+  locally, stop workers/collector by hand).
+- Acceptance harness (A2.4): `unittests/ceph/test_soak_collector.py`
+  proves the whole detect-a-climb machinery in seconds — a real leak
+  process sampled through the real ps/pgrep path by the real collector
+  trips the gate; an idle process passes. The full-scale 4-5-day
+  validation against a controlled climb runs the same code paths on the
+  rig.
+
+### Per-daemon monitor packs (HRN-A3)
+
+`utils/daemon_packs.py` generalizes monitoring beyond the active mgr
+(audit T4): packs plug into `BackgroundMonitor(packs=...)` and run in
+their own PackMonitor thread (one thread pool for all targets; a
+failing sample or a dead ceph CLI becomes an error sample, never a dead
+monitor). Suites opt in with `scale.monitor_packs` — absent key keeps
+the monitor exactly as before; the built-in mgr path is untouched
+because the TC-B* gates consume it. Pack summaries land in every case
+report under `pack_summaries`.
+
+- `mds` — per-rank RSS (orch-ps discovery + ps on the rank's host), rank
+  states via `ceph fs status` (up:resolve and friends flagged per cycle;
+  state transitions timed — the replay-timer evidence for the F-family),
+  MDS slow-op census from health detail, per-rank cache and stray /
+  old_inode counters from `ceph tell <name> perf dump` (defensive: absent
+  counters on a build are simply absent, never an error).
+- `rgw` — per-daemon RSS, GC backlog (`radosgw-admin gc list --max-items`,
+  10-min cadence), crash watcher (`ceph crash ls` diffed per cycle; new
+  crash IDs become `crash` events).
+- `nfs` — ganesha RSS + thread + FD counts (`ps` + `/proc/<pid>/task|fd`),
+  grace-activity deltas from the ganesha logs (best effort; the grace
+  *state* table is A5's prometheus job).
+- `mirror` — cephfs-mirror / rbd-mirror RSS plus the series-identity
+  watchdog: a pid change or vanished daemon is a `series_reset` event —
+  the harness-side half of FM8's reset detection. No-ops when the
+  services aren't deployed (the burst shapes run none).
+- `hygiene` — /var/log used-KB trend, journald drop/suppress counts,
+  and the metrics-correctness spot check (active-mgr :9283 prometheus:
+  negative-sample count + `available_file_count`-class watch hits).
+  Defaults to the installer host; add hosts via `hygiene_hosts`.
+
+All parsers are pure module-level functions; the pack tests
+(`unittests/ceph/test_daemon_packs.py`) run them against fake
+installer/cluster nodes, including the crash-watcher once-only
+semantics, the MDS up:resolve flag, and the mirror pid-change watchdog.
+
+### Harness self-timing + orch-wedge detection (HRN-A4)
+
+Audit T5's two blind spots are closed: the 83696–83704 "poll succeeded,
+took four minutes" shape and 21431's SSH→agent-switch orch wedge used
+to run undetected until timeouts.
+
+- **PollTimer** (scale_helpers): every monitor poll — health detail,
+  mgr dump, orch ps, the mgr-host ps, orch status, agent-stats — is
+  timed and lands in per-command p50/p99/max summaries. A poll slower
+  than `poll_stall_warn_sec` (default 120 s, 0 disables) logs a POLL
+  STALL and records it as a stall event. Stalls are alerts/evidence by
+  default; turning them into a case gate is a per-profile A6 decision.
+- **OrchWedgeProbe** (scale_burst_ops, rides the orch-status poller at
+  `orch_wedge_poll_sec`/300 s): reads the active mgr's
+  `dump_ops_in_flight` on its host (via `cephadm enter`) and alerts when
+  the oldest op stuck `queued for module` exceeds
+  `orch_wedge_queue_age_sec` (default 900 s) — the state string comes
+  from MgrOpRequest itself, so this is the literal 21431 signature.
+  Best effort: when the surface is unavailable on a deployment the probe
+  records an absent sample and the poll-duration stall alert remains
+  the primary signal.
+- Every case report gains `poll_latencies` (monitor/orch/agent_stats
+  p50/p99/max + stall events) and `orch_wedge` (probe summary +
+  events). `parse_ops_in_flight` handles both the JSON-formatter and
+  text-table TrackedOp dump forms (pure, unit-tested).
+
+### Prometheus as a data source (HRN-A5)
+
+`utils/prom_source.py` — the bounded read path for observability §12:
+RECENT-WINDOW instant queries only (rate()[2m] style; no range pulls —
+prometheus itself is slow with many PGs, upstream 82914), per-query
+curl timeouts, a small fixed query set (`DEFAULT_LADDER_QUERIES`:
+pool IOPS/MBps, OSD apply/commit top-5, rgw req rate, scrape duration).
+`snapshots_prom` resolves the prometheus host via orch ps (fallback:
+the installer — the 249 conf co-locates them) and runs the queries per
+ladder step; every query failure is an error entry, never an exception.
+`divergence_check` (A5.2) flags ladder steps where client p99 climbed
+>20% while the cluster-side rate stayed within 5% of baseline — the
+"drop in the path" signature behind the two-run compare.
+
+### Workload ladder + baseline discipline (HRN-A6)
+
+`test_agent_scale_ladder.py` — five FIXED profiles as suite phases
+(small_file 4 KiB mix, large_file 64 MiB streams, metadata churn,
+mixed_steady 70/30, admin_listing), `ladder_iterations` (3) each at
+`ladder_step_sec` (60 s). Worker support: `size=<bytes>` mode knob
+(write-size override) and the bare `reset` token (clears the rolling
+latency rings so each step's p99 describes the step alone; lifetime
+counters kept). Per step: client deltas from stats v2 + cluster-side
+prometheus snapshot. The FIRST run writes `ladder_baseline.json`
+(`ladder_baseline` knob, default CWD — set it on the timing share for
+cross-run gating); later runs gate ops/s + p99 within
+`ladder_threshold_pct` (5%). The T9 transport pin is enforced.
+Metadata (A6.3): every case result carries `metadata` (build versions,
+fsid, suite scale, engine identity) via `case_metadata`.
+
+`utils/perf_model.py` — the parameterized `time = a + b*N` gates
+(A6.2): first runs RECORD (least-squares fit over ≥2 points, constants
+in a JSON model file), later runs GATE drift (tolerance_pct; the gate
+uses the PREVIOUS fit so one wild point cannot redefine the model).
+Model keys are the audit formulas (m1_replay_rate, f2_anchor_opens,
+rm3_dead_time, v4_knee); B-series runs feed the constants.
+
+### Upstream 83705/83704 dataset (HRN-A7)
+
+`utils/upstream_dataset.py` — assembles the publishable dataset every
+case (best effort, never a gate): CLI p99 per command + stall counts
+(A4), agent report cadence (agent-stats pacing refresh_rate), post-
+failover `pg_ready` windows (`ceph pg stat -f json` → pg_info.pg_ready,
+the mgr's PG-map repopulation signal — `pg_ready_window` polls it
+bounded), and prometheus collect durations. Written next to the case
+artifacts as `<case>_83705_dataset.json`, path recorded in the results;
+attach to the tracker #83705/#83704 threads.
 
 Topology numbers come from the cluster conf (roles + `location` zone
 labels); `scale.*` in the suite yaml only carries counts/knobs for

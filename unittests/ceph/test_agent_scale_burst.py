@@ -14,6 +14,8 @@ import sys
 import tempfile
 import time
 
+import pytest
+
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.join(REPO, "tests", "cephadm"))
 
@@ -204,6 +206,186 @@ def _read_stats(path):
         return {}
 
 
+def _spawn_worker(cfg):
+    """Popen a worker with mode/stats paths wired in; returns (proc, cfg)."""
+    base = tempfile.mkdtemp(prefix="burst-worker-test-")
+    cfg = dict(
+        cfg,
+        mode_file=os.path.join(base, "mode.json"),
+        stats_file=os.path.join(base, "stats.json"),
+    )
+    with open(os.path.join(base, "worker.json"), "w") as fh:
+        json.dump(cfg, fh)
+    with open(cfg["mode_file"], "w") as fh:
+        fh.write(cfg.get("mode", "fill"))
+    worker = os.path.join(
+        REPO, "tests", "cephadm", "cephadm_agent", "utils", "client_io_worker.py"
+    )
+    proc = subprocess.Popen(
+        [sys.executable, worker, "--config", os.path.join(base, "worker.json")],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    return proc, cfg
+
+
+def _wait_for_stats(cfg, predicate, timeout=60):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        stats = _read_stats(cfg["stats_file"])
+        if predicate(stats):
+            return stats
+        time.sleep(0.2)
+    raise AssertionError("worker phase timed out")
+
+
+def _stop_worker(proc, cfg):
+    with open(cfg["mode_file"], "w") as fh:
+        fh.write("stop")
+    proc.wait(timeout=60)
+
+
+def test_client_io_worker_hot_object_mode():
+    """A1.3: shared_read_target is provisioned at init and every steady
+    read hits it (G6's same-large-object amplification), independent of
+    the local object index."""
+    workdir = tempfile.mkdtemp(prefix="burst-worker-dir-")
+    proc, cfg = _spawn_worker(
+        {
+            "transport": "nfs",
+            "dir": workdir,
+            "mode": "steady",
+            "read_ratio": 0.8,
+            "object_size": 4096,
+            "stats_interval": 0.2,
+            "start_jitter_max": 0,
+            "index_cap": 100,
+            "shared_read_target": "hot-blob",
+            "shared_read_size": 65536,
+        }
+    )
+    try:
+        _wait_for_stats(cfg, lambda s: s.get("steady_ops_read_hot", 0) >= 30)
+        _stop_worker(proc, cfg)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+    stats = _read_stats(cfg["stats_file"])
+    assert stats["errors"] == 0, stats.get("last_error")
+    assert stats["shared_read_target"] == "hot-blob"
+    assert stats["shared_read_target_provisioned"] is True
+    assert stats["steady_ops_read_hot"] == stats["steady_ops_read"] >= 30
+    assert os.path.exists(os.path.join(workdir, "hot-blob"))
+    assert stats["steady_bytes_read"] == stats["steady_ops_read"] * 65536
+    assert stats["latency"]["read"]["n"] >= stats["steady_ops_read"]
+
+
+def test_client_io_worker_listing_mode():
+    """A1.4: steady list=1.0 turns every iteration into a prefix-filtered
+    streaming listing timed under the 'list' op type; read/write ops stop."""
+    workdir = tempfile.mkdtemp(prefix="burst-worker-dir-")
+    proc, cfg = _spawn_worker(
+        {
+            "transport": "nfs",
+            "dir": workdir,
+            "mode": "fill",
+            "read_ratio": 0.5,
+            "object_size": 4096,
+            "fill_bytes_limit": 3 * 4096,
+            "stats_interval": 0.2,
+            "start_jitter_max": 0,
+            "index_cap": 100,
+        }
+    )
+    try:
+        _wait_for_stats(cfg, lambda s: s.get("fill_ops_write") == 3)
+        with open(cfg["mode_file"], "w") as fh:
+            fh.write("steady list=1.0")
+        stats = _wait_for_stats(cfg, lambda s: s.get("steady_ops_list", 0) >= 20)
+        assert stats["last_list_entries"] == 3
+        _stop_worker(proc, cfg)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+    stats = _read_stats(cfg["stats_file"])
+    assert stats["errors"] == 0, stats.get("last_error")
+    assert stats["list_ratio"] == 1.0
+    assert stats["steady_ops_list"] >= 20
+    assert stats["steady_list_entries"] == stats["steady_ops_list"] * 3
+    assert stats["latency"]["list"]["n"] >= stats["steady_ops_list"]
+    assert stats["steady_ops_read"] == 0
+    assert stats["steady_ops_write"] == 0
+
+
+def test_client_io_worker_burst_duty_cycle():
+    """A1.7: steady burst=<on>/<off> runs ops for the on-window then
+    idles - with off=1000 s the op counters freeze after the first
+    on-window and stay frozen."""
+    workdir = tempfile.mkdtemp(prefix="burst-worker-dir-")
+    proc, cfg = _spawn_worker(
+        {
+            "transport": "nfs",
+            "dir": workdir,
+            "mode": "steady",
+            "read_ratio": 0.5,
+            "object_size": 4096,
+            "stats_interval": 0.2,
+            "start_jitter_max": 0,
+            "index_cap": 100,
+        }
+    )
+    try:
+        # plain steady first so the read mix has a live index
+        with open(cfg["mode_file"], "w") as fh:
+            fh.write("steady")
+        _wait_for_stats(cfg, lambda s: s.get("steady_ops_write", 0) >= 20)
+        # 1 s burst then effectively-forever idle
+        with open(cfg["mode_file"], "w") as fh:
+            fh.write("steady burst=1/1000")
+        _wait_for_stats(cfg, lambda s: s.get("burst_on_s") == 1.0)
+        time.sleep(2.5)  # the <=1.2 s on-window ends; the off-window freezes ops
+        frozen = _read_stats(cfg["stats_file"])
+        ops_frozen = (
+            frozen["steady_ops_read"]
+            + frozen["steady_ops_write"]
+            + frozen["steady_ops_delete"]
+        )
+        time.sleep(1.5)
+        stats = _read_stats(cfg["stats_file"])
+        ops_now = (
+            stats["steady_ops_read"]
+            + stats["steady_ops_write"]
+            + stats["steady_ops_delete"]
+        )
+        assert ops_now == ops_frozen
+        assert stats["burst_on_s"] == 1.0 and stats["burst_off_s"] == 1000.0
+        _stop_worker(proc, cfg)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+    stats = _read_stats(cfg["stats_file"])
+    assert stats["errors"] == 0, stats.get("last_error")
+
+
+def test_transport_pin_gate():
+    """A1.8/T9: perf-ladder configs refuse the rados fallback at deploy
+    time; the stats-side gate reports it for post-run checks."""
+    from cephadm_agent.utils.scale_burst_ops import (
+        check_transport_pinned,
+        transport_gate_from_stats,
+    )
+
+    # non-ladder configs are never gated
+    check_transport_pinned({"transport": "rados"})
+    check_transport_pinned({"transport": "s3", "perf_ladder": True})
+    check_transport_pinned({"transport": "nfs", "perf_ladder": True})
+    with pytest.raises(RuntimeError):
+        check_transport_pinned({"transport": "rados", "perf_ladder": True})
+    assert transport_gate_from_stats({"transport": "rados"}) is not None
+    assert transport_gate_from_stats({"transport": "s3"}) is None
+    assert transport_gate_from_stats({}) is None
+
+
 def test_client_io_worker_state_machine():
     workdir = tempfile.mkdtemp(prefix="burst-worker-dir-")
     stats = _run_worker(
@@ -230,6 +412,66 @@ def test_client_io_worker_state_machine():
     assert 0.5 < ratio < 0.9, ratio
     assert stats["mode"] == "stop"
     assert len(os.listdir(workdir)) >= 3
+    # stats v2: latency + error-taxonomy blocks ride along on every flush
+    assert stats["version"] == 2
+    latency = stats["latency"]
+    assert latency["bucket_ms"] == client_io_worker.LATENCY_BUCKETS_MS
+    assert latency["write"]["n"] == (
+        stats["fill_ops_write"] + stats["steady_ops_write"]
+    ), latency["write"]
+    assert latency["write"]["p50"] > 0
+    assert latency["read"]["n"] == stats["steady_ops_read"], latency["read"]
+    for op in client_io_worker.OP_TYPES:
+        block = latency[op]
+        assert sum(block["bucket_counts"]) == block["n"]
+        assert len(block["bucket_counts"]) == len(latency["bucket_ms"]) + 1
+    error_stats = stats["error_stats"]
+    assert error_stats["total"] == stats["errors"] == 0
+    assert sum(error_stats["classes"].values()) == 0
+    assert error_stats["recent"] == []
+    # default concurrency keeps the serial op-ordering guarantees
+    assert stats["concurrency"] == 1
+
+
+def test_client_io_worker_concurrency():
+    """concurrency=4: same state machine, ops from 4 op threads.
+
+    The fill limit may overshoot by up to one object per thread (documented
+    semantics), steady mixes read/write across threads, and the accounting
+    invariants (errors=0, byte counts, latency n >= successful ops) hold.
+    """
+    workdir = tempfile.mkdtemp(prefix="burst-worker-dir-")
+    stats = _run_worker(
+        {
+            "transport": "nfs",
+            "dir": workdir,
+            "mode": "fill",
+            "read_ratio": 0.7,
+            "object_size": 4096,
+            "fill_bytes_limit": 8 * 4096,
+            "stats_interval": 0.2,
+            "start_jitter_max": 0,
+            "index_cap": 100,
+            "concurrency": 4,
+        },
+        # cumulative thresholds: 8 fill + >=204 steady ops
+        [("fill", 8), ("steady", 212)],
+    )
+    assert stats["errors"] == 0, stats.get("last_error")
+    assert stats["concurrency"] == 4
+    assert 8 <= stats["fill_ops_write"] <= 12, stats["fill_ops_write"]
+    assert stats["fill_bytes_written"] == stats["fill_ops_write"] * 4096
+    ops = stats["steady_ops_read"] + stats["steady_ops_write"]
+    assert ops >= 200
+    assert stats["mode"] == "stop"
+    # latency: every attempt timed (n can exceed the success counters)
+    latency = stats["latency"]
+    assert latency["write"]["n"] >= stats["fill_ops_write"] + stats["steady_ops_write"]
+    assert latency["read"]["n"] >= stats["steady_ops_read"]
+    assert latency["write"]["p50"] > 0
+    for op in client_io_worker.OP_TYPES:
+        block = latency[op]
+        assert sum(block["bucket_counts"]) == block["n"]
 
 
 def test_summarize_agent_stats_deltas():
@@ -636,6 +878,39 @@ def test_parse_mode_line_directives():
         {"read_ratio": 0.8, "delete_ratio": 0.2},
     )
     assert client_io_worker.parse_mode_line("steady delete=oops")[1] == {}
+    # A1.4/A1.7: listing ratio and burst duty cycle
+    assert client_io_worker.parse_mode_line("steady list=0.1") == (
+        "steady",
+        {"list_ratio": 0.1},
+    )
+    assert client_io_worker.parse_mode_line("steady burst=2/3") == (
+        "steady",
+        {"burst_on": 2.0, "burst_off": 3.0},
+    )
+    assert client_io_worker.parse_mode_line("steady read=0.5 list=0.1 burst=1/0.5") == (
+        "steady",
+        {"read_ratio": 0.5, "list_ratio": 0.1, "burst_on": 1.0, "burst_off": 0.5},
+    )
+    # junk values are dropped, not fatal
+    assert client_io_worker.parse_mode_line("steady list=oops")[1] == {}
+    assert client_io_worker.parse_mode_line("steady burst=bogus")[1] == {}
+    # a one-sided burst line stores NEITHER half: burst_on without
+    # burst_off would KeyError the director's apply block and kill the
+    # worker mid-soak
+    assert client_io_worker.parse_mode_line("steady burst=300")[1] == {}
+    assert client_io_worker.parse_mode_line("steady burst=300/x")[1] == {}
+    # it=<n> ladder iteration tag: parsed (so the grammar is explicit and
+    # testable) but inert - the director has no handler for it
+    assert client_io_worker.parse_mode_line("steady reset size=4096 read=0.5 it=2") == (
+        "steady",
+        {
+            "write_size": 4096,
+            "read_ratio": 0.5,
+            "reset_latency": True,
+            "ladder_iteration": 2,
+        },
+    )
+    assert client_io_worker.parse_mode_line("steady it=oops")[1] == {}
 
 
 def test_client_io_worker_fill_bump_and_delete_stream():

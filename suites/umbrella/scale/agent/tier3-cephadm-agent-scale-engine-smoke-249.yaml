@@ -1,0 +1,198 @@
+---
+# ==================================================================================
+# Tier-level: 3
+# Test-Suite: tier3-cephadm-agent-scale-engine-smoke-249.yaml
+#
+# HRN-A1 e2e validation: the unified workload engine smoke run.
+# Same cluster shape/conf as tier3-cephadm-agent-scale-249.yaml
+# (conf/umbrella/scale/agent/249-node-agent-scale.yaml).
+#
+# Chain: TC-B1 (single-burst deploy) -> TC-B2 (protocol services) ->
+# TC-B3 (fill to 5% raw + steady IO with the engine knobs) -> engine smoke.
+#
+# The engine smoke case (test_agent_scale_engine_smoke.py) validates on the
+# live fleet, per worker:
+#   1. stats schema v2 (latency + error_stats blocks, bucket sums == n,
+#      error classes sum to total, concurrency recorded)
+#   2. the T9 transport pin (s3/nfs only, never the rados fallback)
+#   3. listing mode (steady list=1.0; G7's op shape)
+#   4. hot-object amplification (steady read=1.0; G6's shape) when
+#      shared_read_target is configured
+#   5. burst duty cycle (steady burst=2/3), ops keep flowing
+# then restores the steady mix, stops the workers and reports per-client
+# latency p99s as the run's evidence artifact.
+#
+# Engine knobs (passed through by TC-B3 into every worker config):
+#   concurrency: 4                - 4 op threads per worker
+#   shared_read_target: engine-smoke-hot (64 MiB) - G6 hot-object mode
+#   access_skew_alpha: 3.0        - Pareto rank-skew over the read index
+#
+# Run (same inventory/custom-configs as the 249 burst suite header):
+#   --cluster-conf conf/umbrella/scale/agent/249-node-agent-scale.yaml
+#   --custom-config ibmc_vpc=vpc-scale-tokyo
+#   --custom-config parallel_spawn_interval=2
+#   --custom-config parallel_max_worker=50
+# ==================================================================================
+tests:
+  - test:
+      name: Install ceph pre-requisites
+      desc: Installation of ceph pre-requisites
+      module: install_prereq.py
+      abort-on-fail: true
+      destroy-cluster: false
+
+  - test:
+      name: Cephadm Bootstrap (1 host, use_agent)
+      desc: Bootstrap single-host cluster with mgr/cephadm/use_agent=true
+      module: test_bootstrap.py
+      config:
+        command: bootstrap
+        base_cmd_args:
+          verbose: true
+        args:
+          custom_image: true
+          mon-ip: "node1"
+          orphan-initial-daemons: true
+          config:
+            mgr:
+              mgr/cephadm/use_agent: true
+      destroy-cluster: false
+      abort-on-fail: true
+
+  - test:
+      name: Cephadm agent burst scale TC-B1 single-burst deployment
+      desc: >
+        TC-B1: add all 218 remaining CEPH hosts with ONE orch apply host
+        spec; wait hosts/agents/OSDs; deploy mon+mgr (one per zone), OSD
+        drivegroup and the monitoring stack.
+      module: cephadm_agent.test_agent_scale_burst_deploy.py
+      abort-on-fail: true
+      destroy-cluster: false
+      config:
+        scale: &engine_smoke_scale_249
+          expected_hosts: 219
+          expected_osds: 1080
+          zones: [zone-1, zone-2, zone-3]
+          mon_count: 3
+          mgr_count: 3
+          mds_count: 36
+          mds_max_active: 18
+          rgw_count: 45
+          nfs_clusters: 5
+          fs_name: burstfs
+          osd_service_id: burst-all-devices
+          rgw_service_id: burst
+          rgw_realm: burst
+          rgw_zonegroup: burst
+          rgw_zone: burst
+          rgw_port: 8080
+          rgw_user_id: burst-scale
+          rgw_transport: s3
+          ec_profile: fastec-2-2
+          ec_k: 2
+          ec_m: 2
+          rgw_data_pool: burst-rgw-data
+          rgw_index_pool: burst-rgw-index
+          rgw_non_ec_pool: burst-rgw-non-ec
+          nfs_service_prefix: burst-nfs-
+          nfs_base_port: 2049
+          nfs_monitoring_base_port: 19000
+          nfs_subvol_group: burstnfs
+          # timeouts (seconds)
+          host_timeout: 7200
+          agent_timeout: 7200
+          osd_timeout: 21600
+          service_timeout: 7200
+          mds_state_timeout: 3600
+          orch_cmd_timeout: 14400
+          cmd_timeout: 1800
+          # monitors
+          health_poll_sec: 30
+          mgr_rss_poll_sec: 30
+          orch_status_poll_sec: 30
+          agent_stats_poll_sec: 60
+          fail_on_agent_down: true
+          max_mgr_rss_growth_kb: 0
+          mgr_rss_spike_threshold_pct: 20.0
+          mgr_rss_spike_min_samples: 5
+          mgr_rss_spike_cooldown_sec: 900
+          mgr_rss_spike_max_captures: 3
+          pyspy_record_duration: 60
+          agent_stats_max_bad_metadata: 0
+          agent_stats_max_handler_errors: 0
+          min_somaxconn: 512
+          fail_on_low_somaxconn: true
+          # fill + steady IO — quick fill; the smoke validates the engine,
+          # not cluster capacity. 2% raw of the 50-GiB-volume conf
+          # (~52.7 TiB) is ~1 TiB written; the full 249 suite keeps 20%.
+          fill_target_raw_percent: 2.0
+          fill_timeout: 86400
+          fill_poll_sec: 60
+          object_size: 4194304
+          read_ratio: 0.7
+          read_ratio_tolerance: 0.10
+          client_max_errors: 100
+          orch_probe_under_io: false
+          timing_share: ""
+          # ---- engine knobs (HRN-A1; TC-B3 pass-through) ----
+          concurrency: 4
+          shared_read_target: engine-smoke-hot
+          shared_read_size: 67108864
+          access_skew_alpha: 3.0
+          engine_smoke_stop_workers: true
+          # ---- HRN-A3 per-daemon monitor packs (opt-in) ----
+          monitor_packs: [mds, rgw, nfs]
+          # ---- HRN-A6 ladder knobs ----
+          ladder_step_sec: 60
+          ladder_iterations: 3
+          ladder_threshold_pct: 5.0
+          # ladder_baseline: /mnt/share/ladder_baseline_249.json  # set on a
+          # persistent share for cross-run baseline gating
+
+  - test:
+      name: Cephadm agent burst scale TC-B2 protocol services
+      desc: >
+        TC-B2: CephFS+MDS (18 up:active / 18 up:standby-replay), RGW with
+        fastEC 2+2 data pool (45 daemons), 5 NFS clusters zone-pinned.
+      module: cephadm_agent.test_agent_scale_burst_services.py
+      abort-on-fail: true
+      destroy-cluster: false
+      config:
+        scale: *engine_smoke_scale_249
+
+  - test:
+      name: TC-B3 client fill + steady IO (engine knobs on)
+      desc: >
+        TC-B3: half the clients fill via RGW (fastEC pool), half via NFS
+        until ~2% raw; then all clients run 70% read + 30% write with the
+        engine knobs (concurrency=4, hot-object target, Pareto skew).
+      module: cephadm_agent.test_agent_scale_burst_fill.py
+      abort-on-fail: true
+      destroy-cluster: false
+      config:
+        scale: *engine_smoke_scale_249
+
+  - test:
+      name: Workload ladder (HRN-A6)
+      desc: >
+        Five fixed profiles x 3 iterations against the live steady fleet:
+        small-file, large-file (64 MiB), metadata churn, mixed steady,
+        admin/listing. First run writes ladder_baseline.json; later runs
+        gate ops/s + p99 within 5%. Prometheus snapshots + client-vs-
+        cluster divergence flags per step (A5). T9 transport pin enforced.
+      module: cephadm_agent.test_agent_scale_ladder.py
+      destroy-cluster: false
+      config:
+        scale: *engine_smoke_scale_249
+
+  - test:
+      name: Unified workload engine smoke (HRN-A1 validation)
+      desc: >
+        Engine smoke: stats v2 schema + T9 transport pin + concurrency on
+        every worker, listing mode, hot-object amplification, burst duty
+        cycle; restores steady, stops the workers, reports per-client
+        latency p99s.
+      module: cephadm_agent.test_agent_scale_engine_smoke.py
+      destroy-cluster: false
+      config:
+        scale: *engine_smoke_scale_249

@@ -156,6 +156,25 @@ def _prepare_client(
         "stats_interval": 10,
         "index_cap": 20000,
     }
+    # engine knobs (HRN-A1): pass-through only — absent keys keep the
+    # worker's historical defaults, so the 249/591 suites are unchanged.
+    # The engine-smoke suite variant sets these to exercise the new modes.
+    # perf_ladder (with write_size) enables the deploy-time T9 pin
+    # (check_transport_pinned refuses the rados fallback before any
+    # worker starts); without the pass-through the knob could never fire.
+    for key in (
+        "concurrency",
+        "shared_read_target",
+        "shared_read_size",
+        "access_skew_alpha",
+        "list_prefix",
+        "list_delimiter",
+        "list_cap",
+        "write_size",
+        "perf_ladder",
+    ):
+        if scale.get(key) is not None:
+            base[key] = scale[key]
     if assignment["transport"] == "rgw":
         if scale["rgw_transport"] == "s3":
             node.exec_command(

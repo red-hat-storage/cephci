@@ -22,7 +22,8 @@
 #   zone-2: node84 mon-mgr | node85-node129 osd | node130-node141 mds-nfs | node142-node156 rgw | node157-node166 client
 #   zone-3: node167 mon-mgr | node168-node212 osd | node213-node224 mds-nfs | node225-node239 rgw | node240-node249 client
 #
-# Totals: 249 nodes, 1080 OSD data volumes (15 GiB) + 249 boot volumes.
+# Totals: 249 nodes, 1080 OSD data volumes (50 GiB each -> ~52.7 TiB raw
+# OSD capacity) + 249 boot volumes.
 # Flavors: 39 mon-mgr/mds-nfs nodes carry flavor {ibmc: bxf-4x16} (4 vCPU
 # each); the other 210 nodes use the run-wide bx2-2x8 (2 vCPU) -> 576 vCPU
 # (all-bx2-2x8 floor: 498 vCPU).
@@ -30,6 +31,11 @@
 # Quota check for vpc-scale-tokyo (region jp-tok: 1600 vCPU, 6000 volumes):
 #   vCPU : 576 (39x bxf-4x16 + 210x bx2-2x8) of 1600; all-bx2-2x8 would be 498
 #   volumes: 1080 data + 249 boot = 1329 of 6000
+#   storage: 1080x50 GiB data volumes ~= 56.6 TB (decimal) + boot volumes;
+#   verify the region's block-storage capacity quota before the run (the
+#   per-volume count quota is unchanged). Fill targets are percent-based, so
+#   a 20%-raw fill now writes ~10.5 TiB (was ~3.2 TiB at 15 GiB volumes) -
+#   budget fill time accordingly.
 #
 # Guest image comes from --inventory (ibm-rhel-9.8.yaml / ibm-rhel-10.2.yaml);
 # per-node image-name is omitted so it cannot override the inventory image.
@@ -82,7 +88,7 @@ globals:
         location:
           ibmc: zone-1
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node3:
         role:
           - osd
@@ -91,7 +97,7 @@ globals:
         location:
           ibmc: zone-1
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node4:
         role:
           - osd
@@ -100,7 +106,7 @@ globals:
         location:
           ibmc: zone-1
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node5:
         role:
           - osd
@@ -109,7 +115,7 @@ globals:
         location:
           ibmc: zone-1
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node6:
         role:
           - osd
@@ -118,7 +124,7 @@ globals:
         location:
           ibmc: zone-1
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node7:
         role:
           - osd
@@ -127,7 +133,7 @@ globals:
         location:
           ibmc: zone-1
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node8:
         role:
           - osd
@@ -136,7 +142,7 @@ globals:
         location:
           ibmc: zone-1
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node9:
         role:
           - osd
@@ -145,7 +151,7 @@ globals:
         location:
           ibmc: zone-1
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node10:
         role:
           - osd
@@ -154,7 +160,7 @@ globals:
         location:
           ibmc: zone-1
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node11:
         role:
           - osd
@@ -163,7 +169,7 @@ globals:
         location:
           ibmc: zone-1
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node12:
         role:
           - osd
@@ -172,7 +178,7 @@ globals:
         location:
           ibmc: zone-1
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node13:
         role:
           - osd
@@ -181,7 +187,7 @@ globals:
         location:
           ibmc: zone-1
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node14:
         role:
           - osd
@@ -190,7 +196,7 @@ globals:
         location:
           ibmc: zone-1
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node15:
         role:
           - osd
@@ -199,7 +205,7 @@ globals:
         location:
           ibmc: zone-1
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node16:
         role:
           - osd
@@ -208,7 +214,7 @@ globals:
         location:
           ibmc: zone-1
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node17:
         role:
           - osd
@@ -217,7 +223,7 @@ globals:
         location:
           ibmc: zone-1
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node18:
         role:
           - osd
@@ -226,7 +232,7 @@ globals:
         location:
           ibmc: zone-1
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node19:
         role:
           - osd
@@ -235,7 +241,7 @@ globals:
         location:
           ibmc: zone-1
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node20:
         role:
           - osd
@@ -244,7 +250,7 @@ globals:
         location:
           ibmc: zone-1
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node21:
         role:
           - osd
@@ -253,7 +259,7 @@ globals:
         location:
           ibmc: zone-1
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node22:
         role:
           - osd
@@ -262,7 +268,7 @@ globals:
         location:
           ibmc: zone-1
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node23:
         role:
           - osd
@@ -271,7 +277,7 @@ globals:
         location:
           ibmc: zone-1
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node24:
         role:
           - osd
@@ -280,7 +286,7 @@ globals:
         location:
           ibmc: zone-1
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node25:
         role:
           - osd
@@ -289,7 +295,7 @@ globals:
         location:
           ibmc: zone-1
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node26:
         role:
           - osd
@@ -298,7 +304,7 @@ globals:
         location:
           ibmc: zone-1
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node27:
         role:
           - osd
@@ -307,7 +313,7 @@ globals:
         location:
           ibmc: zone-1
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node28:
         role:
           - osd
@@ -316,7 +322,7 @@ globals:
         location:
           ibmc: zone-1
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node29:
         role:
           - osd
@@ -325,7 +331,7 @@ globals:
         location:
           ibmc: zone-1
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node30:
         role:
           - osd
@@ -334,7 +340,7 @@ globals:
         location:
           ibmc: zone-1
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node31:
         role:
           - osd
@@ -343,7 +349,7 @@ globals:
         location:
           ibmc: zone-1
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node32:
         role:
           - osd
@@ -352,7 +358,7 @@ globals:
         location:
           ibmc: zone-1
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node33:
         role:
           - osd
@@ -361,7 +367,7 @@ globals:
         location:
           ibmc: zone-1
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node34:
         role:
           - osd
@@ -370,7 +376,7 @@ globals:
         location:
           ibmc: zone-1
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node35:
         role:
           - osd
@@ -379,7 +385,7 @@ globals:
         location:
           ibmc: zone-1
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node36:
         role:
           - osd
@@ -388,7 +394,7 @@ globals:
         location:
           ibmc: zone-1
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node37:
         role:
           - osd
@@ -397,7 +403,7 @@ globals:
         location:
           ibmc: zone-1
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node38:
         role:
           - osd
@@ -406,7 +412,7 @@ globals:
         location:
           ibmc: zone-1
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node39:
         role:
           - osd
@@ -415,7 +421,7 @@ globals:
         location:
           ibmc: zone-1
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node40:
         role:
           - osd
@@ -424,7 +430,7 @@ globals:
         location:
           ibmc: zone-1
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node41:
         role:
           - osd
@@ -433,7 +439,7 @@ globals:
         location:
           ibmc: zone-1
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node42:
         role:
           - osd
@@ -442,7 +448,7 @@ globals:
         location:
           ibmc: zone-1
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node43:
         role:
           - osd
@@ -451,7 +457,7 @@ globals:
         location:
           ibmc: zone-1
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node44:
         role:
           - osd
@@ -460,7 +466,7 @@ globals:
         location:
           ibmc: zone-1
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node45:
         role:
           - osd
@@ -469,7 +475,7 @@ globals:
         location:
           ibmc: zone-1
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node46:
         role:
           - osd
@@ -478,7 +484,7 @@ globals:
         location:
           ibmc: zone-1
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node47:
         role:
           - mds
@@ -774,7 +780,7 @@ globals:
         location:
           ibmc: zone-2
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node86:
         role:
           - osd
@@ -783,7 +789,7 @@ globals:
         location:
           ibmc: zone-2
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node87:
         role:
           - osd
@@ -792,7 +798,7 @@ globals:
         location:
           ibmc: zone-2
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node88:
         role:
           - osd
@@ -801,7 +807,7 @@ globals:
         location:
           ibmc: zone-2
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node89:
         role:
           - osd
@@ -810,7 +816,7 @@ globals:
         location:
           ibmc: zone-2
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node90:
         role:
           - osd
@@ -819,7 +825,7 @@ globals:
         location:
           ibmc: zone-2
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node91:
         role:
           - osd
@@ -828,7 +834,7 @@ globals:
         location:
           ibmc: zone-2
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node92:
         role:
           - osd
@@ -837,7 +843,7 @@ globals:
         location:
           ibmc: zone-2
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node93:
         role:
           - osd
@@ -846,7 +852,7 @@ globals:
         location:
           ibmc: zone-2
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node94:
         role:
           - osd
@@ -855,7 +861,7 @@ globals:
         location:
           ibmc: zone-2
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node95:
         role:
           - osd
@@ -864,7 +870,7 @@ globals:
         location:
           ibmc: zone-2
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node96:
         role:
           - osd
@@ -873,7 +879,7 @@ globals:
         location:
           ibmc: zone-2
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node97:
         role:
           - osd
@@ -882,7 +888,7 @@ globals:
         location:
           ibmc: zone-2
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node98:
         role:
           - osd
@@ -891,7 +897,7 @@ globals:
         location:
           ibmc: zone-2
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node99:
         role:
           - osd
@@ -900,7 +906,7 @@ globals:
         location:
           ibmc: zone-2
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node100:
         role:
           - osd
@@ -909,7 +915,7 @@ globals:
         location:
           ibmc: zone-2
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node101:
         role:
           - osd
@@ -918,7 +924,7 @@ globals:
         location:
           ibmc: zone-2
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node102:
         role:
           - osd
@@ -927,7 +933,7 @@ globals:
         location:
           ibmc: zone-2
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node103:
         role:
           - osd
@@ -936,7 +942,7 @@ globals:
         location:
           ibmc: zone-2
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node104:
         role:
           - osd
@@ -945,7 +951,7 @@ globals:
         location:
           ibmc: zone-2
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node105:
         role:
           - osd
@@ -954,7 +960,7 @@ globals:
         location:
           ibmc: zone-2
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node106:
         role:
           - osd
@@ -963,7 +969,7 @@ globals:
         location:
           ibmc: zone-2
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node107:
         role:
           - osd
@@ -972,7 +978,7 @@ globals:
         location:
           ibmc: zone-2
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node108:
         role:
           - osd
@@ -981,7 +987,7 @@ globals:
         location:
           ibmc: zone-2
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node109:
         role:
           - osd
@@ -990,7 +996,7 @@ globals:
         location:
           ibmc: zone-2
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node110:
         role:
           - osd
@@ -999,7 +1005,7 @@ globals:
         location:
           ibmc: zone-2
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node111:
         role:
           - osd
@@ -1008,7 +1014,7 @@ globals:
         location:
           ibmc: zone-2
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node112:
         role:
           - osd
@@ -1017,7 +1023,7 @@ globals:
         location:
           ibmc: zone-2
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node113:
         role:
           - osd
@@ -1026,7 +1032,7 @@ globals:
         location:
           ibmc: zone-2
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node114:
         role:
           - osd
@@ -1035,7 +1041,7 @@ globals:
         location:
           ibmc: zone-2
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node115:
         role:
           - osd
@@ -1044,7 +1050,7 @@ globals:
         location:
           ibmc: zone-2
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node116:
         role:
           - osd
@@ -1053,7 +1059,7 @@ globals:
         location:
           ibmc: zone-2
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node117:
         role:
           - osd
@@ -1062,7 +1068,7 @@ globals:
         location:
           ibmc: zone-2
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node118:
         role:
           - osd
@@ -1071,7 +1077,7 @@ globals:
         location:
           ibmc: zone-2
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node119:
         role:
           - osd
@@ -1080,7 +1086,7 @@ globals:
         location:
           ibmc: zone-2
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node120:
         role:
           - osd
@@ -1089,7 +1095,7 @@ globals:
         location:
           ibmc: zone-2
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node121:
         role:
           - osd
@@ -1098,7 +1104,7 @@ globals:
         location:
           ibmc: zone-2
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node122:
         role:
           - osd
@@ -1107,7 +1113,7 @@ globals:
         location:
           ibmc: zone-2
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node123:
         role:
           - osd
@@ -1116,7 +1122,7 @@ globals:
         location:
           ibmc: zone-2
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node124:
         role:
           - osd
@@ -1125,7 +1131,7 @@ globals:
         location:
           ibmc: zone-2
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node125:
         role:
           - osd
@@ -1134,7 +1140,7 @@ globals:
         location:
           ibmc: zone-2
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node126:
         role:
           - osd
@@ -1143,7 +1149,7 @@ globals:
         location:
           ibmc: zone-2
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node127:
         role:
           - osd
@@ -1152,7 +1158,7 @@ globals:
         location:
           ibmc: zone-2
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node128:
         role:
           - osd
@@ -1161,7 +1167,7 @@ globals:
         location:
           ibmc: zone-2
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node129:
         role:
           - osd
@@ -1170,7 +1176,7 @@ globals:
         location:
           ibmc: zone-2
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node130:
         role:
           - mds
@@ -1466,7 +1472,7 @@ globals:
         location:
           ibmc: zone-3
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node169:
         role:
           - osd
@@ -1475,7 +1481,7 @@ globals:
         location:
           ibmc: zone-3
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node170:
         role:
           - osd
@@ -1484,7 +1490,7 @@ globals:
         location:
           ibmc: zone-3
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node171:
         role:
           - osd
@@ -1493,7 +1499,7 @@ globals:
         location:
           ibmc: zone-3
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node172:
         role:
           - osd
@@ -1502,7 +1508,7 @@ globals:
         location:
           ibmc: zone-3
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node173:
         role:
           - osd
@@ -1511,7 +1517,7 @@ globals:
         location:
           ibmc: zone-3
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node174:
         role:
           - osd
@@ -1520,7 +1526,7 @@ globals:
         location:
           ibmc: zone-3
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node175:
         role:
           - osd
@@ -1529,7 +1535,7 @@ globals:
         location:
           ibmc: zone-3
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node176:
         role:
           - osd
@@ -1538,7 +1544,7 @@ globals:
         location:
           ibmc: zone-3
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node177:
         role:
           - osd
@@ -1547,7 +1553,7 @@ globals:
         location:
           ibmc: zone-3
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node178:
         role:
           - osd
@@ -1556,7 +1562,7 @@ globals:
         location:
           ibmc: zone-3
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node179:
         role:
           - osd
@@ -1565,7 +1571,7 @@ globals:
         location:
           ibmc: zone-3
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node180:
         role:
           - osd
@@ -1574,7 +1580,7 @@ globals:
         location:
           ibmc: zone-3
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node181:
         role:
           - osd
@@ -1583,7 +1589,7 @@ globals:
         location:
           ibmc: zone-3
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node182:
         role:
           - osd
@@ -1592,7 +1598,7 @@ globals:
         location:
           ibmc: zone-3
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node183:
         role:
           - osd
@@ -1601,7 +1607,7 @@ globals:
         location:
           ibmc: zone-3
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node184:
         role:
           - osd
@@ -1610,7 +1616,7 @@ globals:
         location:
           ibmc: zone-3
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node185:
         role:
           - osd
@@ -1619,7 +1625,7 @@ globals:
         location:
           ibmc: zone-3
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node186:
         role:
           - osd
@@ -1628,7 +1634,7 @@ globals:
         location:
           ibmc: zone-3
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node187:
         role:
           - osd
@@ -1637,7 +1643,7 @@ globals:
         location:
           ibmc: zone-3
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node188:
         role:
           - osd
@@ -1646,7 +1652,7 @@ globals:
         location:
           ibmc: zone-3
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node189:
         role:
           - osd
@@ -1655,7 +1661,7 @@ globals:
         location:
           ibmc: zone-3
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node190:
         role:
           - osd
@@ -1664,7 +1670,7 @@ globals:
         location:
           ibmc: zone-3
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node191:
         role:
           - osd
@@ -1673,7 +1679,7 @@ globals:
         location:
           ibmc: zone-3
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node192:
         role:
           - osd
@@ -1682,7 +1688,7 @@ globals:
         location:
           ibmc: zone-3
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node193:
         role:
           - osd
@@ -1691,7 +1697,7 @@ globals:
         location:
           ibmc: zone-3
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node194:
         role:
           - osd
@@ -1700,7 +1706,7 @@ globals:
         location:
           ibmc: zone-3
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node195:
         role:
           - osd
@@ -1709,7 +1715,7 @@ globals:
         location:
           ibmc: zone-3
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node196:
         role:
           - osd
@@ -1718,7 +1724,7 @@ globals:
         location:
           ibmc: zone-3
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node197:
         role:
           - osd
@@ -1727,7 +1733,7 @@ globals:
         location:
           ibmc: zone-3
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node198:
         role:
           - osd
@@ -1736,7 +1742,7 @@ globals:
         location:
           ibmc: zone-3
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node199:
         role:
           - osd
@@ -1745,7 +1751,7 @@ globals:
         location:
           ibmc: zone-3
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node200:
         role:
           - osd
@@ -1754,7 +1760,7 @@ globals:
         location:
           ibmc: zone-3
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node201:
         role:
           - osd
@@ -1763,7 +1769,7 @@ globals:
         location:
           ibmc: zone-3
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node202:
         role:
           - osd
@@ -1772,7 +1778,7 @@ globals:
         location:
           ibmc: zone-3
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node203:
         role:
           - osd
@@ -1781,7 +1787,7 @@ globals:
         location:
           ibmc: zone-3
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node204:
         role:
           - osd
@@ -1790,7 +1796,7 @@ globals:
         location:
           ibmc: zone-3
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node205:
         role:
           - osd
@@ -1799,7 +1805,7 @@ globals:
         location:
           ibmc: zone-3
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node206:
         role:
           - osd
@@ -1808,7 +1814,7 @@ globals:
         location:
           ibmc: zone-3
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node207:
         role:
           - osd
@@ -1817,7 +1823,7 @@ globals:
         location:
           ibmc: zone-3
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node208:
         role:
           - osd
@@ -1826,7 +1832,7 @@ globals:
         location:
           ibmc: zone-3
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node209:
         role:
           - osd
@@ -1835,7 +1841,7 @@ globals:
         location:
           ibmc: zone-3
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node210:
         role:
           - osd
@@ -1844,7 +1850,7 @@ globals:
         location:
           ibmc: zone-3
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node211:
         role:
           - osd
@@ -1853,7 +1859,7 @@ globals:
         location:
           ibmc: zone-3
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node212:
         role:
           - osd
@@ -1862,7 +1868,7 @@ globals:
         location:
           ibmc: zone-3
         no-of-volumes: 8
-        disk-size: 15
+        disk-size: 50
       node213:
         role:
           - mds

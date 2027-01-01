@@ -35,15 +35,17 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from cephadm_agent.helpers import get_node_for_host, log, setup_run, shell
+from cephadm_agent.helpers import get_fsid, get_node_for_host, log, setup_run, shell
 from cephadm_agent.utils.collate_scale_timings import (
     TIMINGS_AGGREGATE_NAME,
     load_run_timings,
     write_case_timings,
     write_html_report,
 )
+from cephadm_agent.utils.daemon_packs import build_monitor_packs
 from cephadm_agent.utils.scale_helpers import (
     BackgroundMonitor,
+    PollTimer,
     TimingRecord,
     get_active_mgr_hostname,
     online_hostnames,
@@ -58,6 +60,7 @@ from cephadm_agent.utils.scale_regression_ops import (
     _publish_share,
     _resolve_log_dir,
 )
+from cephadm_agent.utils.upstream_dataset import assemble_83705_dataset, write_dataset
 
 ExecuteFn = Callable[
     [Any, Any, Dict[str, Any], List[TimingRecord], Any, Any, Any], Dict[str, Any]
@@ -132,7 +135,19 @@ def clamp_soak_duration(scale: Dict[str, Any], desired: float) -> float:
     TC-B4 completes with a full report even when the pre-soak phases
     (install/bootstrap/burst/fill/failover) ran long. Falls back to the
     configured duration when no anchor or no budget is configured.
+
+    A2.3: a detached multi-day soak (``soak_days`` set) is EXEMPT - the
+    soak outlives the job (the collector and workers run under nohup on
+    the cluster, and a later gate-suite job evaluates the slope), so
+    clamping to this job's wall clock would defeat the whole point.
     """
+    if scale.get("soak_days"):
+        log.info(
+            "detached multi-day soak (soak_days={0}); soak clamping disabled".format(
+                scale["soak_days"]
+            )
+        )
+        return desired
     budget = float(scale.get("suite_time_budget_sec") or 0)
     reserve = float(scale.get("soak_gate_reserve_sec") or 600)
     minimum = float(scale.get("soak_min_duration") or 0)
@@ -529,6 +544,185 @@ def retarget_sample_hosts(
 # ---------------------------------------------------------------------------
 
 
+# ---------------------------------------------------------------------------
+# HRN-A4: orch-wedge detection (audit T5, 21431's shape)
+# ---------------------------------------------------------------------------
+
+
+def parse_ops_in_flight(text: str) -> Dict[str, Any]:
+    """`ceph daemon mgr.X dump_ops_in_flight` -> the wedge view (pure).
+
+    Handles both the JSON-formatter output and the text-table form of the
+    TrackedOp dump. A mgr CLI op stuck with the ``queued for module``
+    state (MgrOpRequest::_get_state_string surfaces it inside the op's
+    description) means the cephadm module is wedged; ``age`` is the
+    wall-clock seconds since that op was initiated - 21431's
+    SSH->agent-switch wedge shows up here as an ever-growing age.
+    """
+    ops: List[Dict[str, Any]] = []
+    stripped = (text or "").strip()
+    if stripped.startswith("{"):
+        try:
+            data = json.loads(stripped)
+            root = data.get("ops_in_flight", {}) or {}
+            for op in root.get("ops", []) or data.get("ops", []) or []:
+                ops.append(
+                    {
+                        "description": str(op.get("description", "")),
+                        "age": op.get("age"),
+                    }
+                )
+        except ValueError:
+            ops = []
+    if not ops and stripped:
+        # text form: blocks open at 'description:' and carry an 'age:' line
+        current: Optional[Dict[str, Any]] = None
+        for line in stripped.splitlines():
+            key, _, val = line.strip().partition(": ")
+            if key == "description":
+                if current:
+                    ops.append(current)
+                current = {"description": val, "age": None}
+            elif key == "age" and current is not None:
+                try:
+                    current["age"] = float(val)
+                except ValueError:
+                    pass
+        if current:
+            ops.append(current)
+    queued = [o for o in ops if "queued for module" in o["description"]]
+    ages = [float(o["age"]) for o in queued if o["age"] is not None]
+    return {
+        "num_ops": len(ops),
+        "queued_for_module_ops": len(queued),
+        "max_queued_for_module_age_sec": max(ages) if ages else None,
+        "absent": not stripped,
+    }
+
+
+class OrchWedgeProbe:
+    """A4.2: alerts when the active mgr has an op stuck queued for module.
+
+    Best effort by design: the probe reads the mgr's dump_ops_in_flight
+    on the active mgr's host (via cephadm enter); when that surface is
+    unavailable on a deployment the poll-duration stall alert in
+    OrchestrationTimer remains the primary wedge signal. A wedged probe
+    never raises - it records an absent sample.
+    """
+
+    def __init__(
+        self,
+        installer,
+        ceph_cluster,
+        threshold_sec: float = 900.0,
+        interval: float = 300.0,
+    ):
+        self.installer = installer
+        self.ceph_cluster = ceph_cluster
+        self.threshold_sec = float(threshold_sec)
+        self.interval = float(interval)
+        self.samples: List[Dict[str, Any]] = []
+        self.events: List[Dict[str, Any]] = []
+        self._last_run = 0.0
+
+    def due(self, now: Optional[float] = None) -> bool:
+        return (now or time.time()) - self._last_run >= self.interval
+
+    def _active_mgr(self) -> Tuple[str, str, str]:
+        """(active_name, daemon_id, hostname) via the ceph CLI."""
+        try:
+            out, _ = shell_t(self.installer, "ceph mgr dump -f json", 300)
+            active = json.loads(out or "{}").get("active_name", "")
+        except Exception:
+            return "", "", ""
+        try:
+            out, _ = shell_t(
+                self.installer, "ceph orch ps --daemon-type mgr -f json", 300
+            )
+            mgrs = json.loads(out or "[]")
+        except Exception:
+            return active, "", ""
+        for m in mgrs:
+            if m.get("daemon_id") == active or m.get("is_active"):
+                return active, str(m.get("daemon_id", "")), str(m.get("hostname", ""))
+        if active:
+            for m in mgrs:
+                if (
+                    active.startswith(m.get("hostname", ""))
+                    or m.get("hostname", "") in active
+                ):
+                    return (
+                        active,
+                        str(m.get("daemon_id", "")),
+                        str(m.get("hostname", "")),
+                    )
+        return active, "", ""
+
+    def probe(self) -> Dict[str, Any]:
+        self._last_run = time.time()
+        sample: Dict[str, Any] = {
+            "t": time.time(),
+            "ts": utc_now(),
+            "active_mgr": "",
+            "num_ops": None,
+            "queued_for_module_ops": None,
+            "wedge_age_sec": None,
+            "absent": True,
+        }
+        active, daemon_id, hostname = self._active_mgr()
+        sample["active_mgr"] = active
+        node = (
+            get_node_for_host(self.ceph_cluster, hostname)
+            if (daemon_id and hostname)
+            else None
+        )
+        if node is not None:
+            try:
+                out, _ = node.exec_command(
+                    sudo=True,
+                    cmd=(
+                        "cephadm enter --name mgr.{0} -- ceph daemon mgr.{0} "
+                        "dump_ops_in_flight 2>/dev/null"
+                    ).format(daemon_id),
+                    timeout=120,
+                    check_ec=False,
+                )
+                sample.update(parse_ops_in_flight(out or ""))
+                sample["wedge_age_sec"] = sample.get("max_queued_for_module_age_sec")
+            except Exception as exc:
+                log.info("orch wedge probe unavailable: {0}".format(exc))
+        self.samples.append(sample)
+        age = sample.get("wedge_age_sec")
+        if age is not None and age > self.threshold_sec:
+            event = {
+                "ts": utc_now(),
+                "active_mgr": active,
+                "queued_age_sec": round(age, 1),
+                "queued_ops": sample.get("queued_for_module_ops"),
+            }
+            self.events.append(event)
+            log.warning(
+                "ORCH WEDGE: oldest op queued for module on {0} is {1:.0f}s old "
+                "(> {2:.0f}s) - 21431's shape".format(active, age, self.threshold_sec)
+            )
+        return sample
+
+    def summary(self) -> Dict[str, Any]:
+        max_age = None
+        for s in self.samples:
+            if s.get("wedge_age_sec") is not None:
+                max_age = (
+                    s["wedge_age_sec"]
+                    if max_age is None
+                    else max(max_age, s["wedge_age_sec"])
+                )
+        return {
+            "probes": len(self.samples),
+            "events": list(self.events),
+            "max_queued_for_module_age_sec": max_age,
+        }
+
+
 class OrchestrationTimer:
     """
     Records the wall time of every orchestration operation.
@@ -539,10 +733,19 @@ class OrchestrationTimer:
     explicit ops are visible in the artifacts.
     """
 
-    def __init__(self, installer, interval: float = 30.0, cmd_timeout: float = 14400):
+    def __init__(
+        self,
+        installer,
+        interval: float = 30.0,
+        cmd_timeout: float = 14400,
+        poll_stall_warn_sec: float = 120.0,
+        wedge_probe: Optional[OrchWedgeProbe] = None,
+    ):
         self.installer = installer
         self.interval = interval
         self.cmd_timeout = cmd_timeout
+        self.poll_timer = PollTimer("orch", poll_stall_warn_sec)
+        self.wedge_probe = wedge_probe
         self.ops: List[TimingRecord] = []
         self.status_samples: List[Dict[str, Any]] = []
         self._lock = threading.Lock()
@@ -636,14 +839,28 @@ class OrchestrationTimer:
             ],
         }
 
+    def _poll_once(self) -> None:
+        """One orch-status poll, timed (A4.1); the wedge probe rides along
+        at its own cadence (A4.2). The poll keeps its 120 s timeout so a
+        wedged orchestrator cannot wedge the poller too."""
+        out, _ = self.poll_timer.timed(
+            "ceph orch status", shell_t, self.installer, "ceph orch status -f json", 120
+        )
+        status = json.loads(out) if out.strip() else {}
+        status["ts"] = utc_now()
+        with self._lock:
+            self.status_samples.append(status)
+        if self.wedge_probe is not None and self.wedge_probe.due():
+            self.wedge_probe.probe()
+
+    def poll_summary(self) -> Dict[str, Any]:
+        """A4.1: poll-duration p50/p99/max + stall events."""
+        return self.poll_timer.summary()
+
     def _poll_loop(self) -> None:
         while not self._stop.is_set():
             try:
-                out, _ = shell_t(self.installer, "ceph orch status -f json", 120)
-                status = json.loads(out) if out.strip() else {}
-                status["ts"] = utc_now()
-                with self._lock:
-                    self.status_samples.append(status)
+                self._poll_once()
             except Exception as exc:
                 log.warning("orch status poll failed: {0}".format(exc))
             self._stop.wait(self.interval)
@@ -732,10 +949,17 @@ class AgentStatsSampler:
     CLI (available=False) instead of failing.
     """
 
-    def __init__(self, installer, interval: float = 60.0, cmd_timeout: float = 300.0):
+    def __init__(
+        self,
+        installer,
+        interval: float = 60.0,
+        cmd_timeout: float = 300.0,
+        poll_stall_warn_sec: float = 120.0,
+    ):
         self.installer = installer
         self.interval = interval
         self.cmd_timeout = cmd_timeout
+        self.poll_timer = PollTimer("agent_stats", poll_stall_warn_sec)
         self.samples: List[Dict[str, Any]] = []
         self.poll_failures = 0
         self._reset_supported = True
@@ -788,14 +1012,25 @@ class AgentStatsSampler:
         )
 
     def snapshot_once(self) -> Dict[str, Any]:
-        """One-shot poll (used by TCs at key moments); also cached here."""
-        out, _ = shell_t(
-            self.installer, "ceph cephadm agent-stats -f json", self.cmd_timeout
+        """One-shot poll (used by TCs at key moments); also cached here.
+        Timed (A4.1): the agent-stats CLI goes through the active mgr, so
+        a slow poll is the same 83696-83704 stall class as a slow health
+        poll."""
+        out, _ = self.poll_timer.timed(
+            "ceph cephadm agent-stats",
+            shell_t,
+            self.installer,
+            "ceph cephadm agent-stats -f json",
+            self.cmd_timeout,
         )
         stats = json.loads(out) if out.strip() else {}
         with self._lock:
             self.samples.append(stats)
         return stats
+
+    def poll_summary(self) -> Dict[str, Any]:
+        """A4.1: poll-duration p50/p99/max + stall events."""
+        return self.poll_timer.summary()
 
     def first(self) -> Dict[str, Any]:
         with self._lock:
@@ -1221,7 +1456,293 @@ def worker_paths(node) -> Dict[str, str]:
     }
 
 
+# ---------------------------------------------------------------------------
+# detached multi-day soak (HRN-A2): collector on the installer
+# ---------------------------------------------------------------------------
+
+SOAK_DIR = "/root/agent_scale_soak"
+SOAK_SCRIPT = "soak_collector.py"
+
+
+def soak_paths() -> Dict[str, str]:
+    return {
+        "script": "{0}/{1}".format(SOAK_DIR, SOAK_SCRIPT),
+        "config": "{0}/soak_config.json".format(SOAK_DIR),
+        "control": "{0}/control".format(SOAK_DIR),
+        "status": "{0}/status.json".format(SOAK_DIR),
+        "samples": "{0}/samples.jsonl".format(SOAK_DIR),
+        "agent_stats": "{0}/agent_stats.jsonl".format(SOAK_DIR),
+        "state": "{0}/soak_state.json".format(SOAK_DIR),
+        "log": "{0}/soak_collector.log".format(SOAK_DIR),
+        "pid": "{0}/soak_collector.pid".format(SOAK_DIR),
+    }
+
+
+def push_soak_collector(installer) -> None:
+    """Copy soak_collector.py from the repo to the installer."""
+    local = os.path.join(os.path.dirname(os.path.abspath(__file__)), SOAK_SCRIPT)
+    with open(local, "r", encoding="utf-8") as fh:
+        content = fh.read()
+    installer.exec_command(sudo=True, cmd="mkdir -p {0}".format(SOAK_DIR))
+    write_remote_file(installer, soak_paths()["script"], content)
+
+
+def active_mgr_hostname(installer) -> str:
+    """Hostname of the active mgr (suite-side twin of the collector's
+    resolver, for the ssh canary and logging)."""
+    out, _ = shell_t(installer, "ceph mgr dump -f json", 300)
+    try:
+        active = json.loads(out or "{}").get("active_name", "")
+    except ValueError:
+        return ""
+    out, _ = shell_t(installer, "ceph orch ps --daemon-type mgr -f json", 300)
+    try:
+        mgrs = json.loads(out or "[]")
+    except ValueError:
+        return ""
+    for m in mgrs:
+        if m.get("daemon_id") == active or m.get("is_active"):
+            return m.get("hostname", "")
+    if active:
+        for m in mgrs:
+            if (
+                active.startswith(m.get("hostname", ""))
+                or m.get("hostname", "") in active
+            ):
+                return m.get("hostname", "")
+    return ""
+
+
+def discover_mgr_ssh(installer, scale: Dict[str, Any]) -> Optional[str]:
+    """Find an ssh invocation that reaches cluster hosts from the installer.
+
+    Returns a command template with a {host} placeholder, or None. An
+    explicit ``soak_ssh_cmd`` in the suite config wins; otherwise the
+    cephadm-managed identity (/var/lib/ceph/cephadm/cephadm.ssh_key) is
+    tried with the common cephadm users, then plain root ssh. A canary
+    echo through the candidate verifies it before the collector relies
+    on it for days.
+    """
+    host = active_mgr_hostname(installer)
+    if not host:
+        log.warning("soak ssh discovery: cannot resolve the active mgr host")
+        return None
+    explicit = str(scale.get("soak_ssh_cmd") or "").strip()
+    candidates = [explicit] if explicit else []
+    for user in ("root", "cephadm"):
+        candidates.append(
+            "ssh -i /var/lib/ceph/cephadm/cephadm.ssh_key -o StrictHostKeyChecking=no "
+            "-o BatchMode=yes -o ConnectTimeout=15 {0}@{{host}}".format(user)
+        )
+    candidates.append(
+        "ssh -o StrictHostKeyChecking=no -o BatchMode=yes -o ConnectTimeout=15 root@{host}"
+    )
+    for tpl in candidates:
+        if not tpl:
+            continue
+        try:
+            out, _ = installer.exec_command(
+                sudo=True,
+                cmd="{0} 'echo soak-canary-ok'".format(tpl.format(host=host)),
+                timeout=60,
+                check_ec=False,
+            )
+        except Exception as exc:
+            log.info("soak ssh canary failed ({0}): {1}".format(tpl, exc))
+            continue
+        if "soak-canary-ok" in (out or ""):
+            log.info("soak ssh canary OK: {0}".format(tpl))
+            return tpl
+        log.info("soak ssh canary rejected: {0}".format(tpl))
+    return None
+
+
+def start_soak_collector(
+    installer, scale: Dict[str, Any], ssh_cmd: str
+) -> Dict[str, Any]:
+    """Deploy + nohup the collector on the installer; wait for the first
+    heartbeat (status.json rewritten every sample cycle). Returns it."""
+    paths = soak_paths()
+    push_soak_collector(installer)
+    cfg = {
+        "mode": str(scale.get("soak_mode", "remote-ps")),
+        "pgrep": str(scale.get("soak_pgrep", "ceph-mgr")),
+        "ssh_cmd": ssh_cmd or "",
+        "ceph": "cephadm shell -- ceph",
+        "out_dir": SOAK_DIR,
+        "sample_interval": float(scale.get("soak_sample_interval", 30)),
+        "agent_stats": bool(scale.get("soak_agent_stats", True)),
+        "agent_stats_interval": float(scale.get("soak_agent_stats_interval", 60)),
+        "fsync_every": 10,
+    }
+    if cfg["mode"] == "remote-ps" and not cfg["ssh_cmd"]:
+        raise AssertionError(
+            "remote-ps needs a working ssh template: set soak_ssh_cmd in the "
+            "suite yaml, or fix the canary discovery (see discover_mgr_ssh)"
+        )
+    write_remote_file(installer, paths["config"], json.dumps(cfg, indent=2))
+    installer.exec_command(sudo=True, cmd="printf 'run' > {0}".format(paths["control"]))
+    installer.exec_command(
+        sudo=True,
+        # < /dev/null: same nohup stdin rule as the IO workers (run 249)
+        cmd=(
+            "cd {0} && nohup python3 {1} --config {2} < /dev/null > {3} 2>&1 & "
+            "echo $! > {4}"
+        ).format(
+            SOAK_DIR, paths["script"], paths["config"], paths["log"], paths["pid"]
+        ),
+        timeout=120,
+    )
+    deadline = time.time() + max(90.0, 3 * cfg["sample_interval"] + 60.0)
+    while time.time() < deadline:
+        status = read_soak_status(installer)
+        if status:
+            log.info("soak collector heartbeat: {0}".format(status))
+            return status
+        time.sleep(10)
+    out, _ = installer.exec_command(
+        sudo=True, cmd="tail -n 30 {0}".format(paths["log"]), check_ec=False
+    )
+    raise AssertionError(
+        "soak collector did not report a heartbeat; log tail:\n{0}".format(out or "")
+    )
+
+
+def soak_collector_alive(installer) -> bool:
+    paths = soak_paths()
+    out, _ = installer.exec_command(
+        sudo=True,
+        cmd='pid=$(cat {0} 2>/dev/null); [ -n "$pid" ] && kill -0 $pid && echo alive'.format(
+            paths["pid"]
+        ),
+        check_ec=False,
+    )
+    return "alive" in (out or "")
+
+
+def read_soak_status(installer) -> Dict[str, Any]:
+    out, _ = installer.exec_command(
+        sudo=True, cmd="cat {0}".format(soak_paths()["status"]), check_ec=False
+    )
+    try:
+        return json.loads(out) if out and out.strip() else {}
+    except ValueError:
+        return {}
+
+
+def fetch_soak_text(installer, which: str) -> str:
+    out, _ = installer.exec_command(
+        sudo=True, cmd="cat {0}".format(soak_paths()[which]), check_ec=False
+    )
+    return out or ""
+
+
+def write_soak_state(installer, state: Dict[str, Any]) -> None:
+    write_remote_file(installer, soak_paths()["state"], json.dumps(state, indent=2))
+
+
+def read_soak_state(installer) -> Dict[str, Any]:
+    out, _ = installer.exec_command(
+        sudo=True, cmd="cat {0}".format(soak_paths()["state"]), check_ec=False
+    )
+    try:
+        return json.loads(out) if out and out.strip() else {}
+    except ValueError:
+        return {}
+
+
+def stop_soak_collector(installer, timeout: float = 120.0) -> None:
+    """Clean stop via the control file; kill fallback after the timeout."""
+    paths = soak_paths()
+    installer.exec_command(
+        sudo=True, cmd="printf 'stop' > {0}".format(paths["control"])
+    )
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if not soak_collector_alive(installer):
+            log.info("soak collector stopped cleanly")
+            return
+        time.sleep(5)
+    installer.exec_command(
+        sudo=True,
+        cmd='pid=$(cat {0}); [ -n "$pid" ] && kill -9 $pid || true'.format(
+            paths["pid"]
+        ),
+        check_ec=False,
+    )
+    log.warning("soak collector did not stop within {0:.0f}s; killed".format(timeout))
+
+
+def case_metadata(installer, scale: Dict[str, Any]) -> Dict[str, Any]:
+    """A6.3: stamp build/conf/environment/engine identity into every case.
+
+    Best effort by design - a metadata field that cannot be read is
+    absent, never fatal; the point is that every timing artifact can be
+    traced to the exact build and topology that produced it.
+    """
+    meta: Dict[str, Any] = {
+        "ts": utc_now(),
+        "suite_scale": {
+            k: scale.get(k)
+            for k in (
+                "expected_hosts",
+                "expected_osds",
+                "mds_count",
+                "rgw_count",
+                "nfs_clusters",
+            )
+            if scale.get(k) is not None
+        },
+        "engine": {
+            "worker_stats_schema": 2,
+            "soak_collector": True,
+        },
+    }
+    try:
+        out, _ = shell(installer, "ceph versions")
+        meta["build"] = (out or "").strip().splitlines()
+    except Exception:
+        meta["build"] = None
+    try:
+        meta["fsid"] = get_fsid(installer)
+    except Exception:
+        meta["fsid"] = None
+    return meta
+
+
+def check_transport_pinned(cfg: Dict[str, Any]) -> None:
+    """A1.8 / audit T9: perf-ladder profiles must never run on rados.
+
+    RadosStore shells out to the ``rados`` CLI per op - it measures
+    subprocess overhead, not the protocol under test - so a ladder run
+    configured for the rados fallback is a config error, not a perf
+    result. Suites set ``perf_ladder: true`` in the worker config (or the
+    suite-level ``scale.perf_ladder`` knob mapped into it); this fails at
+    deployment time, before any worker starts.
+    """
+    if cfg.get("perf_ladder") and cfg.get("transport") == "rados":
+        raise RuntimeError(
+            "perf ladder profiles must pin transport s3/nfs (audit T9): "
+            "rados shells out per op and measures subprocess overhead, "
+            "not the protocol under test"
+        )
+
+
+def transport_gate_from_stats(stats: Dict[str, Any]) -> Optional[str]:
+    """Post-run view of the T9 pin for a perf-ladder worker.
+
+    Returns a failure reason when the worker's stats show the rados
+    fallback was used despite the pin, else None. The ladder phases (A6)
+    call this per worker when collecting step artifacts; the transport is
+    recorded in every stats flush.
+    """
+    if stats.get("transport") == "rados":
+        return "rados transport used on a perf-ladder profile (T9 pin)"
+    return None
+
+
 def start_worker(node, cfg: Dict[str, Any]) -> None:
+    check_transport_pinned(cfg)
     push_worker_script(node)
     paths = worker_paths(node)
     write_remote_file(node, paths["config"], json.dumps(cfg, indent=2))
@@ -1848,14 +2369,30 @@ def run_burst_case(
         spike_max_captures=int(scale["mgr_rss_spike_max_captures"]),
         pyspy_record_duration=int(scale["pyspy_record_duration"]),
         artifact_dir=log_dir,
+        # HRN-A3: opt-in per-daemon packs (scale.monitor_packs list);
+        # absent key -> no packs -> existing suites unchanged
+        packs=build_monitor_packs(ceph_cluster, installer, scale),
+        # HRN-A4: poll-duration stall alerts (0 disables)
+        poll_stall_warn_sec=float(scale.get("poll_stall_warn_sec", 120) or 0),
     )
     orch = OrchestrationTimer(
         installer,
         interval=float(scale["orch_status_poll_sec"]),
         cmd_timeout=float(scale["orch_cmd_timeout"]),
+        poll_stall_warn_sec=float(scale.get("poll_stall_warn_sec", 120) or 0),
+        # HRN-A4: orch-wedge detection - an op stuck queued-for-module on
+        # the active mgr (21431's shape); alert above the age threshold
+        wedge_probe=OrchWedgeProbe(
+            installer,
+            ceph_cluster,
+            threshold_sec=float(scale.get("orch_wedge_queue_age_sec", 900) or 0),
+            interval=float(scale.get("orch_wedge_poll_sec", 300)),
+        ),
     )
     agent_stats = AgentStatsSampler(
-        installer, interval=float(scale["agent_stats_poll_sec"])
+        installer,
+        interval=float(scale["agent_stats_poll_sec"]),
+        poll_stall_warn_sec=float(scale.get("poll_stall_warn_sec", 120) or 0),
     )
     # re-measure per case: zero the mgr-side agent-stats window so the
     # case summary's first->last deltas describe this case, not the whole
@@ -1874,6 +2411,39 @@ def run_burst_case(
         results["agent_down_events"] = len(monitor.agent_down_events())
         results["orch_ops_summary"] = orch.ops_summary()
         results["agent_stats"] = agent_stats.summary()
+        results["pack_summaries"] = monitor.pack_summaries()
+        # HRN-A4: poll latency p50/p99/max per command + stall events, and
+        # the orch-wedge view - the 83696-83704 / 21431 evidence
+        results["poll_latencies"] = {
+            "monitor": monitor.poll_summary(),
+            "orch": orch.poll_summary(),
+            "agent_stats": agent_stats.poll_summary(),
+        }
+        results["orch_wedge"] = orch.wedge_probe.summary() if orch.wedge_probe else {}
+        # A6.3: build/conf/environment/engine identity on every case
+        results["metadata"] = case_metadata(installer, scale)
+        # A7: package the 83705/83704 dataset next to the case artifacts
+        # (best effort - the dataset is evidence, never a gate)
+        try:
+            case_result = results.get(case_id)
+            dataset = assemble_83705_dataset(
+                poll_latencies=results["poll_latencies"],
+                agent_stats_summary=results["agent_stats"],
+                pg_ready_windows=(
+                    case_result.get("pg_ready_windows")
+                    if isinstance(case_result, dict)
+                    else None
+                ),
+                prom_collect=(
+                    case_result.get("prom_collect")
+                    if isinstance(case_result, dict)
+                    else None
+                ),
+                metadata=results["metadata"],
+            )
+            results["upstream_83705_dataset"] = write_dataset(log_dir, case_id, dataset)
+        except Exception as exc:
+            log.warning("83705 dataset packaging failed: {0}".format(exc))
 
         # Enforce the gates BEFORE reporting/publishing so a failed case
         # produces exactly one report, carrying error=None only when the
