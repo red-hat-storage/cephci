@@ -185,6 +185,53 @@ class GenerateServiceSpec:
         nodes = get_nodes_by_ids(self.cluster, node_names)
         return [node.hostname for node in nodes]
 
+    def _orch_registered_hosts(self, hosts):
+        """Return the hostnames ``ceph orch host ls`` has registered.
+
+        Baremetal confs store the short name (``tala015``). This cluster
+        registers the FQDN (``tala015.ceph.tuc.ibm.com``), and
+        ``ceph orch apply`` rejects any other placement name.
+        """
+        if not hosts:
+            return hosts
+        try:
+            out, _ = self.node.exec_command(
+                cmd="ceph orch host ls --format json",
+                sudo=True,
+            )
+            registered = json.loads(out) if out else []
+        except Exception as exc:  # noqa: BLE001
+            LOG.warning(
+                "Could not read ceph orch host ls (%s); using placement names %s",
+                exc,
+                hosts,
+            )
+            return hosts
+
+        if isinstance(registered, dict):
+            registered = registered.get("hosts") or []
+        by_name = {}
+        for entry in registered:
+            name = entry.get("hostname") if isinstance(entry, dict) else entry
+            if not name:
+                continue
+            by_name[name] = name
+            by_name[str(name).split(".")[0]] = name
+
+        resolved = []
+        for host in hosts:
+            match = by_name.get(host) or by_name.get(str(host).split(".")[0])
+            if not match:
+                LOG.warning(
+                    "No orch host matches %s; leaving the placement name unchanged",
+                    host,
+                )
+                match = host
+            resolved.append(match)
+        if resolved != list(hosts):
+            LOG.info("NVMeoF placement hosts %s -> %s", hosts, resolved)
+        return resolved
+
     def _get_template(self, service_type):
         """
         Return Jinja template based on the service_type
@@ -544,7 +591,9 @@ class GenerateServiceSpec:
         template = self._get_template("nvmeof")
         node_names = spec["placement"].pop("nodes", None)
         if node_names:
-            spec["placement"]["hosts"] = self.get_hostnames(node_names)
+            spec["placement"]["hosts"] = self._orch_registered_hosts(
+                self.get_hostnames(node_names)
+            )
 
         mtls = spec.pop("mtls", None)
         encryption = spec.pop("encryption", None)
@@ -968,12 +1017,7 @@ class GenerateServiceSpec:
             method = self._get_render_method(spec["service_type"])
             if not method:
                 raise UnknownSpecFound(f"unknown spec found - {spec}")
-            rendered = method(spec=spec)
-            # Jinja drops the template's final newline. Without one here the
-            # next document's "---" is glued on (osd "all: True---" crash).
-            if rendered and not rendered.endswith("\n"):
-                rendered += "\n"
-            spec_content += rendered
+            spec_content += method(spec=spec)
 
         LOG.info(f"Spec yaml file content:\n{spec_content}")
         # Create spec yaml file

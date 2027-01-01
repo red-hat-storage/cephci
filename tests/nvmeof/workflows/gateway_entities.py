@@ -142,18 +142,48 @@ def configure_subsystems(nvme_service, ceph_cluster=None, subsystem_config=None)
                     else "secure_listeners"
                 )
                 args[secure_key] = sub_cfg.get("secure_listener")
+            # Spec listener_network_masks and a subsystem network-mask are
+            # mutually exclusive. skip_network_mask creates a subsystem with
+            # neither, so a later set_use_group_config_network_masks can opt in.
+            use_group_masks = sub_cfg.get("use_group_config_network_masks")
+            if isinstance(use_group_masks, str):
+                use_group_masks = use_group_masks.strip().lower() in (
+                    "true",
+                    "1",
+                    "yes",
+                )
+            else:
+                use_group_masks = bool(use_group_masks)
+            if use_group_masks:
+                raw_mask = sub_cfg.get("network_mask", sub_cfg.get("network-mask"))
+                if raw_mask not in (None, False, "", "false", "False", "no", "No"):
+                    raise ValueError(
+                        f"{nqn}: network_mask and use_group_config_network_masks "
+                        "are mutually exclusive"
+                    )
+                args["use-group-config-network-masks"] = True
             # TLS-PSK / secure listeners use manual ``listener add --secure``.
             # ``subsystem add --network_mask`` auto-listeners conflict with that
             # ("manual listeners or network mask, not both") and often leave
             # zero listeners after GW redeploy. Suites can set
             # network_mask: false to force manual listeners on plain paths too.
             tls_psk = bool(getattr(nvme_service, "tls_psk", False))
-            use_network_mask = not (tls_psk or secure_listener)
+            use_network_mask = not (
+                tls_psk
+                or secure_listener
+                or use_group_masks
+                or sub_cfg.get("skip_network_mask")
+            )
+            if sub_cfg.get("skip_network_mask"):
+                LOG.info(
+                    "Subsystem %s created with no network mask (skip_network_mask)",
+                    nqn,
+                )
             if "network_mask" in sub_cfg or "network-mask" in sub_cfg:
                 explicit = sub_cfg.get("network_mask", sub_cfg.get("network-mask"))
                 if explicit is False or explicit in ("", "false", "False", "no", "No"):
                     use_network_mask = False
-                elif explicit and not (tls_psk or secure_listener):
+                elif explicit and not (tls_psk or secure_listener or use_group_masks):
                     use_network_mask = True
             if use_network_mask:
                 if sub_cfg.get("listener_port"):
@@ -163,6 +193,8 @@ def configure_subsystems(nvme_service, ceph_cluster=None, subsystem_config=None)
                     or sub_cfg.get("network-mask")
                     or get_network_mask(nvme_service.gateways)
                 )
+            elif use_group_masks and sub_cfg.get("listener_port"):
+                args["port"] = sub_cfg.get("listener_port")
 
         try:
             gateway.subsystem.add(**{"args": args})
