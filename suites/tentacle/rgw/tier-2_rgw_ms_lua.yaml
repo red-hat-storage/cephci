@@ -1,3 +1,4 @@
+# global-conf: conf/tentacle/rgw/rgw_multisite_spec_ec2+2.yaml
 # This test suite is to validate lua testing for RGW daemon
 #
 # The following evaluations are carried out
@@ -56,6 +57,21 @@ tests:
                   args:
                     all-available-devices: true
               - config:
+                  args:
+                    - "ceph osd erasure-code-profile set rgwec22_4 k=2 m=2"
+                    - "crush-failure-domain=host crush-device-class=hdd"
+                  command: shell
+              - config:
+                  args:
+                    - "ceph osd pool create primary.rgw.buckets.data 32 32"
+                    - "erasure rgwec22_4"
+                  command: shell
+              - config:
+                  args:
+                    - "ceph osd pool application enable"
+                    - "primary.rgw.buckets.data rgw"
+                  command: shell
+              - config:
                   command: apply_spec
                   service: orch
                   specs:
@@ -70,7 +86,6 @@ tests:
                       placement:
                         nodes:
                           - node4
-                          - node5
               - config:
                   command: apply_spec
                   service: orch
@@ -85,7 +100,6 @@ tests:
                       placement:
                         nodes:
                           - node4
-                          - node5
         ceph-sec:
           config:
             verify_cluster_health: true
@@ -124,6 +138,21 @@ tests:
                   args:
                     all-available-devices: true
               - config:
+                  args:
+                    - "ceph osd erasure-code-profile set rgwec22_4 k=2 m=2"
+                    - "crush-failure-domain=host crush-device-class=hdd"
+                  command: shell
+              - config:
+                  args:
+                    - "ceph osd pool create secondary.rgw.buckets.data 32 32"
+                    - "erasure rgwec22_4"
+                  command: shell
+              - config:
+                  args:
+                    - "ceph osd pool application enable"
+                    - "secondary.rgw.buckets.data rgw"
+                  command: shell
+              - config:
                   command: apply_spec
                   service: orch
                   specs:
@@ -138,7 +167,6 @@ tests:
                       placement:
                         nodes:
                           - node4
-                          - node5
               - config:
                   command: apply_spec
                   service: orch
@@ -153,7 +181,6 @@ tests:
                       placement:
                         nodes:
                           - node4
-                          - node5
       desc: RHCS cluster deployment using cephadm.
       polarion-id: CEPH-83575222
       destroy-cluster: false
@@ -228,7 +255,7 @@ tests:
           config:
             command: add
             id: client.1
-            node: node6
+            node: node4
             install_packages:
               - ceph-common
             copy_admin_keyring: true
@@ -236,7 +263,7 @@ tests:
           config:
             command: add
             id: client.1
-            node: node6
+            node: node4
             install_packages:
               - ceph-common
             copy_admin_keyring: true
@@ -246,24 +273,24 @@ tests:
       module: test_client.py
       name: configure client
 
-# configuring HAproxy on the client node 'node6' and port '5000'
+# configuring HAproxy on the client node 'node4' and port '5000'
   - test:
       abort-on-fail: true
       clusters:
         ceph-pri:
           config:
             haproxy_clients:
-              - node6
+              - node4
             rgw_endpoints:
               - node4:80
-              - node5:80
+              - node3:80
         ceph-sec:
           config:
             haproxy_clients:
-              - node6
+              - node4
             rgw_endpoints:
               - node4:80
-              - node5:80
+              - node3:80
       desc: "Configure HAproxy io"
       module: haproxy.py
       name: "Configure HAproxy io"
@@ -276,14 +303,14 @@ tests:
               - node1
             rgw_endpoints:
               - node4:81
-              - node5:81
+              - node3:81
         ceph-sec:
           config:
             haproxy_clients:
               - node1
             rgw_endpoints:
               - node4:81
-              - node5:81
+              - node3:81
       desc: "Configure HAproxy sync"
       module: haproxy.py
       name: "Configure HAproxy sync"
