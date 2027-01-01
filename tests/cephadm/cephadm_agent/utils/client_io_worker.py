@@ -12,16 +12,21 @@ mode file (plain text):
                       accumulated ``fill_bytes_written`` carries over)
     steady          - mixed IO: ``read_ratio`` (default 0.7) reads of
                       previously written objects, the rest new writes
-    steady read=<r> delete=<d> list=<l> burst=<on>/<off>
+    steady read=<r> delete=<d> list=<l> burst=<on>/<off> size=<bytes>
                     - same, applying the read/write mix, the delete ratio
                       (per steady iteration, after the read/write op, a
                       previously written object is deleted with probability
                       <d>), the listing ratio (with probability <l> the
                       iteration lists the namespace instead of a
-                      read/write, timed under the "list" op type), and/or a
+                      read/write, timed under the "list" op type), a
                       burst/idle duty cycle (<on> seconds of ops then <off>
-                      seconds idle, per op thread) until the next directive
-                      line
+                      seconds idle, per op thread), and/or the write size
+                      for subsequent writes (the ladder's small/large-file
+                      profiles) until the next directive line
+    steady reset ...
+                    - the bare `reset` token clears the rolling latency
+                      rings so the following step's p99 describes that
+                      step alone (A6 ladder; lifetime n/max/buckets kept)
     stop            - exit cleanly after writing final stats
 
 Bare mode words keep the previous knob values; a line is applied once (when
@@ -215,6 +220,15 @@ class OpLatencyStats(object):
                 }
         return out
 
+    def reset(self):
+        """Clear the rolling rings only (A6): the workload ladder needs
+        per-step percentiles, and a ring holding the previous profile's
+        last 4096 samples would smear p99 across steps. Lifetime counters
+        (n, max, buckets) are kept - they are the drift-triage view."""
+        with self._lock:
+            for op in OP_TYPES:
+                self._ring[op].clear()
+
 
 # Error taxonomy (stats v2): audit T7 named timeout / conn-refused / 5xx /
 # auth; client_error (other 4xx) and "other" keep the classes exhaustive so
@@ -377,8 +391,12 @@ def parse_mode_line(value):
         stop
 
     Override keys: fill_delta (bytes added to this worker's fill limit),
-    read_ratio, delete_ratio, list_ratio, burst_on, burst_off. A bare mode
-    word carries no overrides, so the worker keeps its current knob values.
+    read_ratio, delete_ratio, list_ratio, burst_on, burst_off,
+    write_size (bytes; the ladder's small/large-file profiles), and
+    reset_latency (the bare `reset` token clears the rolling latency
+    rings so each ladder step's p99 describes that step alone). A bare
+    mode word carries no overrides, so the worker keeps its current
+    knob values.
     """
     parts = value.split()
     if not parts or parts[0] not in ("fill", "steady", "stop"):
@@ -405,6 +423,10 @@ def parse_mode_line(value):
                     pass
                 i += 2
                 continue
+        if mode == "steady" and token == "reset":
+            overrides["reset_latency"] = True
+            i += 1
+            continue
         if mode == "steady" and "=" in token:
             key, _, raw = token.partition("=")
             try:
@@ -414,6 +436,8 @@ def parse_mode_line(value):
                     overrides["delete_ratio"] = float(raw)
                 elif key == "list":
                     overrides["list_ratio"] = float(raw)
+                elif key == "size":
+                    overrides["write_size"] = int(raw)
                 elif key == "burst":
                     on_raw, _, off_raw = raw.partition("/")
                     overrides["burst_on"] = float(on_raw)
@@ -763,9 +787,13 @@ def main():
     list_ratio = 0.0
     burst_on = 0.0
     burst_off = 0.0
+    # A6: write-size override for the ladder's small/large-file profiles
+    # (0 = use the config's object_size / object_size_range)
+    write_size = int(cfg.get("write_size", 0) or 0)
 
     def next_blob(rng):
-        return build_payload(seed_block, rng.randint(size_lo, size_hi))
+        size = write_size if write_size else rng.randint(size_lo, size_hi)
+        return build_payload(seed_block, size)
 
     stats = {
         "version": STATS_VERSION,
@@ -780,6 +808,7 @@ def main():
         "list_ratio": list_ratio,
         "burst_on_s": burst_on,
         "burst_off_s": burst_off,
+        "write_size": write_size,
         "fill_ops_write": 0,
         "fill_bytes_written": 0,
         "steady_ops_read": 0,
@@ -1062,6 +1091,13 @@ def main():
                     burst_off = overrides["burst_off"]
                     stats["burst_on_s"] = burst_on
                     stats["burst_off_s"] = burst_off
+                if "write_size" in overrides:
+                    write_size = overrides["write_size"]
+                    stats["write_size"] = write_size
+                if overrides.get("reset_latency"):
+                    # A6 ladder: per-step p99 - clear the rolling rings
+                    # (lifetime n/max/buckets are kept for drift triage)
+                    latency.reset()
                 mode = new_mode
             stats["mode"] = mode
             if mode == "stop":

@@ -407,6 +407,54 @@ to run undetected until timeouts.
   events). `parse_ops_in_flight` handles both the JSON-formatter and
   text-table TrackedOp dump forms (pure, unit-tested).
 
+### Prometheus as a data source (HRN-A5)
+
+`utils/prom_source.py` — the bounded read path for observability §12:
+RECENT-WINDOW instant queries only (rate()[2m] style; no range pulls —
+prometheus itself is slow with many PGs, upstream 82914), per-query
+curl timeouts, a small fixed query set (`DEFAULT_LADDER_QUERIES`:
+pool IOPS/MBps, OSD apply/commit top-5, rgw req rate, scrape duration).
+`snapshots_prom` resolves the prometheus host via orch ps (fallback:
+the installer — the 249 conf co-locates them) and runs the queries per
+ladder step; every query failure is an error entry, never an exception.
+`divergence_check` (A5.2) flags ladder steps where client p99 climbed
+>20% while the cluster-side rate stayed within 5% of baseline — the
+"drop in the path" signature behind the two-run compare.
+
+### Workload ladder + baseline discipline (HRN-A6)
+
+`test_agent_scale_ladder.py` — five FIXED profiles as suite phases
+(small_file 4 KiB mix, large_file 64 MiB streams, metadata churn,
+mixed_steady 70/30, admin_listing), `ladder_iterations` (3) each at
+`ladder_step_sec` (60 s). Worker support: `size=<bytes>` mode knob
+(write-size override) and the bare `reset` token (clears the rolling
+latency rings so each step's p99 describes the step alone; lifetime
+counters kept). Per step: client deltas from stats v2 + cluster-side
+prometheus snapshot. The FIRST run writes `ladder_baseline.json`
+(`ladder_baseline` knob, default CWD — set it on the timing share for
+cross-run gating); later runs gate ops/s + p99 within
+`ladder_threshold_pct` (5%). The T9 transport pin is enforced.
+Metadata (A6.3): every case result carries `metadata` (build versions,
+fsid, suite scale, engine identity) via `case_metadata`.
+
+`utils/perf_model.py` — the parameterized `time = a + b*N` gates
+(A6.2): first runs RECORD (least-squares fit over ≥2 points, constants
+in a JSON model file), later runs GATE drift (tolerance_pct; the gate
+uses the PREVIOUS fit so one wild point cannot redefine the model).
+Model keys are the audit formulas (m1_replay_rate, f2_anchor_opens,
+rm3_dead_time, v4_knee); B-series runs feed the constants.
+
+### Upstream 83705/83704 dataset (HRN-A7)
+
+`utils/upstream_dataset.py` — assembles the publishable dataset every
+case (best effort, never a gate): CLI p99 per command + stall counts
+(A4), agent report cadence (agent-stats pacing refresh_rate), post-
+failover `pg_ready` windows (`ceph pg stat -f json` → pg_info.pg_ready,
+the mgr's PG-map repopulation signal — `pg_ready_window` polls it
+bounded), and prometheus collect durations. Written next to the case
+artifacts as `<case>_83705_dataset.json`, path recorded in the results;
+attach to the tracker #83705/#83704 threads.
+
 Topology numbers come from the cluster conf (roles + `location` zone
 labels); `scale.*` in the suite yaml only carries counts/knobs for
 verification and timeouts, so the 249 and 591 suites differ only in those

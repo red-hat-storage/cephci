@@ -142,6 +142,12 @@ tests:
           engine_smoke_stop_workers: true
           # ---- HRN-A3 per-daemon monitor packs (opt-in) ----
           monitor_packs: [mds, rgw, nfs]
+          # ---- HRN-A6 ladder knobs ----
+          ladder_step_sec: 60
+          ladder_iterations: 3
+          ladder_threshold_pct: 5.0
+          # ladder_baseline: /mnt/share/ladder_baseline_249.json  # set on a
+          # persistent share for cross-run baseline gating
 
   - test:
       name: Cephadm agent burst scale TC-B2 protocol services
@@ -162,6 +168,19 @@ tests:
         engine knobs (concurrency=4, hot-object target, Pareto skew).
       module: cephadm_agent.test_agent_scale_burst_fill.py
       abort-on-fail: true
+      destroy-cluster: false
+      config:
+        scale: *engine_smoke_scale_249
+
+  - test:
+      name: Workload ladder (HRN-A6)
+      desc: >
+        Five fixed profiles x 3 iterations against the live steady fleet:
+        small-file, large-file (64 MiB), metadata churn, mixed steady,
+        admin/listing. First run writes ladder_baseline.json; later runs
+        gate ops/s + p99 within 5%. Prometheus snapshots + client-vs-
+        cluster divergence flags per step (A5). T9 transport pin enforced.
+      module: cephadm_agent.test_agent_scale_ladder.py
       destroy-cluster: false
       config:
         scale: *engine_smoke_scale_249

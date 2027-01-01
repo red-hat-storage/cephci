@@ -35,7 +35,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from cephadm_agent.helpers import get_node_for_host, log, setup_run, shell
+from cephadm_agent.helpers import get_fsid, get_node_for_host, log, setup_run, shell
 from cephadm_agent.utils.collate_scale_timings import (
     TIMINGS_AGGREGATE_NAME,
     load_run_timings,
@@ -60,6 +60,7 @@ from cephadm_agent.utils.scale_regression_ops import (
     _publish_share,
     _resolve_log_dir,
 )
+from cephadm_agent.utils.upstream_dataset import assemble_83705_dataset, write_dataset
 
 ExecuteFn = Callable[
     [Any, Any, Dict[str, Any], List[TimingRecord], Any, Any, Any], Dict[str, Any]
@@ -1672,6 +1673,43 @@ def stop_soak_collector(installer, timeout: float = 120.0) -> None:
     log.warning("soak collector did not stop within {0:.0f}s; killed".format(timeout))
 
 
+def case_metadata(installer, scale: Dict[str, Any]) -> Dict[str, Any]:
+    """A6.3: stamp build/conf/environment/engine identity into every case.
+
+    Best effort by design - a metadata field that cannot be read is
+    absent, never fatal; the point is that every timing artifact can be
+    traced to the exact build and topology that produced it.
+    """
+    meta: Dict[str, Any] = {
+        "ts": utc_now(),
+        "suite_scale": {
+            k: scale.get(k)
+            for k in (
+                "expected_hosts",
+                "expected_osds",
+                "mds_count",
+                "rgw_count",
+                "nfs_clusters",
+            )
+            if scale.get(k) is not None
+        },
+        "engine": {
+            "worker_stats_schema": 2,
+            "soak_collector": True,
+        },
+    }
+    try:
+        out, _ = shell(installer, "ceph versions")
+        meta["build"] = (out or "").strip().splitlines()
+    except Exception:
+        meta["build"] = None
+    try:
+        meta["fsid"] = get_fsid(installer)
+    except Exception:
+        meta["fsid"] = None
+    return meta
+
+
 def check_transport_pinned(cfg: Dict[str, Any]) -> None:
     """A1.8 / audit T9: perf-ladder profiles must never run on rados.
 
@@ -2382,6 +2420,30 @@ def run_burst_case(
             "agent_stats": agent_stats.poll_summary(),
         }
         results["orch_wedge"] = orch.wedge_probe.summary() if orch.wedge_probe else {}
+        # A6.3: build/conf/environment/engine identity on every case
+        results["metadata"] = case_metadata(installer, scale)
+        # A7: package the 83705/83704 dataset next to the case artifacts
+        # (best effort - the dataset is evidence, never a gate)
+        try:
+            case_result = results.get(case_id)
+            dataset = assemble_83705_dataset(
+                poll_latencies=results["poll_latencies"],
+                agent_stats_summary=results["agent_stats"],
+                pg_ready_windows=(
+                    case_result.get("pg_ready_windows")
+                    if isinstance(case_result, dict)
+                    else None
+                ),
+                prom_collect=(
+                    case_result.get("prom_collect")
+                    if isinstance(case_result, dict)
+                    else None
+                ),
+                metadata=results["metadata"],
+            )
+            results["upstream_83705_dataset"] = write_dataset(log_dir, case_id, dataset)
+        except Exception as exc:
+            log.warning("83705 dataset packaging failed: {0}".format(exc))
 
         # Enforce the gates BEFORE reporting/publishing so a failed case
         # produces exactly one report, carrying error=None only when the
