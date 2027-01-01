@@ -344,6 +344,43 @@ on the cluster and survives job boundaries:
   validation against a controlled climb runs the same code paths on the
   rig.
 
+### Per-daemon monitor packs (HRN-A3)
+
+`utils/daemon_packs.py` generalizes monitoring beyond the active mgr
+(audit T4): packs plug into `BackgroundMonitor(packs=...)` and run in
+their own PackMonitor thread (one thread pool for all targets; a
+failing sample or a dead ceph CLI becomes an error sample, never a dead
+monitor). Suites opt in with `scale.monitor_packs` — absent key keeps
+the monitor exactly as before; the built-in mgr path is untouched
+because the TC-B* gates consume it. Pack summaries land in every case
+report under `pack_summaries`.
+
+- `mds` — per-rank RSS (orch-ps discovery + ps on the rank's host), rank
+  states via `ceph fs status` (up:resolve and friends flagged per cycle;
+  state transitions timed — the replay-timer evidence for the F-family),
+  MDS slow-op census from health detail, per-rank cache and stray /
+  old_inode counters from `ceph tell <name> perf dump` (defensive: absent
+  counters on a build are simply absent, never an error).
+- `rgw` — per-daemon RSS, GC backlog (`radosgw-admin gc list --max-items`,
+  10-min cadence), crash watcher (`ceph crash ls` diffed per cycle; new
+  crash IDs become `crash` events).
+- `nfs` — ganesha RSS + thread + FD counts (`ps` + `/proc/<pid>/task|fd`),
+  grace-activity deltas from the ganesha logs (best effort; the grace
+  *state* table is A5's prometheus job).
+- `mirror` — cephfs-mirror / rbd-mirror RSS plus the series-identity
+  watchdog: a pid change or vanished daemon is a `series_reset` event —
+  the harness-side half of FM8's reset detection. No-ops when the
+  services aren't deployed (the burst shapes run none).
+- `hygiene` — /var/log used-KB trend, journald drop/suppress counts,
+  and the metrics-correctness spot check (active-mgr :9283 prometheus:
+  negative-sample count + `available_file_count`-class watch hits).
+  Defaults to the installer host; add hosts via `hygiene_hosts`.
+
+All parsers are pure module-level functions; the pack tests
+(`unittests/ceph/test_daemon_packs.py`) run them against fake
+installer/cluster nodes, including the crash-watcher once-only
+semantics, the MDS up:resolve flag, and the mirror pid-change watchdog.
+
 Topology numbers come from the cluster conf (roles + `location` zone
 labels); `scale.*` in the suite yaml only carries counts/knobs for
 verification and timeouts, so the 249 and 591 suites differ only in those

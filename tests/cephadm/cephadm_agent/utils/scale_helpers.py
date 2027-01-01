@@ -18,6 +18,7 @@ from cephadm_agent.helpers import (
     log,
     shell,
 )
+from cephadm_agent.utils.daemon_packs import DaemonPack, PackMonitor
 
 ISO = "%Y-%m-%dT%H:%M:%SZ"
 
@@ -123,9 +124,15 @@ class BackgroundMonitor:
         spike_max_captures: int = 3,
         pyspy_record_duration: int = 60,
         artifact_dir: Optional[str] = None,
+        # HRN-A3: optional per-daemon packs (mds/rgw/nfs/mirror/hygiene)
+        # run in their own PackMonitor thread; absent/None keeps the
+        # monitor exactly as before (the built-in mgr path is untouched -
+        # the TC-B* gates consume it)
+        packs: Optional[List[DaemonPack]] = None,
     ):
         self.installer = installer
         self.ceph_cluster = ceph_cluster
+        self.pmon = PackMonitor(list(packs)) if packs else None
         self.health_interval = health_interval
         self.rss_interval = rss_interval
         self.watch_health = watch_health
@@ -162,6 +169,8 @@ class BackgroundMonitor:
             target=self._run, name="agent-scale-monitor", daemon=True
         )
         self._thread.start()
+        if self.pmon:
+            self.pmon.start()
         log.info(
             "BackgroundMonitor started (health={0}/{1}s, rss={2}/{3}s)".format(
                 self.watch_health,
@@ -175,11 +184,17 @@ class BackgroundMonitor:
         self._stop.set()
         if self._thread:
             self._thread.join(timeout=timeout)
+        if self.pmon:
+            self.pmon.stop()
         log.info(
             "BackgroundMonitor stopped: {0} health samples, {1} RSS samples".format(
                 len(self.health_samples), len(self.rss_samples)
             )
         )
+
+    def pack_summaries(self) -> Dict[str, Any]:
+        """Per-daemon pack summaries for the case report ({} w/o packs)."""
+        return self.pmon.summaries() if self.pmon else {}
 
     def agent_down_events(self) -> List[HealthSample]:
         with self._lock:

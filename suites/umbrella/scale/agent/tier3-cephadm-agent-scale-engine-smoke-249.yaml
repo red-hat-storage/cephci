@@ -140,6 +140,8 @@ tests:
           shared_read_size: 67108864
           access_skew_alpha: 3.0
           engine_smoke_stop_workers: true
+          # ---- HRN-A3 per-daemon monitor packs (opt-in) ----
+          monitor_packs: [mds, rgw, nfs]
 
   - test:
       name: Cephadm agent burst scale TC-B2 protocol services

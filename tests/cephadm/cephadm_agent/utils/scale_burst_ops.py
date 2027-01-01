@@ -42,6 +42,7 @@ from cephadm_agent.utils.collate_scale_timings import (
     write_case_timings,
     write_html_report,
 )
+from cephadm_agent.utils.daemon_packs import build_monitor_packs
 from cephadm_agent.utils.scale_helpers import (
     BackgroundMonitor,
     TimingRecord,
@@ -2109,6 +2110,9 @@ def run_burst_case(
         spike_max_captures=int(scale["mgr_rss_spike_max_captures"]),
         pyspy_record_duration=int(scale["pyspy_record_duration"]),
         artifact_dir=log_dir,
+        # HRN-A3: opt-in per-daemon packs (scale.monitor_packs list);
+        # absent key -> no packs -> existing suites unchanged
+        packs=build_monitor_packs(ceph_cluster, installer, scale),
     )
     orch = OrchestrationTimer(
         installer,
@@ -2135,6 +2139,7 @@ def run_burst_case(
         results["agent_down_events"] = len(monitor.agent_down_events())
         results["orch_ops_summary"] = orch.ops_summary()
         results["agent_stats"] = agent_stats.summary()
+        results["pack_summaries"] = monitor.pack_summaries()
 
         # Enforce the gates BEFORE reporting/publishing so a failed case
         # produces exactly one report, carrying error=None only when the

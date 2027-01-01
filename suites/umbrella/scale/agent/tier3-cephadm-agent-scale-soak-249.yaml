@@ -141,6 +141,8 @@ tests:
           max_rss_slope_kb_per_hour: 51200   # 50 MB/h gate (0 = report-only)
           soak_slope_warmup_hours: 1.0
           soak_slope_min_samples: 20
+          # ---- HRN-A3 per-daemon monitor packs (opt-in) ----
+          monitor_packs: [mds, rgw, nfs, hygiene]
 
   - test:
       name: Cephadm agent burst scale TC-B2 protocol services
