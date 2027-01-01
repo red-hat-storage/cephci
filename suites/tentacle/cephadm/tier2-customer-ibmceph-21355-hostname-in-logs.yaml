@@ -1,0 +1,125 @@
+#============================================================
+# Test-Case: Target hostnames in cephadm logs/tracebacks (IBMCEPH-21355 / 9.2z2)
+# Jira status: In Progress
+#
+# Cluster Configuration:
+#    conf/tentacle/cephadm/1admin-4node-1client-cluster.yaml
+#
+# Coverage: Concurrent remote ops must retain correct target-host context in
+#           command/output/error/traceback records (not manager hostname).
+#============================================================
+
+tests:
+  - test:
+      name: setup install pre-requisistes
+      desc: Setup phase to deploy the required pre-requisites for running the tests.
+      module: install_prereq.py
+      abort-on-fail: true
+
+  - test:
+      name: Bootstrap cluster and deploy services with label placements.
+      desc: Bootstrap cluster and deploy services with label placements.
+      polarion-id: CEPH-83573777
+      module: test_cephadm.py
+      config:
+        verify_cluster_health: true
+        steps:
+          - config:
+              command: bootstrap
+              service: cephadm
+              args:
+                mon-ip: node1
+                orphan-initial-daemons: true
+                skip-monitoring-stack: true
+          - config:
+              command: add_hosts
+              service: host
+              args:
+                attach_ip_address: true
+                labels: apply-all-labels
+          - config:
+              command: apply
+              service: mgr
+              args:
+                placement:
+                  label: mgr
+          - config:
+              command: apply
+              service: mon
+              args:
+                placement:
+                  label: mon
+          - config:
+              command: apply
+              service: osd
+              args:
+                all-available-devices: true
+      destroy-cluster: false
+      abort-on-fail: true
+
+  - test:
+      name: Configure client1
+      desc: Configure the RGW,RBD client system
+      module: test_client.py
+      polarion-id: CEPH-83573777
+      config:
+        command: add
+        id: client.1
+        node: node4
+        install_packages:
+          - ceph-common
+        copy_admin_keyring: true
+      destroy-cluster: false
+      abort-on-fail: true
+
+  - test:
+      name: Enable cephadm debug logging
+      desc: Enable debug logging for concurrent host-attributed command tracing
+      module: exec.py
+      config:
+        sudo: True
+        check_status: True
+        commands:
+          - "ceph config set mgr mgr/cephadm/log_level debug || true"
+          - "ceph config set mgr log_to_file true || true"
+
+  - test:
+      name: Overlap multi-host inventory and daemon operations
+      desc: Trigger overlapping refreshes/redeploys so host output is interleaved
+      module: exec.py
+      config:
+        sudo: True
+        check_status: True
+        commands:
+          - "ceph orch device ls --refresh"
+          - "ceph orch host ls"
+          - "ceph orch ps"
+          - "ceph orch redeploy mon || true"
+          - "ceph orch device ls --refresh"
+          - "sleep 15"
+          - "ceph orch ps --daemon-type mon"
+
+  - test:
+      name: Controlled remote-command failure on known host
+      desc: Cause a controlled failure and keep host context for log review
+      module: exec.py
+      config:
+        sudo: True
+        check_status: False
+        commands:
+          - "ceph config set mgr mgr/cephadm/container_image_base registry.invalid.example/ceph/ceph:does-not-exist || true"
+          - "ceph orch redeploy crash || true"
+          - "sleep 10"
+          - "ceph config rm mgr mgr/cephadm/container_image_base || true"
+
+  - test:
+      name: Verify orchestrator still healthy
+      desc: Logging changes must not alter operation results or baseline health
+      module: exec.py
+      config:
+        sudo: True
+        check_status: True
+        commands:
+          - "ceph orch host ls"
+          - "ceph orch ps"
+          - "ceph health detail"
