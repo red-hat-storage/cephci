@@ -230,6 +230,23 @@ def test_client_io_worker_state_machine():
     assert 0.5 < ratio < 0.9, ratio
     assert stats["mode"] == "stop"
     assert len(os.listdir(workdir)) >= 3
+    # stats v2: latency + error-taxonomy blocks ride along on every flush
+    assert stats["version"] == 2
+    latency = stats["latency"]
+    assert latency["bucket_ms"] == client_io_worker.LATENCY_BUCKETS_MS
+    assert latency["write"]["n"] == (
+        stats["fill_ops_write"] + stats["steady_ops_write"]
+    ), latency["write"]
+    assert latency["write"]["p50"] > 0
+    assert latency["read"]["n"] == stats["steady_ops_read"], latency["read"]
+    for op in client_io_worker.OP_TYPES:
+        block = latency[op]
+        assert sum(block["bucket_counts"]) == block["n"]
+        assert len(block["bucket_counts"]) == len(latency["bucket_ms"]) + 1
+    error_stats = stats["error_stats"]
+    assert error_stats["total"] == stats["errors"] == 0
+    assert sum(error_stats["classes"].values()) == 0
+    assert error_stats["recent"] == []
 
 
 def test_summarize_agent_stats_deltas():

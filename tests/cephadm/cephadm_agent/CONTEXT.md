@@ -164,7 +164,20 @@ Shared logic lives in `cephadm_agent/utils/scale_burst_ops.py`; the
 client-side worker pushed to each client is
 `cephadm_agent/utils/client_io_worker.py` (stdlib-only; boto3 only for the
 s3 transport). Pure-logic coverage (labels/spec, client allocation, worker
-state machine) is in `unittests/ceph/test_agent_scale_burst.py`.
+state machine) is in `unittests/ceph/test_agent_scale_burst.py`; the stats
+v2 blocks (per-op latency percentiles, error taxonomy) are covered in
+`unittests/ceph/test_client_io_worker_stats.py`.
+
+Worker stats JSON is version 2: alongside the v1 op/byte counters it
+carries a `latency` block (per op type read/write/delete/list: rolling
+p50/p95/p99 over the last `latency_ring_size` samples plus a lifetime
+log-bucket histogram — every op attempt is timed, failed ones included, so
+a timeout shows up in p99 instead of being averaged away) and an
+`error_stats` block (per-class counters timeout/conn_refused/auth/
+client_error/server_error/other plus a last-N detail ring). The v1 keys
+(`errors`, `last_error`) are kept — `errors` mirrors `error_stats.total` —
+so existing gate/report readers work unchanged. These blocks are the
+contract for the workload-ladder percentiles and the A2 soak collector.
 
 Topology numbers come from the cluster conf (roles + `location` zone
 labels); `scale.*` in the suite yaml only carries counts/knobs for

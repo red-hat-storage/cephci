@@ -1,0 +1,176 @@
+"""Pure-logic tests for client_io_worker.py stats v2 (HRN-A1).
+
+Covers the pieces added for the unified workload engine that run without a
+cluster (IBMCEPHQE-27460 latency percentiles, -27465 error taxonomy,
+-27468 unit tests): per-op ring percentiles (nearest-rank math, eviction,
+bucket edges, op-type isolation, thread safety), the classify_error matrix,
+the error detail ring, and timed_op's latency-even-on-failure contract.
+"""
+
+import os
+import socket
+import sys
+import threading
+
+REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.join(REPO, "tests", "cephadm"))
+
+from cephadm_agent.utils import client_io_worker as w  # noqa: E402
+
+
+def test_latency_snapshot_empty():
+    snap = w.OpLatencyStats().snapshot()
+    assert snap["bucket_ms"] == w.LATENCY_BUCKETS_MS
+    for op in w.OP_TYPES:
+        block = snap[op]
+        assert block["n"] == 0
+        assert block["p50"] == block["p95"] == block["p99"] == block["max"] == 0.0
+        assert sum(block["bucket_counts"]) == 0
+
+
+def test_latency_percentiles_nearest_rank():
+    stats = w.OpLatencyStats()
+    for i in range(100):
+        stats.record("write", 0.001 * (i + 1))  # 1 ms .. 100 ms
+    snap = stats.snapshot()["write"]
+    samples = sorted(0.001 * (i + 1) for i in range(100))
+    assert snap["n"] == 100
+    assert snap["p50"] == round(samples[50], 6)
+    assert snap["p95"] == round(samples[95], 6)
+    assert snap["p99"] == round(samples[99], 6)
+    assert snap["max"] == 0.1
+
+
+def test_latency_ring_evicts_old_samples():
+    stats = w.OpLatencyStats(ring_size=4)
+    for i in range(8):
+        stats.record("read", float(i))
+    snap = stats.snapshot()["read"]
+    # percentiles follow only the last 4 samples (4.0 .. 7.0): nearest-rank
+    # p50 of [4,5,6,7] is samples[int(4*0.5)] = samples[2] = 6.0
+    assert snap["p50"] == 6.0
+    assert snap["p95"] == 7.0
+    assert snap["p99"] == 7.0
+    # ... while n and the buckets keep the lifetime view
+    assert snap["n"] == 8
+    assert sum(snap["bucket_counts"]) == 8
+
+
+def test_latency_bucket_edges():
+    stats = w.OpLatencyStats()
+    stats.record("read", 0.0005)  # 0.5 ms -> bucket 0 (< 1 ms)
+    stats.record("read", 0.0025)  # 2.5 ms -> bucket 2 (< 4 ms)
+    stats.record("read", 0.5)  # 500 ms -> bucket 9 (< 512 ms)
+    stats.record("read", 120.0)  # beyond the last edge -> overflow bucket
+    counts = stats.snapshot()["read"]["bucket_counts"]
+    assert len(counts) == len(w.LATENCY_BUCKETS_MS) + 1
+    assert counts[0] == 1
+    assert counts[2] == 1
+    assert counts[9] == 1
+    assert counts[-1] == 1
+    assert sum(counts) == 4
+
+
+def test_latency_op_types_are_independent():
+    stats = w.OpLatencyStats()
+    stats.record("write", 0.01)
+    stats.record("delete", 0.02)
+    snap = stats.snapshot()
+    assert snap["write"]["n"] == 1 and snap["write"]["max"] == 0.01
+    assert snap["delete"]["n"] == 1 and snap["delete"]["max"] == 0.02
+    assert snap["read"]["n"] == 0
+    assert snap["list"]["n"] == 0
+
+
+def test_latency_record_is_thread_safe():
+    stats = w.OpLatencyStats(ring_size=1024)
+
+    def hammer():
+        for _ in range(200):
+            stats.record("write", 0.001)
+
+    threads = [threading.Thread(target=hammer) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    snap = stats.snapshot()["write"]
+    assert snap["n"] == 1600
+    assert sum(snap["bucket_counts"]) == 1600
+
+
+class FakeHttpError(Exception):
+    """client_io_worker classify_error never imports botocore, so fake the
+    one attribute it introspects: response.ResponseMetadata.HTTPStatusCode."""
+
+    def __init__(self, status):
+        super(FakeHttpError, self).__init__("http {0}".format(status))
+        self.response = {"ResponseMetadata": {"HTTPStatusCode": status}}
+
+
+def test_classify_error_matrix():
+    assert w.classify_error(FakeHttpError(500)) == "server_error"
+    assert w.classify_error(FakeHttpError(503)) == "server_error"
+    assert w.classify_error(FakeHttpError(403)) == "auth"
+    assert w.classify_error(FakeHttpError(401)) == "auth"
+    assert w.classify_error(FakeHttpError(404)) == "client_error"
+    assert w.classify_error(socket.timeout("timed out")) == "timeout"
+    assert w.classify_error(ConnectionRefusedError("refused")) == "conn_refused"
+    assert (
+        w.classify_error(
+            Exception("EndpointConnectionError: could not connect to endpoint")
+        )
+        == "conn_refused"
+    )
+    assert w.classify_error(OSError("connection reset by peer")) == "conn_refused"
+    assert w.classify_error(RuntimeError("weird failure")) == "other"
+
+
+def test_classify_error_http_status_wins():
+    class NoisyTimeout(Exception):
+        def __init__(self):
+            super(NoisyTimeout, self).__init__("timed out-ish")
+            self.response = {"ResponseMetadata": {"HTTPStatusCode": 502}}
+
+    # a 503-class status outranks timeout-shaped names/messages: upgrades
+    # and failovers produce both, and the class decides the triage action
+    assert w.classify_error(NoisyTimeout()) == "server_error"
+
+
+def test_error_stats_counts_and_ring():
+    stats = w.ErrorStats(ring_size=3)
+    stats.record(socket.timeout("t"), "read")
+    stats.record(ConnectionRefusedError("r"), "write")
+    stats.record(FakeHttpError(500), "read")
+    stats.record(RuntimeError("boom"), "delete")
+    snap = stats.snapshot()
+    assert snap["total"] == 4
+    assert snap["classes"]["timeout"] == 1
+    assert snap["classes"]["conn_refused"] == 1
+    assert snap["classes"]["server_error"] == 1
+    assert snap["classes"]["other"] == 1
+    assert sum(snap["classes"].values()) == snap["total"]
+    # the ring keeps the last 3 entries; the oldest (the timeout) evicts
+    assert [e["op"] for e in snap["recent"]] == ["write", "read", "delete"]
+    assert snap["recent"][0]["class"] == "conn_refused"
+    for entry in snap["recent"]:
+        assert set(entry) == {"t", "op", "class", "error"}
+
+
+def test_timed_op_records_latency_even_on_failure():
+    stats = w.OpLatencyStats()
+
+    def boom():
+        raise RuntimeError("boom")
+
+    try:
+        w.timed_op(stats, "write", boom)
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError("the exception must propagate")
+
+    assert stats.snapshot()["write"]["n"] == 1
+
+    assert w.timed_op(stats, "read", lambda: "blob") == "blob"
+    assert stats.snapshot()["read"]["n"] == 1

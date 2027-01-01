@@ -31,6 +31,25 @@ Transports (selected by the controller via the config JSON):
 The worker keeps a rolling stats JSON so the controller can watch progress
 and verify the read/write/delete mix. Only the Python standard library is
 required, except boto3 for the s3 transport.
+
+Stats JSON v2 adds two blocks, refreshed at every ``stats_interval`` flush:
+
+    latency      per op type (read/write/delete/list): rolling p50/p95/p99
+                 over the last ``latency_ring_size`` samples plus a lifetime
+                 log-bucket histogram (``bucket_ms`` edges; counts[i] = ops
+                 faster than bucket_ms[i], the last entry = everything at or
+                 above the final edge). Every op attempt is timed, failed
+                 ones included - an op that dies on a 60 s timeout IS the
+                 p99 signal, and excluding failures would keep percentiles
+                 pristine through the outages the gates exist to catch.
+    error_stats  per-class counters (timeout / conn_refused / auth /
+                 client_error / server_error / other) and a last-N ring of
+                 {t, op, class, error} entries for triage.
+
+The v1 keys (``errors``, ``last_error``) stay; ``errors`` now mirrors
+``error_stats.total`` so existing readers keep working. "list" ops carry no
+traffic yet (they arrive with the listing mode) but the op type is declared
+now so consumers can be written against one schema shape.
 """
 
 from __future__ import annotations
@@ -42,10 +61,188 @@ import random
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import traceback
+from collections import deque
 
-STATS_VERSION = 1
+STATS_VERSION = 2
+
+# stats v2: log2 bucket edges (ms) for the lifetime latency histogram.
+# bucket_counts[i] counts ops faster than LATENCY_BUCKETS_MS[i]; the final
+# count is everything at/above the last edge, so memory stays bounded over
+# multi-day soaks. Module-level (not an attribute) so consumers can validate
+# snapshots against the same edges the worker used.
+LATENCY_BUCKETS_MS = [
+    1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024,
+    2048, 4096, 8192, 16384, 32768, 65536,
+]
+
+# op types carrying latency/error stats. "list" carries no traffic yet (it
+# arrives with the listing mode) but declaring the schema now means
+# consumers are written against one shape.
+OP_TYPES = ("read", "write", "delete", "list")
+
+
+class OpLatencyStats(object):
+    """Per-op-type latency percentiles over a bounded ring of samples.
+
+    Percentiles describe the last ``ring_size`` samples: a rolling view, so
+    the multi-day soak trend gate sees degradation instead of a cumulative
+    average frozen on early samples. The bucket histogram keeps the
+    lifetime distribution shape at constant memory. Thread-safe for the
+    upcoming per-worker concurrency knob.
+    """
+
+    def __init__(self, ring_size=4096):
+        self._lock = threading.Lock()
+        self._ring = {op: deque(maxlen=ring_size) for op in OP_TYPES}
+        self._buckets = {
+            op: [0] * (len(LATENCY_BUCKETS_MS) + 1) for op in OP_TYPES
+        }
+        self._n = {op: 0 for op in OP_TYPES}
+        self._max = {op: 0.0 for op in OP_TYPES}
+
+    def _bucket_index(self, seconds):
+        ms = seconds * 1000.0
+        for i, edge in enumerate(LATENCY_BUCKETS_MS):
+            if ms < edge:
+                return i
+        return len(LATENCY_BUCKETS_MS)
+
+    def record(self, op, seconds):
+        with self._lock:
+            self._ring[op].append(seconds)
+            self._buckets[op][self._bucket_index(seconds)] += 1
+            self._n[op] += 1
+            if seconds > self._max[op]:
+                self._max[op] = seconds
+
+    @staticmethod
+    def _pct(sorted_values, p):
+        """Nearest-rank percentile - the convention the RGW suite's
+        per-scenario percentiles already use, so client-side and RGW-suite
+        numbers compare like for like."""
+        if not sorted_values:
+            return 0.0
+        idx = min(int(len(sorted_values) * p), len(sorted_values) - 1)
+        return sorted_values[idx]
+
+    def snapshot(self):
+        """Stats-JSON block: bucket edges once, per-op n/p50/p95/p99/max."""
+        out = {"bucket_ms": list(LATENCY_BUCKETS_MS)}
+        with self._lock:
+            for op in OP_TYPES:
+                samples = sorted(self._ring[op])
+                out[op] = {
+                    "n": self._n[op],
+                    "p50": round(self._pct(samples, 0.50), 6),
+                    "p95": round(self._pct(samples, 0.95), 6),
+                    "p99": round(self._pct(samples, 0.99), 6),
+                    "max": round(self._max[op], 6),
+                    "bucket_counts": list(self._buckets[op]),
+                }
+        return out
+
+
+# Error taxonomy (stats v2): audit T7 named timeout / conn-refused / 5xx /
+# auth; client_error (other 4xx) and "other" keep the classes exhaustive so
+# error_stats.total always equals the sum of the class counters.
+ERROR_CLASSES = (
+    "timeout",
+    "conn_refused",
+    "auth",
+    "client_error",
+    "server_error",
+    "other",
+)
+
+
+def classify_error(exc):
+    """Map an exception to an ERROR_CLASSES member.
+
+    Introspection only (type name, message, HTTP status attributes) so
+    classification works without botocore installed - the worker stays
+    stdlib-only on nfs/rados transports - and stays unit-testable with
+    plain fake exceptions. HTTP status, when present, wins: a 503 from a
+    proxied RGW is a server error even when wrapped in a generic socket
+    exception.
+    """
+    name = type(exc).__name__
+    text = str(exc)
+    code = None
+    response = getattr(exc, "response", None)
+    if isinstance(response, dict):
+        meta = response.get("ResponseMetadata") or {}
+        code = meta.get("HTTPStatusCode")
+    if code is None:
+        code = getattr(exc, "status", None)
+    if code is None:
+        code = getattr(exc, "status_code", None)
+    if isinstance(code, int):
+        if code in (401, 403):
+            return "auth"
+        if code >= 500:
+            return "server_error"
+        if code >= 400:
+            return "client_error"
+    lowered = name.lower()
+    if "timeout" in lowered or "timed out" in text.lower():
+        return "timeout"
+    if "refused" in lowered or "refused" in text.lower():
+        return "conn_refused"
+    if "connection" in lowered or "connection" in text.lower():
+        return "conn_refused"
+    if "auth" in lowered:
+        return "auth"
+    return "other"
+
+
+class ErrorStats(object):
+    """Per-class error counters plus a last-N detail ring for triage."""
+
+    def __init__(self, ring_size=16):
+        self._lock = threading.Lock()
+        self._classes = dict.fromkeys(ERROR_CLASSES, 0)
+        self._recent = deque(maxlen=ring_size)
+        self.total = 0
+
+    def record(self, exc, op=""):
+        """Count and ring-buffer one error; returns its class."""
+        cls = classify_error(exc)
+        entry = {
+            "t": round(time.time(), 3),
+            "op": op,
+            "class": cls,
+            "error": "{0}: {1}".format(type(exc).__name__, exc)[:200],
+        }
+        with self._lock:
+            self._classes[cls] += 1
+            self.total += 1
+            self._recent.append(entry)
+        return cls
+
+    def snapshot(self):
+        with self._lock:
+            return {
+                "total": self.total,
+                "classes": dict(self._classes),
+                "recent": list(self._recent),
+            }
+
+
+def timed_op(latency, op_type, fn, *args):
+    """Run one store op, recording its latency whether it fails or not.
+
+    Failed attempts are timed too: an op that dies on a 60 s timeout is
+    precisely the p99 signal, and excluding failures would keep percentiles
+    pristine through exactly the outages the gates exist to catch.
+    """
+    start = time.monotonic()
+    try:
+        return fn(*args)
+    finally:
+        latency.record(op_type, time.monotonic() - start)
 
 
 def load_json(path, default):
@@ -330,6 +527,10 @@ def main():
     fill_limit = int(cfg.get("fill_bytes_limit", 0))
     index_cap = int(cfg.get("index_cap", 20000))
     stats_interval = float(cfg.get("stats_interval", 10))
+    # stats v2 knobs: per-op-type latency ring and error-detail ring sizes
+    # (bounded memory for multi-day soaks)
+    latency = OpLatencyStats(int(cfg.get("latency_ring_size", 4096)))
+    error_stats = ErrorStats(int(cfg.get("error_ring_size", 16)))
 
     def next_blob():
         return os.urandom(random.randint(size_lo, size_hi))
@@ -353,7 +554,15 @@ def main():
         "errors": 0,
         "last_error": "",
         "objects": 0,
+        "latency": latency.snapshot(),
+        "error_stats": error_stats.snapshot(),
     }
+
+    def record_error(exc, op):
+        """Count one op error in the taxonomy; keep the v1 keys in sync."""
+        error_stats.record(exc, op)
+        stats["errors"] = error_stats.total
+        stats["last_error"] = "{0}: {1}".format(type(exc).__name__, exc)
 
     # Transport init can fail transiently right after a mass deployment
     # (ganesha still binding, rgw still picking up the period, ...), so
@@ -372,10 +581,13 @@ def main():
             names = store.list_names(index_cap)
             break
         except Exception as exc:
-            stats["errors"] += 1
+            error_stats.record(exc, "init")
+            stats["errors"] = error_stats.total
             stats["last_error"] = "init failed (attempt {0}/{1}): {2}".format(
                 attempt, init_attempts, exc
             )
+            stats["latency"] = latency.snapshot()
+            stats["error_stats"] = error_stats.snapshot()
             atomic_json(stats_file, stats)
             if attempt == init_attempts:
                 sys.stderr.write(
@@ -416,32 +628,48 @@ def main():
         if mode == "stop":
             break
 
-        try:
-            if mode == "fill":
-                if fill_limit and stats["fill_bytes_written"] >= fill_limit:
-                    time.sleep(5)  # share written; wait for mode change
+        if mode == "fill":
+            if fill_limit and stats["fill_bytes_written"] >= fill_limit:
+                time.sleep(5)  # share written; wait for mode change
+            else:
+                data = next_blob()
+                try:
+                    name = timed_op(latency, "write", store.write, data)
+                except Exception as exc:
+                    record_error(exc, "write")
+                    time.sleep(1)
                 else:
-                    data = next_blob()
-                    name = store.write(data)
                     stats["fill_ops_write"] += 1
                     stats["fill_bytes_written"] += len(data)
                     if name:
                         names.append(name)
                         # cap the index in fill mode too: names are only
                         # needed for the steady-mode read mix, and a long
-                        # fill (fleet-scale suite: ~460k objects) would grow
-                        # the list without bound
+                        # fill (fleet-scale suite: ~460k objects) would
+                        # grow the list without bound
                         if len(names) > index_cap:
                             names.pop(0)
                         stats["objects"] = len(names)
-            elif mode == "steady":
-                if names and random.random() < read_ratio:
-                    blob = store.read(random.choice(names))
+        elif mode == "steady":
+            if names and random.random() < read_ratio:
+                try:
+                    blob = timed_op(
+                        latency, "read", store.read, random.choice(names)
+                    )
+                except Exception as exc:
+                    record_error(exc, "read")
+                    time.sleep(1)
+                else:
                     stats["steady_ops_read"] += 1
                     stats["steady_bytes_read"] += len(blob)
+            else:
+                data = next_blob()
+                try:
+                    name = timed_op(latency, "write", store.write, data)
+                except Exception as exc:
+                    record_error(exc, "write")
+                    time.sleep(1)
                 else:
-                    data = next_blob()
-                    name = store.write(data)
                     stats["steady_ops_write"] += 1
                     stats["steady_bytes_written"] += len(data)
                     if name:
@@ -449,27 +677,32 @@ def main():
                         if len(names) > index_cap:
                             names.pop(0)
                         stats["objects"] = len(names)
-                # delete stream: after the read/write op, with probability
-                # delete_ratio retire one previously written object (the
-                # read mix only ever targets live objects this way)
-                if delete_ratio and names and random.random() < delete_ratio:
-                    victim = random.choice(names)
-                    store.delete(victim)
+            # delete stream: after the read/write op, with probability
+            # delete_ratio retire one previously written object (the
+            # read mix only ever targets live objects this way)
+            if delete_ratio and names and random.random() < delete_ratio:
+                victim = random.choice(names)
+                try:
+                    timed_op(latency, "delete", store.delete, victim)
+                except Exception as exc:
+                    record_error(exc, "delete")
+                    time.sleep(1)
+                else:
                     names.remove(victim)
                     stats["steady_ops_delete"] += 1
                     stats["objects"] = len(names)
-        except Exception as exc:
-            stats["errors"] += 1
-            stats["last_error"] = str(exc)
-            time.sleep(1)
 
         now = time.time()
         if now - last_stats >= stats_interval:
             stats["updated_at"] = now
+            stats["latency"] = latency.snapshot()
+            stats["error_stats"] = error_stats.snapshot()
             atomic_json(stats_file, stats)
             last_stats = now
 
     stats["updated_at"] = time.time()
+    stats["latency"] = latency.snapshot()
+    stats["error_stats"] = error_stats.snapshot()
     atomic_json(stats_file, stats)
     return 0
 
