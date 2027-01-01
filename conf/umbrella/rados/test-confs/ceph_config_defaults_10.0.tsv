@@ -9,7 +9,6 @@ mon	auth_expose_insecure_global_id_reclaim	true	default
 mon	auth_mon_ticket_ttl	259200.000000	default
 mon	auth_service_required	cephx	default
 mon	auth_service_ticket_ttl	3600.000000	default
-mon	auth_supported		default
 mon	bdev_aio	true	default
 mon	bdev_aio_max_queue_depth	1024	default
 mon	bdev_aio_poll_ms	250	default
@@ -43,13 +42,11 @@ mon	bluefs_allocator	hybrid	default
 mon	bluefs_buffered_io	true	default
 mon	bluefs_check_for_zeros	false	default
 mon	bluefs_check_volume_selector_often	false	default
-mon	bluefs_check_volume_selector_on_umount	false	default
 mon	bluefs_compact_log_sync	false	default
 mon	bluefs_failed_shared_alloc_cooldown	600.000000	default
 mon	bluefs_log_compact_min_ratio	5.000000	default
 mon	bluefs_log_compact_min_size	16777216	default
 mon	bluefs_log_replay_check_allocations	true	default
-mon	bluefs_log_replay_remove_zombie_files	false	default
 mon	bluefs_max_log_runway	4194304	default
 mon	bluefs_max_prefetch	1048576	default
 mon	bluefs_min_flush_size	524288	default
@@ -113,7 +110,7 @@ mon	bluestore_compression_max_blob_size	0	default
 mon	bluestore_compression_max_blob_size_hdd	65536	default
 mon	bluestore_compression_max_blob_size_ssd	65536	default
 mon	bluestore_compression_min_blob_size	0	default
-mon	bluestore_compression_min_blob_size_hdd	8192	default
+mon	bluestore_compression_min_blob_size_hdd	65536	default
 mon	bluestore_compression_min_blob_size_ssd	65536	default
 mon	bluestore_compression_mode	none	default
 mon	bluestore_compression_required_ratio	0.875000	default
@@ -310,17 +307,12 @@ mon	compressor_zlib_winsize	-15	default
 mon	compressor_zstd_level	1	default
 mon	container_image	cp.stg.icr.io/cp/ibm-ceph/ceph-9-rhel9@sha256:71b394d703578d27518b54bee401b1347abfab265e310ff8c3523b71f4f4166d	mon
 mon	crash_dir	/var/lib/ceph/crash	default
-mon	crimson_alien_op_num_threads	6	default
-mon	crimson_alien_thread_cpu_cores		default
 mon	crimson_osd_obc_lru_size	512	default
-mon	crimson_osd_objectstore	bluestore	default
 mon	crimson_osd_scheduler_concurrency	0	default
 mon	crimson_osd_stat_interval	0	default
 mon	crimson_reactor_idle_poll_time_us	200	default
 mon	crimson_reactor_io_latency_goal_ms	0.000000	default
 mon	crimson_reactor_task_quota_ms	0.500000	default
-mon	crimson_seastar_cpu_cores		default
-mon	crimson_seastar_num_threads	0	default
 mon	crush_location		default
 mon	crush_location_hook		default
 mon	crush_location_hook_timeout	10	default
@@ -599,17 +591,6 @@ mon	journaler_write_head_interval	15	default
 mon	key		default
 mon	keyfile		default
 mon	keyring	$mon_data/keyring	default
-mon	kstore_backend	rocksdb	default
-mon	kstore_default_stripe_size	65536	default
-mon	kstore_fsck_on_mount	false	default
-mon	kstore_fsck_on_mount_deep	true	default
-mon	kstore_max_bytes	67108864	default
-mon	kstore_max_ops	512	default
-mon	kstore_nid_prealloc	1024	default
-mon	kstore_onode_map_size	1024	default
-mon	kstore_rocksdb_options	compression=kNoCompression	default
-mon	kstore_sync_submit_transaction	false	default
-mon	kstore_sync_transaction	false	default
 mon	librados_thread_count	2	default
 mon	lockdep	false	default
 mon	lockdep_force_backtrace	false	default
@@ -833,7 +814,7 @@ mon	mgr_data	/var/lib/ceph/mgr/$cluster-$id	default
 mon	mgr_debug_aggressive_pg_num_changes	false	default
 mon	mgr_disabled_modules		default
 mon	mgr_enable_op_tracker	true	default
-mon	mgr_initial_modules	iostat,nfs,smb	default
+mon	mgr_initial_modules	iostat,nfs,smb,nvmeof	default
 mon	mgr_max_pg_creating	1024	default
 mon	mgr_max_pg_num_change	128	default
 mon	mgr_mds_bytes	134217728	default
@@ -856,7 +837,6 @@ mon	mgr_standby_modules	true	default
 mon	mgr_stats_period	5	default
 mon	mgr_stats_threshold	5	default
 mon	mgr_tick_period	2	default
-mon	mgr_ttl_cache_expire_seconds	0	default
 mon	mon_accept_timeout_factor	2.000000	default
 mon	mon_allow_pool_delete	true	mon
 mon	mon_allow_pool_size_one	false	default
@@ -909,7 +889,6 @@ mon	mon_debug_dump_transactions	false	default
 mon	mon_debug_extra_checks	false	default
 mon	mon_debug_no_initial_persistent_features	false	default
 mon	mon_debug_no_require_bluestore_for_ec_overwrites	false	default
-mon	mon_debug_no_require_squid	false	default
 mon	mon_debug_no_require_tentacle	false	default
 mon	mon_debug_unsafe_allow_tier_with_nonempty_snaps	false	default
 mon	mon_delta_reset_interval	10.000000	default
@@ -967,7 +946,7 @@ mon	mon_mgr_inactive_grace	60	default
 mon	mon_mgr_mkfs_grace	120	default
 mon	mon_mgr_proxy_client_bytes_ratio	0.300000	default
 mon	mon_min_osdmap_epochs	500	default
-mon	mon_nvmeofgw_beacon_grace	10	default
+mon	mon_nvmeofgw_beacon_grace	7	default
 mon	mon_nvmeofgw_beacons_till_ack	15	default
 mon	mon_nvmeofgw_delete_grace	900	default
 mon	mon_nvmeofgw_set_group_id_retry	1000	default
@@ -1050,7 +1029,7 @@ mon	mon_sync_max_payload_size	1048576	default
 mon	mon_sync_provider_kill_at	0	default
 mon	mon_sync_requester_kill_at	0	default
 mon	mon_sync_timeout	60.000000	default
-mon	mon_target_pg_per_osd	100	default
+mon	mon_target_pg_per_osd	200	default
 mon	mon_tick_interval	5	default
 mon	mon_timecheck_interval	300.000000	default
 mon	mon_timecheck_skew_interval	30.000000	default
@@ -1178,7 +1157,7 @@ mon	ms_type	async+posix	default
 mon	no_config_file	false	override
 mon	nvmeof_mon_client_connect_panic	30	default
 mon	nvmeof_mon_client_disconnect_panic	100	default
-mon	nvmeof_mon_client_tick_period	2	default
+mon	nvmeof_mon_client_tick_period	1	default
 mon	objecter_completion_locks_per_session	32	default
 mon	objecter_debug_inject_relock_delay	false	default
 mon	objecter_inflight_op_bytes	104857600	default
@@ -1189,7 +1168,6 @@ mon	objecter_tick_interval	5.000000	default
 mon	objecter_timeout	10.000000	default
 mon	objectstore_blackhole	false	default
 mon	objectstore_debug_throw_on_failed_txc	false	default
-mon	openssl_engine_opts		default
 mon	osd_agent_delay_time	5.000000	default
 mon	osd_agent_hist_halflife	1000	default
 mon	osd_agent_max_low_ops	2	default
@@ -1266,7 +1244,7 @@ mon	osd_deep_scrub_keys	1024	default
 mon	osd_deep_scrub_large_omap_object_key_threshold	200000	default
 mon	osd_deep_scrub_large_omap_object_value_sum_threshold	1073741824	default
 mon	osd_deep_scrub_randomize_ratio	0.150000	default
-mon	osd_deep_scrub_stride	524288	default
+mon	osd_deep_scrub_stride	4194304	default
 mon	osd_deep_scrub_update_digest_min_age	7200	default
 mon	osd_default_data_pool_replay_window	45	default
 mon	osd_default_notify_timeout	30	default
@@ -1277,8 +1255,8 @@ mon	osd_delete_sleep_ssd	1.000000	default
 mon	osd_discard_disconnected_ops	true	default
 mon	osd_ec_partial_reads	true	default
 mon	osd_enable_op_tracker	true	default
-mon	osd_erasure_code_plugins	jerasure lrc	default
-mon	osd_extblkdev_plugins	vdo	default
+mon	osd_erasure_code_plugins	jerasure lrc isa	default
+mon	osd_extblkdev_plugins	vdo fcm	default
 mon	osd_failsafe_full_ratio	0.970000	default
 mon	osd_fast_fail_on_connection_refused	true	default
 mon	osd_fast_info	true	default
@@ -1345,14 +1323,14 @@ mon	osd_mclock_max_sequential_bandwidth_ssd	1258291200	default
 mon	osd_mclock_override_recovery_settings	false	default
 mon	osd_mclock_profile	balanced	default
 mon	osd_mclock_scheduler_anticipation_timeout	0.000000	default
-mon	osd_mclock_scheduler_background_best_effort_lim	0.000000	default
+mon	osd_mclock_scheduler_background_best_effort_lim	0	default
 mon	osd_mclock_scheduler_background_best_effort_res	0.000000	default
 mon	osd_mclock_scheduler_background_best_effort_wgt	1	default
 mon	osd_mclock_scheduler_background_recovery_lim	0.000000	default
-mon	osd_mclock_scheduler_background_recovery_res	0.000000	default
+mon	osd_mclock_scheduler_background_recovery_res	0	default
 mon	osd_mclock_scheduler_background_recovery_wgt	1	default
 mon	osd_mclock_scheduler_client_lim	0.000000	default
-mon	osd_mclock_scheduler_client_res	0.000000	default
+mon	osd_mclock_scheduler_client_res	0	default
 mon	osd_mclock_scheduler_client_wgt	1	default
 mon	osd_mclock_skip_benchmark	false	default
 mon	osd_memory_base	805306368	default
@@ -1704,7 +1682,7 @@ mon	rgw_content_length_compat	false	default
 mon	rgw_copy_obj_progress	true	default
 mon	rgw_copy_obj_progress_every_bytes	1048576	default
 mon	rgw_cors_rules_max_num	100	default
-mon	rgw_cross_domain_policy	<allow-access-from domain="*" secure="false" />	default
+mon	rgw_cross_domain_policy	"<allow-access-from domain=""*"" secure=""false"" />"	default
 mon	rgw_crypt_default_encryption_key		default
 mon	rgw_crypt_kmip_addr		default
 mon	rgw_crypt_kmip_ca_path		default
@@ -1758,10 +1736,9 @@ mon	rgw_d4n_backend_address	127.0.0.1:6379	default
 mon	rgw_d4n_cache_cleaning_interval	1000	default
 mon	rgw_d4n_l1_datacache_address	127.0.0.1:6379	default
 mon	rgw_d4n_l1_datacache_persistent_path	/tmp/rgw_d4n_datacache/	default
-mon	rgw_d4n_l1_datacache_size	1073741824	default
 mon	rgw_d4n_l1_evict_cache_on_start	true	default
 mon	rgw_d4n_l1_fadvise	4	default
-mon	rgw_d4n_l1_write_open_flags	1052672	default
+mon	rgw_d4n_l1_write_open_flags	4096	default
 mon	rgw_d4n_libaio_aio_num	64	default
 mon	rgw_d4n_libaio_aio_threads	20	default
 mon	rgw_data	/var/lib/ceph/radosgw/$cluster-$id	default
@@ -1770,7 +1747,6 @@ mon	rgw_data_log_num_shards	128	default
 mon	rgw_data_log_window	30	default
 mon	rgw_data_notify_interval_msec	0	default
 mon	rgw_data_sync_poll_interval	20	default
-mon	rgw_data_sync_single_entry_inject_err_probability	0.000000	default
 mon	rgw_data_sync_spawn_window	20	default
 mon	rgw_debug_inject_latency_bi_unlink	0	default
 mon	rgw_debug_inject_olh_cancel_modification_err	false	default
@@ -1800,7 +1776,7 @@ mon	rgw_dns_s3website_name		default
 mon	rgw_dynamic_resharding	true	default
 mon	rgw_dynamic_resharding_may_reduce	true	default
 mon	rgw_dynamic_resharding_reduction_wait	120	default
-mon	rgw_enable_apis	s3, s3website, swift, swift_auth, admin, sts, iam, notifications	default
+mon	rgw_enable_apis	s3, s3control, s3website, swift, swift_auth, admin, sts, iam, notifications	default
 mon	rgw_enable_gc_threads	true	default
 mon	rgw_enable_jwks_url_verification	false	default
 mon	rgw_enable_lc_threads	true	default
@@ -1810,7 +1786,6 @@ mon	rgw_enable_quota_threads	true	default
 mon	rgw_enable_restore_threads	true	default
 mon	rgw_enable_static_website	false	default
 mon	rgw_enable_usage_log	false	default
-mon	rgw_enable_usage_perf_counters	false	default
 mon	rgw_enforce_swift_acls	true	default
 mon	rgw_exit_timeout_secs	120	default
 mon	rgw_expose_bucket	false	default
@@ -1849,8 +1824,6 @@ mon	rgw_keystone_admin_password		default
 mon	rgw_keystone_admin_password_path		default
 mon	rgw_keystone_admin_project		default
 mon	rgw_keystone_admin_tenant		default
-mon	rgw_keystone_admin_token		default
-mon	rgw_keystone_admin_token_path		default
 mon	rgw_keystone_admin_user		default
 mon	rgw_keystone_barbican_domain		default
 mon	rgw_keystone_barbican_password		default
@@ -1870,7 +1843,7 @@ mon	rgw_lc_lock_max_time	90	default
 mon	rgw_lc_max_objs	32	default
 mon	rgw_lc_max_rules	1000	default
 mon	rgw_lc_max_worker	3	default
-mon	rgw_lc_max_wp_worker	3	default
+mon	rgw_lc_max_wp_worker	128	default
 mon	rgw_lc_ordered_list_threshold	500	default
 mon	rgw_lc_thread_delay	0	default
 mon	rgw_ldap_binddn	uid=admin,cn=users,dc=example,dc=com	default
@@ -1925,7 +1898,7 @@ mon	rgw_nfs_max_gc	300	default
 mon	rgw_nfs_namespace_expire_secs	300	default
 mon	rgw_nfs_run_gc_threads	false	default
 mon	rgw_nfs_run_lc_threads	false	default
-mon	rgw_nfs_run_quota_threads	false	default
+mon	rgw_nfs_run_quota_threads	TRUE	default
 mon	rgw_nfs_run_restore_threads	false	default
 mon	rgw_nfs_run_sync_thread	false	default
 mon	rgw_nfs_s3_fast_attrs	false	default
@@ -2011,11 +1984,9 @@ mon	rgw_scheduler_type	throttler	default
 mon	rgw_script_uri		default
 mon	rgw_service_provider_name		default
 mon	rgw_shard_warning_threshold	90.000000	default
-mon	rgw_sts_backward_compatibility_7_1	false	default
 mon	rgw_sts_client_id		default
 mon	rgw_sts_client_secret		default
 mon	rgw_sts_entry	sts	default
-mon	rgw_sts_key	sts	default
 mon	rgw_sts_max_session_duration	43200	default
 mon	rgw_sts_min_session_duration	900	default
 mon	rgw_sts_token_introspection_url		default
@@ -2042,7 +2013,7 @@ mon	rgw_sync_obj_etag_verify	false	default
 mon	rgw_sync_trace_history_size	4096	default
 mon	rgw_sync_trace_per_node_log_size	32	default
 mon	rgw_sync_trace_servicemap_update_interval	10	default
-mon	rgw_thread_pool_size	512	default
+mon	rgw_thread_pool_size	128	default
 mon	rgw_topic_persistency_max_retries	0	default
 mon	rgw_topic_persistency_sleep_duration	0	default
 mon	rgw_topic_persistency_time_to_live	0	default
@@ -2056,13 +2027,10 @@ mon	rgw_torrent_origin		default
 mon	rgw_torrent_sha_unit	524288	default
 mon	rgw_torrent_tracker		default
 mon	rgw_trust_forwarded_https	false	default
-mon	rgw_usage_cache_max_size	1073741824	default
-mon	rgw_usage_cache_path	/var/lib/ceph/radosgw/usage_cache.mdb	default
 mon	rgw_usage_log_flush_threshold	1024	default
 mon	rgw_usage_log_tick_interval	30	default
 mon	rgw_usage_max_shards	32	default
 mon	rgw_usage_max_user_shards	1	default
-mon	rgw_usage_stats_refresh_interval	1200	default
 mon	rgw_use_opa_authz	false	default
 mon	rgw_user_counters_cache	false	default
 mon	rgw_user_counters_cache_size	10000	default
@@ -2110,11 +2078,9 @@ mon	rotating_keys_bootstrap_timeout	30	default
 mon	rotating_keys_renewal_timeout	10	default
 mon	run_dir	/var/run/ceph	default
 mon	seastore_block_create	true	default
-mon	seastore_cache_lru_size	2147483648	default
 mon	seastore_cbjournal_size	5368709120	default
 mon	seastore_data_delta_based_overwrite	0	default
 mon	seastore_default_max_object_size	16777216	default
-mon	seastore_default_object_metadata_reservation	16777216	default
 mon	seastore_device_size	53687091200	default
 mon	seastore_disable_end_to_end_data_protection	true	default
 mon	seastore_full_integrity_check	false	default
@@ -2128,7 +2094,6 @@ mon	seastore_max_data_allocation_size	0	default
 mon	seastore_multiple_tiers_default_evict_ratio	0.600000	default
 mon	seastore_multiple_tiers_fast_evict_ratio	0.700000	default
 mon	seastore_multiple_tiers_stop_evict_ratio	0.500000	default
-mon	seastore_obj_data_write_amplification	1.250000	default
 mon	seastore_segment_size	67108864	default
 mon	set_keepcaps	false	default
 mon	setgroup	ceph	cmdline
@@ -2154,7 +2119,6 @@ osd	auth_expose_insecure_global_id_reclaim	true	default
 osd	auth_mon_ticket_ttl	259200.000000	default
 osd	auth_service_required	cephx	default
 osd	auth_service_ticket_ttl	3600.000000	default
-osd	auth_supported		default
 osd	bdev_aio	true	default
 osd	bdev_aio_max_queue_depth	1024	default
 osd	bdev_aio_poll_ms	250	default
@@ -2188,13 +2152,11 @@ osd	bluefs_allocator	hybrid	default
 osd	bluefs_buffered_io	true	default
 osd	bluefs_check_for_zeros	false	default
 osd	bluefs_check_volume_selector_often	false	default
-osd	bluefs_check_volume_selector_on_umount	false	default
 osd	bluefs_compact_log_sync	false	default
 osd	bluefs_failed_shared_alloc_cooldown	600.000000	default
 osd	bluefs_log_compact_min_ratio	5.000000	default
 osd	bluefs_log_compact_min_size	16777216	default
 osd	bluefs_log_replay_check_allocations	true	default
-osd	bluefs_log_replay_remove_zombie_files	false	default
 osd	bluefs_max_log_runway	4194304	default
 osd	bluefs_max_prefetch	1048576	default
 osd	bluefs_min_flush_size	524288	default
@@ -2258,7 +2220,7 @@ osd	bluestore_compression_max_blob_size	0	default
 osd	bluestore_compression_max_blob_size_hdd	65536	default
 osd	bluestore_compression_max_blob_size_ssd	65536	default
 osd	bluestore_compression_min_blob_size	0	default
-osd	bluestore_compression_min_blob_size_hdd	8192	default
+osd	bluestore_compression_min_blob_size_hdd	65536	default
 osd	bluestore_compression_min_blob_size_ssd	65536	default
 osd	bluestore_compression_mode	none	default
 osd	bluestore_compression_required_ratio	0.875000	default
@@ -2455,17 +2417,12 @@ osd	compressor_zlib_winsize	-15	default
 osd	compressor_zstd_level	1	default
 osd	container_image	cp.stg.icr.io/cp/ibm-ceph/ceph-9-rhel9@sha256:71b394d703578d27518b54bee401b1347abfab265e310ff8c3523b71f4f4166d	mon
 osd	crash_dir	/var/lib/ceph/crash	default
-osd	crimson_alien_op_num_threads	6	default
-osd	crimson_alien_thread_cpu_cores		default
 osd	crimson_osd_obc_lru_size	512	default
-osd	crimson_osd_objectstore	bluestore	default
 osd	crimson_osd_scheduler_concurrency	0	default
 osd	crimson_osd_stat_interval	0	default
 osd	crimson_reactor_idle_poll_time_us	200	default
 osd	crimson_reactor_io_latency_goal_ms	0.000000	default
 osd	crimson_reactor_task_quota_ms	0.500000	default
-osd	crimson_seastar_cpu_cores		default
-osd	crimson_seastar_num_threads	0	default
 osd	crush_location		default
 osd	crush_location_hook		default
 osd	crush_location_hook_timeout	10	default
@@ -2744,17 +2701,6 @@ osd	journaler_write_head_interval	15	default
 osd	key		default
 osd	keyfile		default
 osd	keyring	$osd_data/keyring	default
-osd	kstore_backend	rocksdb	default
-osd	kstore_default_stripe_size	65536	default
-osd	kstore_fsck_on_mount	false	default
-osd	kstore_fsck_on_mount_deep	true	default
-osd	kstore_max_bytes	67108864	default
-osd	kstore_max_ops	512	default
-osd	kstore_nid_prealloc	1024	default
-osd	kstore_onode_map_size	1024	default
-osd	kstore_rocksdb_options	compression=kNoCompression	default
-osd	kstore_sync_submit_transaction	false	default
-osd	kstore_sync_transaction	false	default
 osd	librados_thread_count	2	default
 osd	lockdep	false	default
 osd	lockdep_force_backtrace	false	default
@@ -2978,7 +2924,7 @@ osd	mgr_data	/var/lib/ceph/mgr/$cluster-$id	default
 osd	mgr_debug_aggressive_pg_num_changes	false	default
 osd	mgr_disabled_modules		default
 osd	mgr_enable_op_tracker	true	default
-osd	mgr_initial_modules	iostat,nfs,smb	default
+osd	mgr_initial_modules	iostat,nfs,smb,nvmeof	default
 osd	mgr_max_pg_creating	1024	default
 osd	mgr_max_pg_num_change	128	default
 osd	mgr_mds_bytes	134217728	default
@@ -3001,7 +2947,6 @@ osd	mgr_standby_modules	true	default
 osd	mgr_stats_period	5	default
 osd	mgr_stats_threshold	5	default
 osd	mgr_tick_period	2	default
-osd	mgr_ttl_cache_expire_seconds	0	default
 osd	mon_accept_timeout_factor	2.000000	default
 osd	mon_allow_pool_delete	false	default
 osd	mon_allow_pool_size_one	false	default
@@ -3054,7 +2999,6 @@ osd	mon_debug_dump_transactions	false	default
 osd	mon_debug_extra_checks	false	default
 osd	mon_debug_no_initial_persistent_features	false	default
 osd	mon_debug_no_require_bluestore_for_ec_overwrites	false	default
-osd	mon_debug_no_require_squid	false	default
 osd	mon_debug_no_require_tentacle	false	default
 osd	mon_debug_unsafe_allow_tier_with_nonempty_snaps	false	default
 osd	mon_delta_reset_interval	10.000000	default
@@ -3112,7 +3056,7 @@ osd	mon_mgr_inactive_grace	60	default
 osd	mon_mgr_mkfs_grace	120	default
 osd	mon_mgr_proxy_client_bytes_ratio	0.300000	default
 osd	mon_min_osdmap_epochs	500	default
-osd	mon_nvmeofgw_beacon_grace	10	default
+osd	mon_nvmeofgw_beacon_grace	7	default
 osd	mon_nvmeofgw_beacons_till_ack	15	default
 osd	mon_nvmeofgw_delete_grace	900	default
 osd	mon_nvmeofgw_set_group_id_retry	1000	default
@@ -3195,7 +3139,7 @@ osd	mon_sync_max_payload_size	1048576	default
 osd	mon_sync_provider_kill_at	0	default
 osd	mon_sync_requester_kill_at	0	default
 osd	mon_sync_timeout	60.000000	default
-osd	mon_target_pg_per_osd	100	default
+osd	mon_target_pg_per_osd	200	default
 osd	mon_tick_interval	5	default
 osd	mon_timecheck_interval	300.000000	default
 osd	mon_timecheck_skew_interval	30.000000	default
@@ -3323,7 +3267,7 @@ osd	ms_type	async+posix	default
 osd	no_config_file	false	override
 osd	nvmeof_mon_client_connect_panic	30	default
 osd	nvmeof_mon_client_disconnect_panic	100	default
-osd	nvmeof_mon_client_tick_period	2	default
+osd	nvmeof_mon_client_tick_period	1	default
 osd	objecter_completion_locks_per_session	32	default
 osd	objecter_debug_inject_relock_delay	false	default
 osd	objecter_inflight_op_bytes	104857600	default
@@ -3334,7 +3278,6 @@ osd	objecter_tick_interval	5.000000	default
 osd	objecter_timeout	10.000000	default
 osd	objectstore_blackhole	false	default
 osd	objectstore_debug_throw_on_failed_txc	false	default
-osd	openssl_engine_opts		default
 osd	osd_agent_delay_time	5.000000	default
 osd	osd_agent_hist_halflife	1000	default
 osd	osd_agent_max_low_ops	2	default
@@ -3411,7 +3354,7 @@ osd	osd_deep_scrub_keys	1024	default
 osd	osd_deep_scrub_large_omap_object_key_threshold	200000	default
 osd	osd_deep_scrub_large_omap_object_value_sum_threshold	1073741824	default
 osd	osd_deep_scrub_randomize_ratio	0.150000	default
-osd	osd_deep_scrub_stride	524288	default
+osd	osd_deep_scrub_stride	4194304	default
 osd	osd_deep_scrub_update_digest_min_age	7200	default
 osd	osd_default_data_pool_replay_window	45	default
 osd	osd_default_notify_timeout	30	default
@@ -3422,8 +3365,8 @@ osd	osd_delete_sleep_ssd	0.000000	override
 osd	osd_discard_disconnected_ops	true	default
 osd	osd_ec_partial_reads	true	default
 osd	osd_enable_op_tracker	true	default
-osd	osd_erasure_code_plugins	jerasure lrc	default
-osd	osd_extblkdev_plugins	vdo	default
+osd	osd_erasure_code_plugins	jerasure lrc isa	default
+osd	osd_extblkdev_plugins	vdo fcm	default
 osd	osd_failsafe_full_ratio	0.970000	default
 osd	osd_fast_fail_on_connection_refused	true	default
 osd	osd_fast_info	true	default
@@ -3490,14 +3433,14 @@ osd	osd_mclock_max_sequential_bandwidth_ssd	1258291200	default
 osd	osd_mclock_override_recovery_settings	true	mon
 osd	osd_mclock_profile	balanced	default
 osd	osd_mclock_scheduler_anticipation_timeout	0.000000	default
-osd	osd_mclock_scheduler_background_best_effort_lim	0.900000	default
+osd	osd_mclock_scheduler_background_best_effort_lim	0	default
 osd	osd_mclock_scheduler_background_best_effort_res	0.000000	default
 osd	osd_mclock_scheduler_background_best_effort_wgt	1	default
 osd	osd_mclock_scheduler_background_recovery_lim	0.000000	default
-osd	osd_mclock_scheduler_background_recovery_res	0.500000	default
+osd	osd_mclock_scheduler_background_recovery_res	0	default
 osd	osd_mclock_scheduler_background_recovery_wgt	1	default
 osd	osd_mclock_scheduler_client_lim	0.000000	default
-osd	osd_mclock_scheduler_client_res	0.500000	default
+osd	osd_mclock_scheduler_client_res	0	default
 osd	osd_mclock_scheduler_client_wgt	1	default
 osd	osd_mclock_skip_benchmark	false	default
 osd	osd_memory_base	805306368	default
@@ -3849,7 +3792,7 @@ osd	rgw_content_length_compat	false	default
 osd	rgw_copy_obj_progress	true	default
 osd	rgw_copy_obj_progress_every_bytes	1048576	default
 osd	rgw_cors_rules_max_num	100	default
-osd	rgw_cross_domain_policy	<allow-access-from domain="*" secure="false" />	default
+osd	rgw_cross_domain_policy	"<allow-access-from domain=""*"" secure=""false"" />"	default
 osd	rgw_crypt_default_encryption_key		default
 osd	rgw_crypt_kmip_addr		default
 osd	rgw_crypt_kmip_ca_path		default
@@ -3903,10 +3846,9 @@ osd	rgw_d4n_backend_address	127.0.0.1:6379	default
 osd	rgw_d4n_cache_cleaning_interval	1000	default
 osd	rgw_d4n_l1_datacache_address	127.0.0.1:6379	default
 osd	rgw_d4n_l1_datacache_persistent_path	/tmp/rgw_d4n_datacache/	default
-osd	rgw_d4n_l1_datacache_size	1073741824	default
 osd	rgw_d4n_l1_evict_cache_on_start	true	default
 osd	rgw_d4n_l1_fadvise	4	default
-osd	rgw_d4n_l1_write_open_flags	1052672	default
+osd	rgw_d4n_l1_write_open_flags	4096	default
 osd	rgw_d4n_libaio_aio_num	64	default
 osd	rgw_d4n_libaio_aio_threads	20	default
 osd	rgw_data	/var/lib/ceph/radosgw/$cluster-$id	default
@@ -3915,7 +3857,6 @@ osd	rgw_data_log_num_shards	128	default
 osd	rgw_data_log_window	30	default
 osd	rgw_data_notify_interval_msec	0	default
 osd	rgw_data_sync_poll_interval	20	default
-osd	rgw_data_sync_single_entry_inject_err_probability	0.000000	default
 osd	rgw_data_sync_spawn_window	20	default
 osd	rgw_debug_inject_latency_bi_unlink	0	default
 osd	rgw_debug_inject_olh_cancel_modification_err	false	default
@@ -3945,7 +3886,7 @@ osd	rgw_dns_s3website_name		default
 osd	rgw_dynamic_resharding	true	default
 osd	rgw_dynamic_resharding_may_reduce	true	default
 osd	rgw_dynamic_resharding_reduction_wait	120	default
-osd	rgw_enable_apis	s3, s3website, swift, swift_auth, admin, sts, iam, notifications	default
+osd	rgw_enable_apis	s3, s3control, s3website, swift, swift_auth, admin, sts, iam, notifications	default
 osd	rgw_enable_gc_threads	true	default
 osd	rgw_enable_jwks_url_verification	false	default
 osd	rgw_enable_lc_threads	true	default
@@ -3955,7 +3896,6 @@ osd	rgw_enable_quota_threads	true	default
 osd	rgw_enable_restore_threads	true	default
 osd	rgw_enable_static_website	false	default
 osd	rgw_enable_usage_log	false	default
-osd	rgw_enable_usage_perf_counters	false	default
 osd	rgw_enforce_swift_acls	true	default
 osd	rgw_exit_timeout_secs	120	default
 osd	rgw_expose_bucket	false	default
@@ -3994,8 +3934,6 @@ osd	rgw_keystone_admin_password		default
 osd	rgw_keystone_admin_password_path		default
 osd	rgw_keystone_admin_project		default
 osd	rgw_keystone_admin_tenant		default
-osd	rgw_keystone_admin_token		default
-osd	rgw_keystone_admin_token_path		default
 osd	rgw_keystone_admin_user		default
 osd	rgw_keystone_barbican_domain		default
 osd	rgw_keystone_barbican_password		default
@@ -4015,7 +3953,7 @@ osd	rgw_lc_lock_max_time	90	default
 osd	rgw_lc_max_objs	32	default
 osd	rgw_lc_max_rules	1000	default
 osd	rgw_lc_max_worker	3	default
-osd	rgw_lc_max_wp_worker	3	default
+osd	rgw_lc_max_wp_worker	128	default
 osd	rgw_lc_ordered_list_threshold	500	default
 osd	rgw_lc_thread_delay	0	default
 osd	rgw_ldap_binddn	uid=admin,cn=users,dc=example,dc=com	default
@@ -4070,7 +4008,7 @@ osd	rgw_nfs_max_gc	300	default
 osd	rgw_nfs_namespace_expire_secs	300	default
 osd	rgw_nfs_run_gc_threads	false	default
 osd	rgw_nfs_run_lc_threads	false	default
-osd	rgw_nfs_run_quota_threads	false	default
+osd	rgw_nfs_run_quota_threads	TRUE	default
 osd	rgw_nfs_run_restore_threads	false	default
 osd	rgw_nfs_run_sync_thread	false	default
 osd	rgw_nfs_s3_fast_attrs	false	default
@@ -4156,11 +4094,9 @@ osd	rgw_scheduler_type	throttler	default
 osd	rgw_script_uri		default
 osd	rgw_service_provider_name		default
 osd	rgw_shard_warning_threshold	90.000000	default
-osd	rgw_sts_backward_compatibility_7_1	false	default
 osd	rgw_sts_client_id		default
 osd	rgw_sts_client_secret		default
 osd	rgw_sts_entry	sts	default
-osd	rgw_sts_key	sts	default
 osd	rgw_sts_max_session_duration	43200	default
 osd	rgw_sts_min_session_duration	900	default
 osd	rgw_sts_token_introspection_url		default
@@ -4187,7 +4123,7 @@ osd	rgw_sync_obj_etag_verify	false	default
 osd	rgw_sync_trace_history_size	4096	default
 osd	rgw_sync_trace_per_node_log_size	32	default
 osd	rgw_sync_trace_servicemap_update_interval	10	default
-osd	rgw_thread_pool_size	512	default
+osd	rgw_thread_pool_size	128	default
 osd	rgw_topic_persistency_max_retries	0	default
 osd	rgw_topic_persistency_sleep_duration	0	default
 osd	rgw_topic_persistency_time_to_live	0	default
@@ -4201,13 +4137,10 @@ osd	rgw_torrent_origin		default
 osd	rgw_torrent_sha_unit	524288	default
 osd	rgw_torrent_tracker		default
 osd	rgw_trust_forwarded_https	false	default
-osd	rgw_usage_cache_max_size	1073741824	default
-osd	rgw_usage_cache_path	/var/lib/ceph/radosgw/usage_cache.mdb	default
 osd	rgw_usage_log_flush_threshold	1024	default
 osd	rgw_usage_log_tick_interval	30	default
 osd	rgw_usage_max_shards	32	default
 osd	rgw_usage_max_user_shards	1	default
-osd	rgw_usage_stats_refresh_interval	1200	default
 osd	rgw_use_opa_authz	false	default
 osd	rgw_user_counters_cache	false	default
 osd	rgw_user_counters_cache_size	10000	default
@@ -4255,11 +4188,9 @@ osd	rotating_keys_bootstrap_timeout	30	default
 osd	rotating_keys_renewal_timeout	10	default
 osd	run_dir	/var/run/ceph	default
 osd	seastore_block_create	true	default
-osd	seastore_cache_lru_size	2147483648	default
 osd	seastore_cbjournal_size	5368709120	default
 osd	seastore_data_delta_based_overwrite	0	default
 osd	seastore_default_max_object_size	16777216	default
-osd	seastore_default_object_metadata_reservation	16777216	default
 osd	seastore_device_size	53687091200	default
 osd	seastore_disable_end_to_end_data_protection	true	default
 osd	seastore_full_integrity_check	false	default
@@ -4273,7 +4204,6 @@ osd	seastore_max_data_allocation_size	0	default
 osd	seastore_multiple_tiers_default_evict_ratio	0.600000	default
 osd	seastore_multiple_tiers_fast_evict_ratio	0.700000	default
 osd	seastore_multiple_tiers_stop_evict_ratio	0.500000	default
-osd	seastore_obj_data_write_amplification	1.250000	default
 osd	seastore_segment_size	67108864	default
 osd	set_keepcaps	false	default
 osd	setgroup	ceph	cmdline
@@ -4299,7 +4229,6 @@ mgr	auth_expose_insecure_global_id_reclaim	true	default
 mgr	auth_mon_ticket_ttl	259200.000000	default
 mgr	auth_service_required	cephx	default
 mgr	auth_service_ticket_ttl	3600.000000	default
-mgr	auth_supported		default
 mgr	bdev_aio	true	default
 mgr	bdev_aio_max_queue_depth	1024	default
 mgr	bdev_aio_poll_ms	250	default
@@ -4333,13 +4262,11 @@ mgr	bluefs_allocator	hybrid	default
 mgr	bluefs_buffered_io	true	default
 mgr	bluefs_check_for_zeros	false	default
 mgr	bluefs_check_volume_selector_often	false	default
-mgr	bluefs_check_volume_selector_on_umount	false	default
 mgr	bluefs_compact_log_sync	false	default
 mgr	bluefs_failed_shared_alloc_cooldown	600.000000	default
 mgr	bluefs_log_compact_min_ratio	5.000000	default
 mgr	bluefs_log_compact_min_size	16777216	default
 mgr	bluefs_log_replay_check_allocations	true	default
-mgr	bluefs_log_replay_remove_zombie_files	false	default
 mgr	bluefs_max_log_runway	4194304	default
 mgr	bluefs_max_prefetch	1048576	default
 mgr	bluefs_min_flush_size	524288	default
@@ -4403,7 +4330,7 @@ mgr	bluestore_compression_max_blob_size	0	default
 mgr	bluestore_compression_max_blob_size_hdd	65536	default
 mgr	bluestore_compression_max_blob_size_ssd	65536	default
 mgr	bluestore_compression_min_blob_size	0	default
-mgr	bluestore_compression_min_blob_size_hdd	8192	default
+mgr	bluestore_compression_min_blob_size_hdd	65536	default
 mgr	bluestore_compression_min_blob_size_ssd	65536	default
 mgr	bluestore_compression_mode	none	default
 mgr	bluestore_compression_required_ratio	0.875000	default
@@ -4600,17 +4527,12 @@ mgr	compressor_zlib_winsize	-15	default
 mgr	compressor_zstd_level	1	default
 mgr	container_image	cp.stg.icr.io/cp/ibm-ceph/ceph-9-rhel9:v9.0-18981	file
 mgr	crash_dir	/var/lib/ceph/crash	default
-mgr	crimson_alien_op_num_threads	6	default
-mgr	crimson_alien_thread_cpu_cores		default
 mgr	crimson_osd_obc_lru_size	512	default
-mgr	crimson_osd_objectstore	bluestore	default
 mgr	crimson_osd_scheduler_concurrency	0	default
 mgr	crimson_osd_stat_interval	0	default
 mgr	crimson_reactor_idle_poll_time_us	200	default
 mgr	crimson_reactor_io_latency_goal_ms	0.000000	default
 mgr	crimson_reactor_task_quota_ms	0.500000	default
-mgr	crimson_seastar_cpu_cores		default
-mgr	crimson_seastar_num_threads	0	default
 mgr	crush_location		default
 mgr	crush_location_hook		default
 mgr	crush_location_hook_timeout	10	default
@@ -4889,17 +4811,6 @@ mgr	journaler_write_head_interval	15	default
 mgr	key		default
 mgr	keyfile		default
 mgr	keyring	$mgr_data/keyring	default
-mgr	kstore_backend	rocksdb	default
-mgr	kstore_default_stripe_size	65536	default
-mgr	kstore_fsck_on_mount	false	default
-mgr	kstore_fsck_on_mount_deep	true	default
-mgr	kstore_max_bytes	67108864	default
-mgr	kstore_max_ops	512	default
-mgr	kstore_nid_prealloc	1024	default
-mgr	kstore_onode_map_size	1024	default
-mgr	kstore_rocksdb_options	compression=kNoCompression	default
-mgr	kstore_sync_submit_transaction	false	default
-mgr	kstore_sync_transaction	false	default
 mgr	librados_thread_count	2	default
 mgr	lockdep	false	default
 mgr	lockdep_force_backtrace	false	default
@@ -5123,7 +5034,7 @@ mgr	mgr_data	/var/lib/ceph/mgr/$cluster-$id	default
 mgr	mgr_debug_aggressive_pg_num_changes	false	default
 mgr	mgr_disabled_modules		default
 mgr	mgr_enable_op_tracker	true	default
-mgr	mgr_initial_modules	iostat,nfs,smb	default
+mgr	mgr_initial_modules	iostat,nfs,smb,nvmeof	default
 mgr	mgr_max_pg_creating	1024	default
 mgr	mgr_max_pg_num_change	128	default
 mgr	mgr_mds_bytes	134217728	default
@@ -5146,7 +5057,6 @@ mgr	mgr_standby_modules	true	default
 mgr	mgr_stats_period	5	default
 mgr	mgr_stats_threshold	5	default
 mgr	mgr_tick_period	2	default
-mgr	mgr_ttl_cache_expire_seconds	0	default
 mgr	mon_accept_timeout_factor	2.000000	default
 mgr	mon_allow_pool_delete	false	default
 mgr	mon_allow_pool_size_one	false	default
@@ -5199,7 +5109,6 @@ mgr	mon_debug_dump_transactions	false	default
 mgr	mon_debug_extra_checks	false	default
 mgr	mon_debug_no_initial_persistent_features	false	default
 mgr	mon_debug_no_require_bluestore_for_ec_overwrites	false	default
-mgr	mon_debug_no_require_squid	false	default
 mgr	mon_debug_no_require_tentacle	false	default
 mgr	mon_debug_unsafe_allow_tier_with_nonempty_snaps	false	default
 mgr	mon_delta_reset_interval	10.000000	default
@@ -5257,7 +5166,7 @@ mgr	mon_mgr_inactive_grace	60	default
 mgr	mon_mgr_mkfs_grace	120	default
 mgr	mon_mgr_proxy_client_bytes_ratio	0.300000	default
 mgr	mon_min_osdmap_epochs	500	default
-mgr	mon_nvmeofgw_beacon_grace	10	default
+mgr	mon_nvmeofgw_beacon_grace	7	default
 mgr	mon_nvmeofgw_beacons_till_ack	15	default
 mgr	mon_nvmeofgw_delete_grace	900	default
 mgr	mon_nvmeofgw_set_group_id_retry	1000	default
@@ -5340,7 +5249,7 @@ mgr	mon_sync_max_payload_size	1048576	default
 mgr	mon_sync_provider_kill_at	0	default
 mgr	mon_sync_requester_kill_at	0	default
 mgr	mon_sync_timeout	60.000000	default
-mgr	mon_target_pg_per_osd	100	default
+mgr	mon_target_pg_per_osd	200	default
 mgr	mon_tick_interval	5	default
 mgr	mon_timecheck_interval	300.000000	default
 mgr	mon_timecheck_skew_interval	30.000000	default
@@ -5468,7 +5377,7 @@ mgr	ms_type	async+posix	default
 mgr	no_config_file	false	override
 mgr	nvmeof_mon_client_connect_panic	30	default
 mgr	nvmeof_mon_client_disconnect_panic	100	default
-mgr	nvmeof_mon_client_tick_period	2	default
+mgr	nvmeof_mon_client_tick_period	1	default
 mgr	objecter_completion_locks_per_session	32	default
 mgr	objecter_debug_inject_relock_delay	false	default
 mgr	objecter_inflight_op_bytes	104857600	default
@@ -5479,7 +5388,6 @@ mgr	objecter_tick_interval	5.000000	default
 mgr	objecter_timeout	10.000000	default
 mgr	objectstore_blackhole	false	default
 mgr	objectstore_debug_throw_on_failed_txc	false	default
-mgr	openssl_engine_opts		default
 mgr	osd_agent_delay_time	5.000000	default
 mgr	osd_agent_hist_halflife	1000	default
 mgr	osd_agent_max_low_ops	2	default
@@ -5556,7 +5464,7 @@ mgr	osd_deep_scrub_keys	1024	default
 mgr	osd_deep_scrub_large_omap_object_key_threshold	200000	default
 mgr	osd_deep_scrub_large_omap_object_value_sum_threshold	1073741824	default
 mgr	osd_deep_scrub_randomize_ratio	0.150000	default
-mgr	osd_deep_scrub_stride	524288	default
+mgr	osd_deep_scrub_stride	4194304	default
 mgr	osd_deep_scrub_update_digest_min_age	7200	default
 mgr	osd_default_data_pool_replay_window	45	default
 mgr	osd_default_notify_timeout	30	default
@@ -5567,8 +5475,8 @@ mgr	osd_delete_sleep_ssd	1.000000	default
 mgr	osd_discard_disconnected_ops	true	default
 mgr	osd_ec_partial_reads	true	default
 mgr	osd_enable_op_tracker	true	default
-mgr	osd_erasure_code_plugins	jerasure lrc	default
-mgr	osd_extblkdev_plugins	vdo	default
+mgr	osd_erasure_code_plugins	jerasure lrc isa	default
+mgr	osd_extblkdev_plugins	vdo fcm	default
 mgr	osd_failsafe_full_ratio	0.970000	default
 mgr	osd_fast_fail_on_connection_refused	true	default
 mgr	osd_fast_info	true	default
@@ -5635,14 +5543,14 @@ mgr	osd_mclock_max_sequential_bandwidth_ssd	1258291200	default
 mgr	osd_mclock_override_recovery_settings	false	default
 mgr	osd_mclock_profile	balanced	default
 mgr	osd_mclock_scheduler_anticipation_timeout	0.000000	default
-mgr	osd_mclock_scheduler_background_best_effort_lim	0.000000	default
+mgr	osd_mclock_scheduler_background_best_effort_lim	0	default
 mgr	osd_mclock_scheduler_background_best_effort_res	0.000000	default
 mgr	osd_mclock_scheduler_background_best_effort_wgt	1	default
 mgr	osd_mclock_scheduler_background_recovery_lim	0.000000	default
-mgr	osd_mclock_scheduler_background_recovery_res	0.000000	default
+mgr	osd_mclock_scheduler_background_recovery_res	0	default
 mgr	osd_mclock_scheduler_background_recovery_wgt	1	default
 mgr	osd_mclock_scheduler_client_lim	0.000000	default
-mgr	osd_mclock_scheduler_client_res	0.000000	default
+mgr	osd_mclock_scheduler_client_res	0	default
 mgr	osd_mclock_scheduler_client_wgt	1	default
 mgr	osd_mclock_skip_benchmark	false	default
 mgr	osd_memory_base	805306368	default
@@ -5994,7 +5902,7 @@ mgr	rgw_content_length_compat	false	default
 mgr	rgw_copy_obj_progress	true	default
 mgr	rgw_copy_obj_progress_every_bytes	1048576	default
 mgr	rgw_cors_rules_max_num	100	default
-mgr	rgw_cross_domain_policy	<allow-access-from domain="*" secure="false" />	default
+mgr	rgw_cross_domain_policy	"<allow-access-from domain=""*"" secure=""false"" />"	default
 mgr	rgw_crypt_default_encryption_key		default
 mgr	rgw_crypt_kmip_addr		default
 mgr	rgw_crypt_kmip_ca_path		default
@@ -6048,10 +5956,9 @@ mgr	rgw_d4n_backend_address	127.0.0.1:6379	default
 mgr	rgw_d4n_cache_cleaning_interval	1000	default
 mgr	rgw_d4n_l1_datacache_address	127.0.0.1:6379	default
 mgr	rgw_d4n_l1_datacache_persistent_path	/tmp/rgw_d4n_datacache/	default
-mgr	rgw_d4n_l1_datacache_size	1073741824	default
 mgr	rgw_d4n_l1_evict_cache_on_start	true	default
 mgr	rgw_d4n_l1_fadvise	4	default
-mgr	rgw_d4n_l1_write_open_flags	1052672	default
+mgr	rgw_d4n_l1_write_open_flags	4096	default
 mgr	rgw_d4n_libaio_aio_num	64	default
 mgr	rgw_d4n_libaio_aio_threads	20	default
 mgr	rgw_data	/var/lib/ceph/radosgw/$cluster-$id	default
@@ -6060,7 +5967,6 @@ mgr	rgw_data_log_num_shards	128	default
 mgr	rgw_data_log_window	30	default
 mgr	rgw_data_notify_interval_msec	0	default
 mgr	rgw_data_sync_poll_interval	20	default
-mgr	rgw_data_sync_single_entry_inject_err_probability	0.000000	default
 mgr	rgw_data_sync_spawn_window	20	default
 mgr	rgw_debug_inject_latency_bi_unlink	0	default
 mgr	rgw_debug_inject_olh_cancel_modification_err	false	default
@@ -6090,7 +5996,7 @@ mgr	rgw_dns_s3website_name		default
 mgr	rgw_dynamic_resharding	true	default
 mgr	rgw_dynamic_resharding_may_reduce	true	default
 mgr	rgw_dynamic_resharding_reduction_wait	120	default
-mgr	rgw_enable_apis	s3, s3website, swift, swift_auth, admin, sts, iam, notifications	default
+mgr	rgw_enable_apis	s3, s3control, s3website, swift, swift_auth, admin, sts, iam, notifications	default
 mgr	rgw_enable_gc_threads	true	default
 mgr	rgw_enable_jwks_url_verification	false	default
 mgr	rgw_enable_lc_threads	true	default
@@ -6100,7 +6006,6 @@ mgr	rgw_enable_quota_threads	true	default
 mgr	rgw_enable_restore_threads	true	default
 mgr	rgw_enable_static_website	false	default
 mgr	rgw_enable_usage_log	false	default
-mgr	rgw_enable_usage_perf_counters	false	default
 mgr	rgw_enforce_swift_acls	true	default
 mgr	rgw_exit_timeout_secs	120	default
 mgr	rgw_expose_bucket	false	default
@@ -6139,8 +6044,6 @@ mgr	rgw_keystone_admin_password		default
 mgr	rgw_keystone_admin_password_path		default
 mgr	rgw_keystone_admin_project		default
 mgr	rgw_keystone_admin_tenant		default
-mgr	rgw_keystone_admin_token		default
-mgr	rgw_keystone_admin_token_path		default
 mgr	rgw_keystone_admin_user		default
 mgr	rgw_keystone_barbican_domain		default
 mgr	rgw_keystone_barbican_password		default
@@ -6160,7 +6063,7 @@ mgr	rgw_lc_lock_max_time	90	default
 mgr	rgw_lc_max_objs	32	default
 mgr	rgw_lc_max_rules	1000	default
 mgr	rgw_lc_max_worker	3	default
-mgr	rgw_lc_max_wp_worker	3	default
+mgr	rgw_lc_max_wp_worker	128	default
 mgr	rgw_lc_ordered_list_threshold	500	default
 mgr	rgw_lc_thread_delay	0	default
 mgr	rgw_ldap_binddn	uid=admin,cn=users,dc=example,dc=com	default
@@ -6215,7 +6118,7 @@ mgr	rgw_nfs_max_gc	300	default
 mgr	rgw_nfs_namespace_expire_secs	300	default
 mgr	rgw_nfs_run_gc_threads	false	default
 mgr	rgw_nfs_run_lc_threads	false	default
-mgr	rgw_nfs_run_quota_threads	false	default
+mgr	rgw_nfs_run_quota_threads	TRUE	default
 mgr	rgw_nfs_run_restore_threads	false	default
 mgr	rgw_nfs_run_sync_thread	false	default
 mgr	rgw_nfs_s3_fast_attrs	false	default
@@ -6301,11 +6204,9 @@ mgr	rgw_scheduler_type	throttler	default
 mgr	rgw_script_uri		default
 mgr	rgw_service_provider_name		default
 mgr	rgw_shard_warning_threshold	90.000000	default
-mgr	rgw_sts_backward_compatibility_7_1	false	default
 mgr	rgw_sts_client_id		default
 mgr	rgw_sts_client_secret		default
 mgr	rgw_sts_entry	sts	default
-mgr	rgw_sts_key	sts	default
 mgr	rgw_sts_max_session_duration	43200	default
 mgr	rgw_sts_min_session_duration	900	default
 mgr	rgw_sts_token_introspection_url		default
@@ -6332,7 +6233,7 @@ mgr	rgw_sync_obj_etag_verify	false	default
 mgr	rgw_sync_trace_history_size	4096	default
 mgr	rgw_sync_trace_per_node_log_size	32	default
 mgr	rgw_sync_trace_servicemap_update_interval	10	default
-mgr	rgw_thread_pool_size	512	default
+mgr	rgw_thread_pool_size	128	default
 mgr	rgw_topic_persistency_max_retries	0	default
 mgr	rgw_topic_persistency_sleep_duration	0	default
 mgr	rgw_topic_persistency_time_to_live	0	default
@@ -6346,13 +6247,10 @@ mgr	rgw_torrent_origin		default
 mgr	rgw_torrent_sha_unit	524288	default
 mgr	rgw_torrent_tracker		default
 mgr	rgw_trust_forwarded_https	false	default
-mgr	rgw_usage_cache_max_size	1073741824	default
-mgr	rgw_usage_cache_path	/var/lib/ceph/radosgw/usage_cache.mdb	default
 mgr	rgw_usage_log_flush_threshold	1024	default
 mgr	rgw_usage_log_tick_interval	30	default
 mgr	rgw_usage_max_shards	32	default
 mgr	rgw_usage_max_user_shards	1	default
-mgr	rgw_usage_stats_refresh_interval	1200	default
 mgr	rgw_use_opa_authz	false	default
 mgr	rgw_user_counters_cache	false	default
 mgr	rgw_user_counters_cache_size	10000	default
@@ -6400,11 +6298,9 @@ mgr	rotating_keys_bootstrap_timeout	30	default
 mgr	rotating_keys_renewal_timeout	10	default
 mgr	run_dir	/var/run/ceph	default
 mgr	seastore_block_create	true	default
-mgr	seastore_cache_lru_size	2147483648	default
 mgr	seastore_cbjournal_size	5368709120	default
 mgr	seastore_data_delta_based_overwrite	0	default
 mgr	seastore_default_max_object_size	16777216	default
-mgr	seastore_default_object_metadata_reservation	16777216	default
 mgr	seastore_device_size	53687091200	default
 mgr	seastore_disable_end_to_end_data_protection	true	default
 mgr	seastore_full_integrity_check	false	default
@@ -6418,7 +6314,6 @@ mgr	seastore_max_data_allocation_size	0	default
 mgr	seastore_multiple_tiers_default_evict_ratio	0.600000	default
 mgr	seastore_multiple_tiers_fast_evict_ratio	0.700000	default
 mgr	seastore_multiple_tiers_stop_evict_ratio	0.500000	default
-mgr	seastore_obj_data_write_amplification	1.250000	default
 mgr	seastore_segment_size	67108864	default
 mgr	set_keepcaps	false	default
 mgr	setgroup	ceph	cmdline
@@ -6444,7 +6339,6 @@ mds	auth_expose_insecure_global_id_reclaim	true	default
 mds	auth_mon_ticket_ttl	259200.000000	default
 mds	auth_service_required	cephx	default
 mds	auth_service_ticket_ttl	3600.000000	default
-mds	auth_supported		default
 mds	bdev_aio	true	default
 mds	bdev_aio_max_queue_depth	1024	default
 mds	bdev_aio_poll_ms	250	default
@@ -6478,13 +6372,11 @@ mds	bluefs_allocator	hybrid	default
 mds	bluefs_buffered_io	true	default
 mds	bluefs_check_for_zeros	false	default
 mds	bluefs_check_volume_selector_often	false	default
-mds	bluefs_check_volume_selector_on_umount	false	default
 mds	bluefs_compact_log_sync	false	default
 mds	bluefs_failed_shared_alloc_cooldown	600.000000	default
 mds	bluefs_log_compact_min_ratio	5.000000	default
 mds	bluefs_log_compact_min_size	16777216	default
 mds	bluefs_log_replay_check_allocations	true	default
-mds	bluefs_log_replay_remove_zombie_files	false	default
 mds	bluefs_max_log_runway	4194304	default
 mds	bluefs_max_prefetch	1048576	default
 mds	bluefs_min_flush_size	524288	default
@@ -6548,7 +6440,7 @@ mds	bluestore_compression_max_blob_size	0	default
 mds	bluestore_compression_max_blob_size_hdd	65536	default
 mds	bluestore_compression_max_blob_size_ssd	65536	default
 mds	bluestore_compression_min_blob_size	0	default
-mds	bluestore_compression_min_blob_size_hdd	8192	default
+mds	bluestore_compression_min_blob_size_hdd	65536	default
 mds	bluestore_compression_min_blob_size_ssd	65536	default
 mds	bluestore_compression_mode	none	default
 mds	bluestore_compression_required_ratio	0.875000	default
@@ -6745,17 +6637,12 @@ mds	compressor_zlib_winsize	-15	default
 mds	compressor_zstd_level	1	default
 mds	container_image	cp.stg.icr.io/cp/ibm-ceph/ceph-9-rhel9@sha256:71b394d703578d27518b54bee401b1347abfab265e310ff8c3523b71f4f4166d	mon
 mds	crash_dir	/var/lib/ceph/crash	default
-mds	crimson_alien_op_num_threads	6	default
-mds	crimson_alien_thread_cpu_cores		default
 mds	crimson_osd_obc_lru_size	512	default
-mds	crimson_osd_objectstore	bluestore	default
 mds	crimson_osd_scheduler_concurrency	0	default
 mds	crimson_osd_stat_interval	0	default
 mds	crimson_reactor_idle_poll_time_us	200	default
 mds	crimson_reactor_io_latency_goal_ms	0.000000	default
 mds	crimson_reactor_task_quota_ms	0.500000	default
-mds	crimson_seastar_cpu_cores		default
-mds	crimson_seastar_num_threads	0	default
 mds	crush_location		default
 mds	crush_location_hook		default
 mds	crush_location_hook_timeout	10	default
@@ -7034,17 +6921,6 @@ mds	journaler_write_head_interval	15	default
 mds	key		default
 mds	keyfile		default
 mds	keyring	$mds_data/keyring	default
-mds	kstore_backend	rocksdb	default
-mds	kstore_default_stripe_size	65536	default
-mds	kstore_fsck_on_mount	false	default
-mds	kstore_fsck_on_mount_deep	true	default
-mds	kstore_max_bytes	67108864	default
-mds	kstore_max_ops	512	default
-mds	kstore_nid_prealloc	1024	default
-mds	kstore_onode_map_size	1024	default
-mds	kstore_rocksdb_options	compression=kNoCompression	default
-mds	kstore_sync_submit_transaction	false	default
-mds	kstore_sync_transaction	false	default
 mds	librados_thread_count	2	default
 mds	lockdep	false	default
 mds	lockdep_force_backtrace	false	default
@@ -7268,7 +7144,7 @@ mds	mgr_data	/var/lib/ceph/mgr/$cluster-$id	default
 mds	mgr_debug_aggressive_pg_num_changes	false	default
 mds	mgr_disabled_modules		default
 mds	mgr_enable_op_tracker	true	default
-mds	mgr_initial_modules	iostat,nfs,smb	default
+mds	mgr_initial_modules	iostat,nfs,smb,nvmeof	default
 mds	mgr_max_pg_creating	1024	default
 mds	mgr_max_pg_num_change	128	default
 mds	mgr_mds_bytes	134217728	default
@@ -7291,7 +7167,6 @@ mds	mgr_standby_modules	true	default
 mds	mgr_stats_period	5	default
 mds	mgr_stats_threshold	5	default
 mds	mgr_tick_period	2	default
-mds	mgr_ttl_cache_expire_seconds	0	default
 mds	mon_accept_timeout_factor	2.000000	default
 mds	mon_allow_pool_delete	false	default
 mds	mon_allow_pool_size_one	false	default
@@ -7344,7 +7219,6 @@ mds	mon_debug_dump_transactions	false	default
 mds	mon_debug_extra_checks	false	default
 mds	mon_debug_no_initial_persistent_features	false	default
 mds	mon_debug_no_require_bluestore_for_ec_overwrites	false	default
-mds	mon_debug_no_require_squid	false	default
 mds	mon_debug_no_require_tentacle	false	default
 mds	mon_debug_unsafe_allow_tier_with_nonempty_snaps	false	default
 mds	mon_delta_reset_interval	10.000000	default
@@ -7402,7 +7276,7 @@ mds	mon_mgr_inactive_grace	60	default
 mds	mon_mgr_mkfs_grace	120	default
 mds	mon_mgr_proxy_client_bytes_ratio	0.300000	default
 mds	mon_min_osdmap_epochs	500	default
-mds	mon_nvmeofgw_beacon_grace	10	default
+mds	mon_nvmeofgw_beacon_grace	7	default
 mds	mon_nvmeofgw_beacons_till_ack	15	default
 mds	mon_nvmeofgw_delete_grace	900	default
 mds	mon_nvmeofgw_set_group_id_retry	1000	default
@@ -7485,7 +7359,7 @@ mds	mon_sync_max_payload_size	1048576	default
 mds	mon_sync_provider_kill_at	0	default
 mds	mon_sync_requester_kill_at	0	default
 mds	mon_sync_timeout	60.000000	default
-mds	mon_target_pg_per_osd	100	default
+mds	mon_target_pg_per_osd	200	default
 mds	mon_tick_interval	5	default
 mds	mon_timecheck_interval	300.000000	default
 mds	mon_timecheck_skew_interval	30.000000	default
@@ -7613,7 +7487,7 @@ mds	ms_type	async+posix	default
 mds	no_config_file	false	override
 mds	nvmeof_mon_client_connect_panic	30	default
 mds	nvmeof_mon_client_disconnect_panic	100	default
-mds	nvmeof_mon_client_tick_period	2	default
+mds	nvmeof_mon_client_tick_period	1	default
 mds	objecter_completion_locks_per_session	32	default
 mds	objecter_debug_inject_relock_delay	false	default
 mds	objecter_inflight_op_bytes	104857600	default
@@ -7624,7 +7498,6 @@ mds	objecter_tick_interval	5.000000	default
 mds	objecter_timeout	10.000000	default
 mds	objectstore_blackhole	false	default
 mds	objectstore_debug_throw_on_failed_txc	false	default
-mds	openssl_engine_opts		default
 mds	osd_agent_delay_time	5.000000	default
 mds	osd_agent_hist_halflife	1000	default
 mds	osd_agent_max_low_ops	2	default
@@ -7701,7 +7574,7 @@ mds	osd_deep_scrub_keys	1024	default
 mds	osd_deep_scrub_large_omap_object_key_threshold	200000	default
 mds	osd_deep_scrub_large_omap_object_value_sum_threshold	1073741824	default
 mds	osd_deep_scrub_randomize_ratio	0.150000	default
-mds	osd_deep_scrub_stride	524288	default
+mds	osd_deep_scrub_stride	4194304	default
 mds	osd_deep_scrub_update_digest_min_age	7200	default
 mds	osd_default_data_pool_replay_window	45	default
 mds	osd_default_notify_timeout	30	default
@@ -7712,8 +7585,8 @@ mds	osd_delete_sleep_ssd	1.000000	default
 mds	osd_discard_disconnected_ops	true	default
 mds	osd_ec_partial_reads	true	default
 mds	osd_enable_op_tracker	true	default
-mds	osd_erasure_code_plugins	jerasure lrc	default
-mds	osd_extblkdev_plugins	vdo	default
+mds	osd_erasure_code_plugins	jerasure lrc isa	default
+mds	osd_extblkdev_plugins	vdo fcm	default
 mds	osd_failsafe_full_ratio	0.970000	default
 mds	osd_fast_fail_on_connection_refused	true	default
 mds	osd_fast_info	true	default
@@ -7780,14 +7653,14 @@ mds	osd_mclock_max_sequential_bandwidth_ssd	1258291200	default
 mds	osd_mclock_override_recovery_settings	false	default
 mds	osd_mclock_profile	balanced	default
 mds	osd_mclock_scheduler_anticipation_timeout	0.000000	default
-mds	osd_mclock_scheduler_background_best_effort_lim	0.000000	default
+mds	osd_mclock_scheduler_background_best_effort_lim	0	default
 mds	osd_mclock_scheduler_background_best_effort_res	0.000000	default
 mds	osd_mclock_scheduler_background_best_effort_wgt	1	default
 mds	osd_mclock_scheduler_background_recovery_lim	0.000000	default
-mds	osd_mclock_scheduler_background_recovery_res	0.000000	default
+mds	osd_mclock_scheduler_background_recovery_res	0	default
 mds	osd_mclock_scheduler_background_recovery_wgt	1	default
 mds	osd_mclock_scheduler_client_lim	0.000000	default
-mds	osd_mclock_scheduler_client_res	0.000000	default
+mds	osd_mclock_scheduler_client_res	0	default
 mds	osd_mclock_scheduler_client_wgt	1	default
 mds	osd_mclock_skip_benchmark	false	default
 mds	osd_memory_base	805306368	default
@@ -8139,7 +8012,7 @@ mds	rgw_content_length_compat	false	default
 mds	rgw_copy_obj_progress	true	default
 mds	rgw_copy_obj_progress_every_bytes	1048576	default
 mds	rgw_cors_rules_max_num	100	default
-mds	rgw_cross_domain_policy	<allow-access-from domain="*" secure="false" />	default
+mds	rgw_cross_domain_policy	"<allow-access-from domain=""*"" secure=""false"" />"	default
 mds	rgw_crypt_default_encryption_key		default
 mds	rgw_crypt_kmip_addr		default
 mds	rgw_crypt_kmip_ca_path		default
@@ -8193,10 +8066,9 @@ mds	rgw_d4n_backend_address	127.0.0.1:6379	default
 mds	rgw_d4n_cache_cleaning_interval	1000	default
 mds	rgw_d4n_l1_datacache_address	127.0.0.1:6379	default
 mds	rgw_d4n_l1_datacache_persistent_path	/tmp/rgw_d4n_datacache/	default
-mds	rgw_d4n_l1_datacache_size	1073741824	default
 mds	rgw_d4n_l1_evict_cache_on_start	true	default
 mds	rgw_d4n_l1_fadvise	4	default
-mds	rgw_d4n_l1_write_open_flags	1052672	default
+mds	rgw_d4n_l1_write_open_flags	4096	default
 mds	rgw_d4n_libaio_aio_num	64	default
 mds	rgw_d4n_libaio_aio_threads	20	default
 mds	rgw_data	/var/lib/ceph/radosgw/$cluster-$id	default
@@ -8205,7 +8077,6 @@ mds	rgw_data_log_num_shards	128	default
 mds	rgw_data_log_window	30	default
 mds	rgw_data_notify_interval_msec	0	default
 mds	rgw_data_sync_poll_interval	20	default
-mds	rgw_data_sync_single_entry_inject_err_probability	0.000000	default
 mds	rgw_data_sync_spawn_window	20	default
 mds	rgw_debug_inject_latency_bi_unlink	0	default
 mds	rgw_debug_inject_olh_cancel_modification_err	false	default
@@ -8235,7 +8106,7 @@ mds	rgw_dns_s3website_name		default
 mds	rgw_dynamic_resharding	true	default
 mds	rgw_dynamic_resharding_may_reduce	true	default
 mds	rgw_dynamic_resharding_reduction_wait	120	default
-mds	rgw_enable_apis	s3, s3website, swift, swift_auth, admin, sts, iam, notifications	default
+mds	rgw_enable_apis	s3, s3control, s3website, swift, swift_auth, admin, sts, iam, notifications	default
 mds	rgw_enable_gc_threads	true	default
 mds	rgw_enable_jwks_url_verification	false	default
 mds	rgw_enable_lc_threads	true	default
@@ -8245,7 +8116,6 @@ mds	rgw_enable_quota_threads	true	default
 mds	rgw_enable_restore_threads	true	default
 mds	rgw_enable_static_website	false	default
 mds	rgw_enable_usage_log	false	default
-mds	rgw_enable_usage_perf_counters	false	default
 mds	rgw_enforce_swift_acls	true	default
 mds	rgw_exit_timeout_secs	120	default
 mds	rgw_expose_bucket	false	default
@@ -8284,8 +8154,6 @@ mds	rgw_keystone_admin_password		default
 mds	rgw_keystone_admin_password_path		default
 mds	rgw_keystone_admin_project		default
 mds	rgw_keystone_admin_tenant		default
-mds	rgw_keystone_admin_token		default
-mds	rgw_keystone_admin_token_path		default
 mds	rgw_keystone_admin_user		default
 mds	rgw_keystone_barbican_domain		default
 mds	rgw_keystone_barbican_password		default
@@ -8305,7 +8173,7 @@ mds	rgw_lc_lock_max_time	90	default
 mds	rgw_lc_max_objs	32	default
 mds	rgw_lc_max_rules	1000	default
 mds	rgw_lc_max_worker	3	default
-mds	rgw_lc_max_wp_worker	3	default
+mds	rgw_lc_max_wp_worker	128	default
 mds	rgw_lc_ordered_list_threshold	500	default
 mds	rgw_lc_thread_delay	0	default
 mds	rgw_ldap_binddn	uid=admin,cn=users,dc=example,dc=com	default
@@ -8360,7 +8228,7 @@ mds	rgw_nfs_max_gc	300	default
 mds	rgw_nfs_namespace_expire_secs	300	default
 mds	rgw_nfs_run_gc_threads	false	default
 mds	rgw_nfs_run_lc_threads	false	default
-mds	rgw_nfs_run_quota_threads	false	default
+mds	rgw_nfs_run_quota_threads	TRUE	default
 mds	rgw_nfs_run_restore_threads	false	default
 mds	rgw_nfs_run_sync_thread	false	default
 mds	rgw_nfs_s3_fast_attrs	false	default
@@ -8446,11 +8314,9 @@ mds	rgw_scheduler_type	throttler	default
 mds	rgw_script_uri		default
 mds	rgw_service_provider_name		default
 mds	rgw_shard_warning_threshold	90.000000	default
-mds	rgw_sts_backward_compatibility_7_1	false	default
 mds	rgw_sts_client_id		default
 mds	rgw_sts_client_secret		default
 mds	rgw_sts_entry	sts	default
-mds	rgw_sts_key	sts	default
 mds	rgw_sts_max_session_duration	43200	default
 mds	rgw_sts_min_session_duration	900	default
 mds	rgw_sts_token_introspection_url		default
@@ -8477,7 +8343,7 @@ mds	rgw_sync_obj_etag_verify	false	default
 mds	rgw_sync_trace_history_size	4096	default
 mds	rgw_sync_trace_per_node_log_size	32	default
 mds	rgw_sync_trace_servicemap_update_interval	10	default
-mds	rgw_thread_pool_size	512	default
+mds	rgw_thread_pool_size	128	default
 mds	rgw_topic_persistency_max_retries	0	default
 mds	rgw_topic_persistency_sleep_duration	0	default
 mds	rgw_topic_persistency_time_to_live	0	default
@@ -8491,13 +8357,10 @@ mds	rgw_torrent_origin		default
 mds	rgw_torrent_sha_unit	524288	default
 mds	rgw_torrent_tracker		default
 mds	rgw_trust_forwarded_https	false	default
-mds	rgw_usage_cache_max_size	1073741824	default
-mds	rgw_usage_cache_path	/var/lib/ceph/radosgw/usage_cache.mdb	default
 mds	rgw_usage_log_flush_threshold	1024	default
 mds	rgw_usage_log_tick_interval	30	default
 mds	rgw_usage_max_shards	32	default
 mds	rgw_usage_max_user_shards	1	default
-mds	rgw_usage_stats_refresh_interval	1200	default
 mds	rgw_use_opa_authz	false	default
 mds	rgw_user_counters_cache	false	default
 mds	rgw_user_counters_cache_size	10000	default
@@ -8545,11 +8408,9 @@ mds	rotating_keys_bootstrap_timeout	30	default
 mds	rotating_keys_renewal_timeout	10	default
 mds	run_dir	/var/run/ceph	default
 mds	seastore_block_create	true	default
-mds	seastore_cache_lru_size	2147483648	default
 mds	seastore_cbjournal_size	5368709120	default
 mds	seastore_data_delta_based_overwrite	0	default
 mds	seastore_default_max_object_size	16777216	default
-mds	seastore_default_object_metadata_reservation	16777216	default
 mds	seastore_device_size	53687091200	default
 mds	seastore_disable_end_to_end_data_protection	true	default
 mds	seastore_full_integrity_check	false	default
@@ -8563,7 +8424,6 @@ mds	seastore_max_data_allocation_size	0	default
 mds	seastore_multiple_tiers_default_evict_ratio	0.600000	default
 mds	seastore_multiple_tiers_fast_evict_ratio	0.700000	default
 mds	seastore_multiple_tiers_stop_evict_ratio	0.500000	default
-mds	seastore_obj_data_write_amplification	1.250000	default
 mds	seastore_segment_size	67108864	default
 mds	set_keepcaps	false	default
 mds	setgroup	ceph	cmdline

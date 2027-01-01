@@ -1,11 +1,11 @@
 #################################################################################
-# Checking various parameters in RHCS7
+# Checking various parameters in RHCS10
 #--------------------------------------------------------------------------------
-# Cluster Configuration: conf/tentacle/rados/7-node-cluster.yaml
+# Cluster Configuration: conf/umbrella/rados/7-node-cluster.yaml
 #--------------------------------------------------------------------------------
 # Test Steps:
 #--------------------------------------------------------------------------------
-# - Deploy RHCS 8 cluster in RHEL 9
+# - Deploy RHCS 10 cluster in RHEL 10
 # - Check the MSGRV2 parameters
 # - Check the MSGRV2 paramters and Mclock parameters
 #--------------------------------------------------------------------------------
@@ -193,13 +193,13 @@ tests:
         test_mgr_ops_tracker: true
 
   - test:
-      name: Ceph MSGRV2 paramter check in 9.x
-      desc: MSGRV2 parameter check in 9.x
+      name: Ceph MSGRV2 paramter check in 10.x
+      desc: MSGRV2 parameter check in 10.x
       polarion-id: CEPH-83574890
       module: test_config_parameter_chk.py
       config:
         scenario: msgrv2_6x
-        ini-file: conf/tentacle/rados/test-confs/rados_config_parameters.ini
+        ini-file: conf/umbrella/rados/test-confs/rados_config_parameters.ini
 
   - test:
       name: Mclock sleep parameter check
@@ -208,7 +208,7 @@ tests:
       module: test_config_parameter_chk.py
       config:
         scenario: mclock_sleep
-        ini-file: conf/tentacle/rados/test-confs/rados_config_parameters.ini
+        ini-file: conf/umbrella/rados/test-confs/rados_config_parameters.ini
 
   - test:
       name: Mclock default,reservation,limit and weight parameter check
@@ -217,7 +217,7 @@ tests:
       module: test_config_parameter_chk.py
       config:
         scenario: mclock_chg_chk
-        ini-file: conf/tentacle/rados/test-confs/rados_config_parameters.ini
+        ini-file: conf/umbrella/rados/test-confs/rados_config_parameters.ini
 
   - test:
       name: Check RocksDB compression default value
