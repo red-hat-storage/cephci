@@ -974,3 +974,31 @@ class CephFSCommonUtils(FsUtils):
                 )
 
         return 0
+
+    def enable_mgr_module(self, client, module, conf_enabled=None):
+        """
+        Enable a mgr module by name (reusable for nfs, mirroring, cli_api, crash, …).
+
+        Args:
+            client: client object
+            module: mgr module name, e.g. "cli_api"
+            conf_enabled: optional mgr config key to set true
+                (e.g. "mgr/cli_api/enabled")
+        """
+        client.exec_command(
+            sudo=True, cmd=f"ceph mgr module enable {module}", check_ec=False
+        )
+        if conf_enabled:
+            client.exec_command(
+                sudo=True,
+                cmd=f"ceph config set mgr {conf_enabled} true",
+                check_ec=False,
+            )
+        time.sleep(2)
+
+    def disable_mgr_module(self, client, module):
+        """Disable a mgr module by name."""
+        client.exec_command(
+            sudo=True, cmd=f"ceph mgr module disable {module}", check_ec=False
+        )
+        time.sleep(2)
