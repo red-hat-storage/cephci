@@ -1764,16 +1764,35 @@ def _sum_prometheus_instant_vector(payload):
     return total, len(series)
 
 
-def get_prometheus_counter_value(scrape_node, api_base_url, metric_name):
+def get_prometheus_counter_value(
+    scrape_node, api_base_url, metric_name, timeout_seconds=120, poll_interval=5
+):
+    """Query a Prometheus counter, retrying until the metric has series.
+
+    An nfs redeploy restarts the ganesha exporter endpoint; Prometheus needs a
+    fresh scrape cycle before the counter carries series again, so the first
+    instant query right after a redeploy can legitimately return an empty
+    result. Poll until the series appears or the bounded window closes.
+    """
+    deadline = time.time() + int(timeout_seconds)
     last_error = None
-    for variant in _metric_name_variants(metric_name):
-        try:
-            payload = prometheus_query_instant(scrape_node, api_base_url, variant)
-            total, series_count = _sum_prometheus_instant_vector(payload)
-            if series_count > 0:
-                return total, variant
-        except OperationFailedError as err:
-            last_error = err
+    while time.time() < deadline:
+        for variant in _metric_name_variants(metric_name):
+            try:
+                payload = prometheus_query_instant(scrape_node, api_base_url, variant)
+                total, series_count = _sum_prometheus_instant_vector(payload)
+                if series_count > 0:
+                    return total, variant
+            except OperationFailedError as err:
+                last_error = err
+        log.warning(
+            "Prometheus query returned no series yet for %s; retrying in %ss "
+            "(remaining %.0fs) — exporter may still be settling after redeploy",
+            metric_name,
+            poll_interval,
+            deadline - time.time(),
+        )
+        time.sleep(int(poll_interval))
     raise last_error or OperationFailedError(
         "Prometheus query returned no series for %s" % metric_name
     )
