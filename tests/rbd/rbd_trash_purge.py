@@ -51,7 +51,7 @@ def rbd_trash_purge(rbd, pool_type, **kw):
                 log.error(f"Image creation failed for {image_name}")
                 return 1
             run_fio(
-                image_name=image_name, pool_name=pool, client_node=client, runtime=10
+                image_name=image_name, pool_name=pool, client_node=client, run_time=10
             )
 
         log.info(
