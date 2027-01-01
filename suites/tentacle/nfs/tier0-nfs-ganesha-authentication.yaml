@@ -211,6 +211,14 @@ tests:
         nfs_version: 3
         operation: ldap_verify_mapping
         cleanup_ldap: false
+        # The bootstrap row deploys the shared LDAP NFS cluster with
+        # nfs_version 4.2, so cephadm builds a v4-only ganesha (no rpcbind).
+        # A vers=3 remount against it dies at 'can't contact portmapper'
+        # (exec #3857/#3888). Give this row its own v3 cluster — the same
+        # per-row cluster pattern every kerberos row below uses.
+        nfs_cluster_name: cephfs-nfs-ldap-v3
+        ldap_export_path: /export_ldap_v3
+        ldap_client_mount: /mnt/ldap_v3
 
   - test:
       name: MIT Kerberos KDC bootstrap and ticket validation
