@@ -4,7 +4,7 @@
 # the test suite is to evaluate the STS functionality of RGW.
 
 # Requires a 5 node cluster layout having only one node with RGW role.
-# global-conf: conf/tentacle/rgw/tier-0_rgw.yaml
+# global-conf: conf/umbrella/rgw/tier-0_rgw_ec2+2.yaml
 
 tests:
   - test:
@@ -52,6 +52,21 @@ tests:
               args:
                 all-available-devices: true
           - config:
+              args:
+                - "ceph osd erasure-code-profile set rgwec22_4 k=2 m=2"
+                - "crush-failure-domain=host crush-device-class=hdd"
+              command: shell
+          - config:
+              args:
+                - "ceph osd pool create default.rgw.buckets.data 32 32"
+                - "erasure rgwec22_4"
+              command: shell
+          - config:
+              args:
+                - "ceph osd pool application enable"
+                - "default.rgw.buckets.data rgw"
+              command: shell
+          - config:
               command: apply_spec
               service: orch
               specs:
@@ -61,7 +76,6 @@ tests:
                     nodes:
                       - node3
                       - node4
-                      - node5
                   spec:
                     ssl: true
                     generate_cert: true
@@ -109,7 +123,7 @@ tests:
       config:
         command: add
         id: client.1
-        node: node6
+        node: node4
         install_packages:
           - ceph-common
         copy_admin_keyring: true
