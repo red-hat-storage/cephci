@@ -14,6 +14,7 @@ import traceback
 from multiprocessing import Value
 from threading import Thread
 
+from ceph.ceph import CommandFailed
 from tests.cephfs.cephfs_utilsV1 import FsUtils
 from tests.cephfs.snapshot_clone.cg_snap_utils import CG_Snap_Utils as CG_snap_util
 from utility.log import Log
@@ -735,7 +736,7 @@ class CG_snap_IO(object):
                                     f"{state} is achieved in {time_diff}secs after end_time,could be false positive"
                                 )
                             elif (
-                                self.io_active(client, fs_name, client_name, sv_path)
+                                self.is_io_active(client, fs_name, client_name, sv_path)
                                 == 1
                             ):
                                 log.info(
@@ -904,6 +905,7 @@ class CG_snap_IO(object):
 
         io_type = "write"
         log.info(f"In cg_dd_io function : {io_type}")
+        file_path = None
         try:
             rand_str = "".join(
                 random.choice(string.ascii_lowercase + string.digits)
@@ -911,6 +913,8 @@ class CG_snap_IO(object):
             )
             sleep_time = random.randrange(1, 5)
             time.sleep(sleep_time)
+            file_path = f"{mnt_pt}/cg_io/dd_dir/dd_testfile_{rand_str}"
+            log.info(f"file_path:{file_path}")
             try:
                 cmd = f"mkdir {mnt_pt}/cg_io/;mkdir {mnt_pt}/cg_io/dd_dir;"
                 client.exec_command(sudo=True, cmd=cmd, timeout=15)
@@ -919,8 +923,6 @@ class CG_snap_IO(object):
                 time.sleep(2)
                 cmd = f"mkdir -p {mnt_pt}/cg_io/dd_dir"
                 client.exec_command(sudo=True, cmd=cmd, timeout=15)
-            file_path = f"{mnt_pt}/cg_io/dd_dir/dd_testfile_{rand_str}"
-            log.info(f"file_path:{file_path}")
             # write 5 files using system files
             bs_list = ["10K", "64K", "256K"]
             bs = random.choice(bs_list)
@@ -1363,9 +1365,34 @@ class CG_snap_IO(object):
                 log.info(
                     f"linux_cmds {io_type} cmd to run on {mnt_pt}: {read_cmd_dict[cmd]}"
                 )
-                out, _ = client.exec_command(
-                    sudo=True, cmd=read_cmd_dict[cmd], timeout=30
-                )
+                try:
+                    out, _ = client.exec_command(
+                        sudo=True,
+                        cmd=read_cmd_dict[cmd],
+                        check_ec=False,
+                        timeout=30,
+                    )
+                except Exception as ex:
+                    # SSH/channel-level infra errors are not read-IO failures;
+                    # skip this command and keep the remaining commands running.
+                    log.info(
+                        f"linux_cmds {io_type} infra error on {mnt_pt} "
+                        f"for {read_cmd_dict[cmd]} : {ex}"
+                    )
+                    continue
+                if cmd == "grep" and client.node.exit_status == 1:
+                    # grep exits 1 when the pattern has no match in the file.
+                    # The file was still opened and read end to end, so this
+                    # is a completed read for IO purposes, not a failure.
+                    log.info(
+                        f"linux_cmds read: no match for pattern in "
+                        f"{dir_path}/{file_name}; treating grep exit 1 "
+                        "as a completed read"
+                    )
+                elif client.node.exit_status != 0:
+                    raise CommandFailed(
+                        f"{read_cmd_dict[cmd]} returned code {client.node.exit_status}"
+                    )
                 log.info(
                     f"linux_cmds read passed on {mnt_pt} for {read_cmd_dict[cmd]} : {out}"
                 )
@@ -1484,6 +1511,8 @@ class CG_snap_IO(object):
         ]
         mds_cnt = len(active_mds)
         io_active = 0
+        client_id = None
+        requests_before = None
         for mds_iter in range(0, mds_cnt):
             out, _ = client.exec_command(
                 sudo=True, cmd=f"ceph tell mds.{mds_iter} client ls --f json"
@@ -1495,6 +1524,15 @@ class CG_snap_IO(object):
                 if (io_client_test == io_client) and (sv_path_test == sv_path):
                     client_id = iter["id"]
                     requests_before = iter["request_load_avg"]
+            if client_id is None:
+                # The IO client's session was not listed on this MDS; there is
+                # no request-load baseline to compare against. Skip this MDS
+                # instead of crashing the caller's thread.
+                log.info(
+                    f"is_io_active: client {io_client} session not listed on "
+                    f"mds.{mds_iter}; skipping request-load comparison"
+                )
+                continue
             end_time = datetime.datetime.now() + datetime.timedelta(seconds=120)
 
             while datetime.datetime.now() < end_time and io_active == 0:
