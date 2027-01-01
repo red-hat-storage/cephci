@@ -9,7 +9,10 @@ from cli.ops.cephadm_ansible import (
     exec_ceph_orch_host,
     exec_cephadm_registry_login,
 )
-from cli.utilities.operations import wait_for_osd_daemon_state
+from cli.utilities.operations import (
+    wait_for_ceph_orch_daemon,
+    wait_for_osd_daemon_state,
+)
 
 
 def run(ceph_cluster, **kwargs):
@@ -64,6 +67,22 @@ def run(ceph_cluster, **kwargs):
             exec_ceph_config(installer, playbook, **module_args)
 
         elif module == "ceph_orch_daemon":
+            # cephadm-ansible first looks up the daemon with ``ceph orch ps``.
+            # Wait for that inventory to contain the daemon so a transient empty
+            # result does not fail the module before it performs the operation.
+            # The wrapper considers status 1 to be running.  For stop/restart,
+            # wait for that stable state so it does not race a newly deployed OSD
+            # that is visible but still starting.
+            expected_status = (
+                1 if module_args.get("state") in ("stopped", "restarted") else None
+            )
+            wait_for_ceph_orch_daemon(
+                installer,
+                module_args.get("daemon_type"),
+                module_args.get("daemon_id"),
+                expected_status=expected_status,
+            )
+
             # Wait for OSD to be expected state
             if module_config.get("wait_for_state") and module_args.get(
                 "daemon_type"
@@ -77,7 +96,7 @@ def run(ceph_cluster, **kwargs):
             # Explicitly wait for 60 sec
             time.sleep(60)
 
-            # Eexecute `ceph_orch_daemon` module playbook
+            # Execute `ceph_orch_daemon` module playbook.
             exec_ceph_orch_daemon(installer, playbook, **module_args)
 
         elif module == "cephadm_registry_login":

@@ -55,3 +55,77 @@ def wait_for_osd_daemon_state(client, id, state):
         raise UnexpectedStateError(
             f"Failed to get OSD 'osd.{id}' in '{state}' state within {timeout} sec"
         )
+
+
+def wait_for_ceph_orch_daemon(
+    client,
+    daemon_type,
+    daemon_id,
+    expected_status=None,
+    timeout=300,
+    interval=10,
+):
+    """Wait until a daemon is visible in the orchestrator daemon inventory.
+
+    The orchestrator can briefly return an empty result for a newly deployed daemon,
+    even after the daemon is present in the OSD map.  cephadm-ansible queries this
+    inventory before changing a daemon state, so invoking it during that window makes
+    the module fail before it can perform the requested operation.
+
+    Args:
+        client (CephNode): Node from which to query the orchestrator.
+        daemon_type (str): Daemon type, for example ``osd``.
+        daemon_id (str): Daemon identifier, for example ``1``.
+        expected_status (int): Optional orchestrator status, where ``1`` is running
+            and ``0`` is stopped. This matches the status values consumed by the
+            cephadm-ansible ``ceph_orch_daemon`` module.
+        timeout (int): Maximum number of seconds to wait.
+        interval (int): Number of seconds between attempts.
+
+    Returns:
+        dict: The matching daemon record.
+
+    Raises:
+        UnexpectedStateError: If the daemon is not visible before the timeout.
+    """
+    daemon_name = f"{daemon_type}.{daemon_id}"
+    for w in WaitUntil(timeout=timeout, interval=interval):
+        output = Ceph(client).orch.ps(
+            daemon_type=daemon_type,
+            daemon_id=daemon_id,
+            format="json",
+            refresh=True,
+        )
+        try:
+            daemons = json.loads(output) if output else []
+        except (TypeError, json.JSONDecodeError):
+            daemons = []
+
+        for daemon in daemons:
+            status = daemon.get("status")
+            if daemon.get("daemon_name") == daemon_name and (
+                expected_status is None or status == expected_status
+            ):
+                log.info(
+                    f"Daemon '{daemon_name}' is visible to the orchestrator "
+                    f"with status '{status}' "
+                    f"(status_desc='{daemon.get('status_desc')}')"
+                )
+                return daemon
+
+        expectation = (
+            "be visible"
+            if expected_status is None
+            else f"report status '{expected_status}'"
+        )
+        log.info(f"Waiting for daemon '{daemon_name}' to {expectation}. Retrying")
+
+    if w.expired:
+        expectation = (
+            "visible to the orchestrator"
+            if expected_status is None
+            else f"in orchestrator status '{expected_status}'"
+        )
+        raise UnexpectedStateError(
+            f"Daemon '{daemon_name}' was not {expectation} within {timeout} sec"
+        )
