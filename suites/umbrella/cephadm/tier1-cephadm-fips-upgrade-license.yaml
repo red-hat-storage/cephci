@@ -1,0 +1,96 @@
+# IBMCEPH-22743
+#
+# Conf: conf/umbrella/cephadm/3node-no-client.yaml
+#
+# Runs, in order:
+#   1. Install prerequisites. FIPS stays off so bootstrap can accept the license.
+#   2. Bootstrap the installer with --mon-ip, --skip-dashboard,
+#      --skip-monitoring-stack, --skip-mon-network, --skip-firewalld,
+#      and --automatically-accept-license.
+#   3. Add node1, node2, and node3.
+#   4. Install an ECDSA P-256 orchestrator key. An OpenSSH key cannot be
+#      loaded by the mgr after fips=1, and upgrade start then stops on
+#      offline hosts.
+#   5. Set kernel fips=1 and reboot each node.
+#   6. ceph orch upgrade start --automatically-accept-license to the
+#      IBM 9.2 nightly image.
+#
+# Every test has abort-on-fail: true. The first failure stops the suite,
+# and the tests after it do not run.
+
+tests:
+  - test:
+      name: Setup pre-requisites
+      desc: Setup packages and configuration for cluster deployment
+      module: install_prereq.py
+      abort-on-fail: true
+
+  - test:
+      name: Bootstrap cluster
+      desc: Bootstrap the installer before kernel fips=1 is set
+      module: test_cephadm.py
+      config:
+        steps:
+          - config:
+              service: cephadm
+              command: bootstrap
+              args:
+                mon-ip: node1
+                skip-dashboard: true
+                skip-monitoring-stack: true
+                skip-mon-network: true
+                skip-firewalld: true
+                automatically-accept-license: true
+      destroy-cluster: false
+      abort-on-fail: true
+
+  - test:
+      name: Add hosts
+      desc: Add the cluster nodes before FIPS is enabled
+      module: test_cephadm.py
+      config:
+        steps:
+          - config:
+              service: host
+              command: add_hosts
+              args:
+                attach_ip_address: true
+                labels: apply-all-labels
+      destroy-cluster: false
+      abort-on-fail: true
+
+  - test:
+      name: Register ECDSA orchestrator key
+      desc: Install an ECDSA P-256 key the mgr can load after fips=1
+      module: test_cephadm.py
+      config:
+        steps:
+          - config:
+              service: cephadm
+              command: register_fips_ssh_key
+      destroy-cluster: false
+      abort-on-fail: true
+
+  - test:
+      name: Enable kernel FIPS
+      desc: Set fips=1, reboot, and wait until every host is online
+      module: test_cephadm.py
+      config:
+        steps:
+          - config:
+              service: cephadm
+              command: enable_kernel_fips
+      destroy-cluster: false
+      abort-on-fail: true
+
+  - test:
+      name: Upgrade start on FIPS
+      desc: IBMCEPH-22743 ceph orch upgrade start --automatically-accept-license
+      module: test_cephadm.py
+      config:
+        steps:
+          - config:
+              service: cephadm
+              command: fips_upgrade_start
+      destroy-cluster: false
+      abort-on-fail: true

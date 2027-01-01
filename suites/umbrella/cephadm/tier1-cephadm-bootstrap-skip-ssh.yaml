@@ -1,0 +1,85 @@
+# IBMCEPH-21010
+# IBMCEPH-21884
+#
+# Conf: conf/umbrella/cephadm/3node-no-client.yaml
+#
+# Runs, in order:
+#   1. Install prerequisites.
+#   2. Bootstrap the installer with --skip-ssh, --skip-dashboard,
+#      --skip-monitoring-stack, --skip-mon-network, --skip-firewalld,
+#      and --automatically-accept-license.
+#   3. Generate an orchestrator SSH key, install it on the nodes, and
+#      register it with the mgr. --skip-ssh does not create this key.
+#   4. Add node1, node2, and node3.
+#   5. Apply OSDs on all available devices.
+#
+# Every test has abort-on-fail: true. The first failure stops the suite,
+# and the tests after it do not run.
+
+tests:
+  - test:
+      name: Setup pre-requisites
+      desc: Setup packages and configuration for cluster deployment
+      module: install_prereq.py
+      abort-on-fail: true
+
+  - test:
+      name: Bootstrap with skip-ssh
+      desc: IBMCEPH-21010 IBMCEPH-21884 bootstrap --mon-ip --skip-ssh --automatically-accept-license
+      module: test_cephadm.py
+      config:
+        steps:
+          - config:
+              service: cephadm
+              command: bootstrap
+              args:
+                mon-ip: node1
+                skip-ssh: true
+                skip-dashboard: true
+                skip-monitoring-stack: true
+                skip-mon-network: true
+                skip-firewalld: true
+                automatically-accept-license: true
+      destroy-cluster: false
+      abort-on-fail: true
+
+  - test:
+      name: Register SSH key after skip-ssh bootstrap
+      desc: Generate an orchestrator key and install it on the nodes
+      module: test_cephadm.py
+      config:
+        steps:
+          - config:
+              service: cephadm
+              command: register_ssh_key
+      destroy-cluster: false
+      abort-on-fail: true
+
+  - test:
+      name: Add hosts after skip-ssh bootstrap
+      desc: Add the cluster nodes once bootstrap --skip-ssh has completed
+      module: test_cephadm.py
+      config:
+        steps:
+          - config:
+              service: host
+              command: add_hosts
+              args:
+                attach_ip_address: true
+                labels: apply-all-labels
+      destroy-cluster: false
+      abort-on-fail: true
+
+  - test:
+      name: Apply OSDs after skip-ssh bootstrap
+      desc: Apply OSDs on all available devices after the hosts are added
+      module: test_cephadm.py
+      config:
+        steps:
+          - config:
+              service: osd
+              command: apply
+              args:
+                all-available-devices: true
+      destroy-cluster: false
+      abort-on-fail: true
