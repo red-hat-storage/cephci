@@ -123,8 +123,9 @@ tests:
           min_somaxconn: 512
           fail_on_low_somaxconn: true
           # fill + steady IO — quick fill; the smoke validates the engine,
-          # not cluster capacity
-          fill_target_raw_percent: 5.0
+          # not cluster capacity. 2% raw of the 50-GiB-volume conf
+          # (~52.7 TiB) is ~1 TiB written; the full 249 suite keeps 20%.
+          fill_target_raw_percent: 2.0
           fill_timeout: 86400
           fill_poll_sec: 60
           object_size: 4194304
@@ -155,7 +156,7 @@ tests:
       name: TC-B3 client fill + steady IO (engine knobs on)
       desc: >
         TC-B3: half the clients fill via RGW (fastEC pool), half via NFS
-        until ~5% raw; then all clients run 70% read + 30% write with the
+        until ~2% raw; then all clients run 70% read + 30% write with the
         engine knobs (concurrency=4, hot-object target, Pareto skew).
       module: cephadm_agent.test_agent_scale_burst_fill.py
       abort-on-fail: true
