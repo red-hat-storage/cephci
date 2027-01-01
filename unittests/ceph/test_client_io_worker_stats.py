@@ -208,9 +208,12 @@ def test_nfs_store_names_unique_under_threads():
 
 
 def test_s3_store_pool_sized_to_concurrency():
-    """The boto3 client mirrors test_rgw_scale_pressure's config: no SDK
+    """The boto3 client mirrors test_rgw_scale_pressure's intent: no SDK
     retries (each attempt surfaces once in the error/latency stats) and a
-    connection pool sized to the concurrency knob."""
+    connection pool sized to the concurrency knob. NOTE: botocore's
+    standard mode normalizes max_attempts: 1 to total_max_attempts: 2
+    (one hidden retry) - max_attempts: 0 is the true single-attempt
+    config, which is what this asserts."""
     pytest.importorskip("boto3")
     store = w.S3Store(
         {
@@ -225,4 +228,4 @@ def test_s3_store_pool_sized_to_concurrency():
     )
     config = store.client.meta.config
     assert config.max_pool_connections == 8  # max(8, concurrency)
-    assert config.retries == {"max_attempts": 1}
+    assert config.retries == {"total_max_attempts": 1, "mode": "standard"}

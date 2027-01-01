@@ -185,8 +185,10 @@ threads run the fill/steady loops while the main thread stays the director
 the v1 stats keys behave identically at any concurrency, and `concurrency=1`
 keeps the serial ordering guarantees (exact fill limits, no read/delete
 races). The s3 transport sizes its boto3 pool to match and disables SDK
-retries (`max_attempts=1`, mirroring `test_rgw_scale_pressure`), so every
-attempt surfaces once in the latency/error stats. Above 1: fill limits may
+retries (`max_attempts=0` — one total attempt; botocore's standard mode
+normalizes the RGW suite's `max_attempts=1` to two total attempts, i.e. one
+hidden retry), so every attempt surfaces once in the latency/error stats.
+Above 1: fill limits may
 overshoot by up to one object per thread, and a racing read can surface a
 just-deleted object as NoSuchKey — documented semantics, not bugs.
 

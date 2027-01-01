@@ -54,10 +54,11 @@ now so consumers can be written against one schema shape.
 Concurrency (``concurrency`` config key, default 1): N op threads per
 worker, each running the fill/steady op loop against the shared store. The
 s3 transport sizes its boto3 connection pool to match and disables SDK
-retries (``max_attempts=1``, mirroring test_rgw_scale_pressure's client) so
-every attempt surfaces in the latency/error stats exactly once - SDK
-retries would hide the transient errors and distort the p99 the ladder
-gates watch. The main thread stays the director (mode file, apply-once
+retries (``max_attempts=0`` - one total attempt; note botocore's standard
+mode normalizes test_rgw_scale_pressure's ``max_attempts=1`` to
+total_max_attempts=2, i.e. one hidden retry) so every attempt surfaces in
+the latency/error stats exactly once - SDK retries would hide the transient
+errors and distort the p99 the ladder gates watch. The main thread stays the director (mode file, apply-once
 knob overrides, stats flush), so the mode-file contract and the v1 stats
 keys behave identically at any concurrency, and ``concurrency`` is
 recorded in the stats JSON. At concurrency=1 op ordering matches the old
@@ -90,8 +91,23 @@ STATS_VERSION = 2
 # multi-day soaks. Module-level (not an attribute) so consumers can validate
 # snapshots against the same edges the worker used.
 LATENCY_BUCKETS_MS = [
-    1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024,
-    2048, 4096, 8192, 16384, 32768, 65536,
+    1,
+    2,
+    4,
+    8,
+    16,
+    32,
+    64,
+    128,
+    256,
+    512,
+    1024,
+    2048,
+    4096,
+    8192,
+    16384,
+    32768,
+    65536,
 ]
 
 # op types carrying latency/error stats. "list" carries no traffic yet (it
@@ -113,9 +129,7 @@ class OpLatencyStats(object):
     def __init__(self, ring_size=4096):
         self._lock = threading.Lock()
         self._ring = {op: deque(maxlen=ring_size) for op in OP_TYPES}
-        self._buckets = {
-            op: [0] * (len(LATENCY_BUCKETS_MS) + 1) for op in OP_TYPES
-        }
+        self._buckets = {op: [0] * (len(LATENCY_BUCKETS_MS) + 1) for op in OP_TYPES}
         self._n = {op: 0 for op in OP_TYPES}
         self._max = {op: 0.0 for op in OP_TYPES}
 
@@ -395,9 +409,13 @@ class S3Store(object):
         from botocore.config import Config
 
         s3cfg = cfg["s3"]
-        # concurrency-sized pool, SDK retries off: the worker counts and
-        # times every attempt itself (A1.2, mirroring
-        # test_rgw_scale_pressure's client config)
+        # concurrency-sized pool, SDK retries fully off: the worker counts
+        # and times every attempt itself (A1.2, mirroring the intent of
+        # test_rgw_scale_pressure's client). NOTE: botocore's standard
+        # retry mode normalizes that suite's max_attempts: 1 to
+        # total_max_attempts: 2 - one hidden retry per op; max_attempts: 0
+        # is the true single-attempt config, which is what an engine that
+        # gates on per-attempt latency/error stats needs.
         max_pool = max(8, int(cfg.get("concurrency", 1)))
         self.client = boto3.client(
             "s3",
@@ -408,7 +426,7 @@ class S3Store(object):
             config=Config(
                 connect_timeout=30,
                 read_timeout=600,
-                retries={"max_attempts": 1},
+                retries={"max_attempts": 0},
                 max_pool_connections=max_pool,
             ),
         )
