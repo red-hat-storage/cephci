@@ -144,6 +144,25 @@ COLLECTOR = os.path.join(
 )
 
 
+def test_pgrep_safe_pattern():
+    """The -f pattern is bracket-escaped so the wrapping shell's cmdline
+    (which carries the command string) can never self-match - the
+    CI-caught Linux/procps failure where pgrep -n returned the already-
+    dead substitution subshell and every ps errored."""
+    assert (
+        collector.pgrep_safe_pattern("soak-climb-marker-x") == "[s]oak-climb-marker-x"
+    )
+    assert collector.pgrep_safe_pattern("ganesha") == "[g]anesha"
+    # the escaped form must NOT match the literal escaped spelling, but
+    # must still match the plain target string
+    import re
+
+    escaped = collector.pgrep_safe_pattern("ganesha")
+    assert re.search(escaped, "ganesha.nfsd")
+    assert not re.search(escaped, "pgrep -n -f {0}".format(escaped))
+    assert collector.pgrep_safe_pattern("") == ""
+
+
 def _run_collector(out_dir, marker, seconds, code=None, interval=0.2):
     """Spawn the target process + collector, sample for `seconds`, stop,
     return the parsed samples."""

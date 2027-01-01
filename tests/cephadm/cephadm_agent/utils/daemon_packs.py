@@ -44,6 +44,7 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 from cephadm_agent.helpers import get_node_for_host, log, shell
+from cephadm_agent.utils.soak_collector import pgrep_safe_pattern
 
 
 def utc_now() -> str:
@@ -417,9 +418,14 @@ class ProcessPack(DaemonPack):
                 'echo "threads $(ls /proc/$pid/task 2>/dev/null | wc -l) '
                 'fds $(ls /proc/$pid/fd 2>/dev/null | wc -l)"; '
             )
-        cmd = self.PS_CMD.format(
-            pgrep_args=self.pgrep_args, pg=self.pgrep_target, extra=extra
-        )
+        # -f patterns are bracket-escaped: over ssh the remote wrapper's
+        # cmdline carries the command, and procps pgrep -n -f would return
+        # the just-forked (already dead) substitution subshell on Linux
+        # hosts - the same CI-caught lesson as soak_collector
+        pattern = self.pgrep_target
+        if "-f" in self.pgrep_args:
+            pattern = pgrep_safe_pattern(pattern)
+        cmd = self.PS_CMD.format(pgrep_args=self.pgrep_args, pg=pattern, extra=extra)
         out, _ = node.exec_command(sudo=True, cmd=cmd, timeout=120, check_ec=False)
         fields = parse_ps_process(out or "")
         threads_fds = {}

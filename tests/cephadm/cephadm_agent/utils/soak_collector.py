@@ -64,6 +64,24 @@ def utc_now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def pgrep_safe_pattern(pattern: str) -> str:
+    """Bracket-escape a pgrep -f pattern so it cannot match the wrapping
+    shell's own cmdline (the classic ps|grep trick).
+
+    On Linux (procps), ``sh -c 'pid=$(pgrep -n -f <pat> || true); ...'``
+    runs the substitution in a subshell whose argv STILL CONTAINS the
+    command string - pgrep -n (newest) returns that subshell, which is
+    dead by the time ps runs, so every sample errors (CI-caught: the
+    controlled-climb test failed with rss_kb=None on Linux while passing
+    on macOS, where bash's subshell execs pgrep directly). ``[s]oak-...``
+    matches the literal in the target's cmdline but never the bracketed
+    spelling in the wrapper's argv.
+    """
+    if not pattern:
+        return pattern
+    return "[{0}]{1}".format(pattern[0], pattern[1:])
+
+
 def _run(cmd, timeout=CMD_TIMEOUT):
     """Shell command -> (stdout, None) or (None, error text)."""
     try:
@@ -171,12 +189,17 @@ def sample_ps(ssh_cmd, hostname, pgrep):
 
 
 def sample_ps_local(pgrep_pattern):
-    """local-ps: (sample_fields, error) against a local process."""
+    """local-ps: (sample_fields, error) against a local process.
+
+    The -f pattern is bracket-escaped (pgrep_safe_pattern) so the
+    wrapping shell cannot self-match on Linux (procps) - see this
+    function's CI-caught lesson in pgrep_safe_pattern's docstring.
+    """
     out, err = _run(
         "pid=$(pgrep -n -f {0} || true); "
         'if [ -n "$pid" ]; then '
         "ps -p $pid -o pid= -o rss= -o %mem= -o %cpu=; else echo none; fi".format(
-            pgrep_pattern
+            pgrep_safe_pattern(pgrep_pattern)
         )
     )
     if err is not None:
