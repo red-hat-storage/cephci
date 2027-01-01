@@ -12,7 +12,7 @@ mode file (plain text):
                       accumulated ``fill_bytes_written`` carries over)
     steady          - mixed IO: ``read_ratio`` (default 0.7) reads of
                       previously written objects, the rest new writes
-    steady read=<r> delete=<d> list=<l> burst=<on>/<off> size=<bytes>
+    steady read=<r> delete=<d> list=<l> burst=<on>/<off> size=<bytes> it=<n>
                     - same, applying the read/write mix, the delete ratio
                       (per steady iteration, after the read/write op, a
                       previously written object is deleted with probability
@@ -20,9 +20,13 @@ mode file (plain text):
                       iteration lists the namespace instead of a
                       read/write, timed under the "list" op type), a
                       burst/idle duty cycle (<on> seconds of ops then <off>
-                      seconds idle, per op thread), and/or the write size
-                      for subsequent writes (the ladder's small/large-file
-                      profiles) until the next directive line
+                      seconds idle, per op thread; both halves required),
+                      and/or the write size for subsequent writes (the
+                      ladder's small/large-file profiles) until the next
+                      directive line; it=<n> is the ladder's iteration tag
+                      (parsed but inert - it makes each iteration's raw
+                      line distinct so the apply-once contract re-applies
+                      `reset`)
     steady reset ...
                     - the bare `reset` token clears the rolling latency
                       rings so the following step's p99 describes that
@@ -387,16 +391,21 @@ def parse_mode_line(value):
 
         fill [ +<bytes> ]
         steady [ read=<ratio> ] [ delete=<ratio> ] [ list=<ratio> ]
-               [ burst=<on_seconds>/<off_seconds> ]
+               [ burst=<on_seconds>/<off_seconds> ] [ it=<n> ]
         stop
 
     Override keys: fill_delta (bytes added to this worker's fill limit),
     read_ratio, delete_ratio, list_ratio, burst_on, burst_off,
-    write_size (bytes; the ladder's small/large-file profiles), and
+    write_size (bytes; the ladder's small/large-file profiles),
+    ladder_iteration (the it=<n> tag - carried but ignored by the
+    director: it exists so each ladder iteration's raw line differs and
+    the apply-once contract re-applies `reset` per iteration), and
     reset_latency (the bare `reset` token clears the rolling latency
     rings so each ladder step's p99 describes that step alone). A bare
     mode word carries no overrides, so the worker keeps its current
-    knob values.
+    knob values. burst_on/burst_off are stored only when BOTH halves
+    parse: a one-sided burst=<on> must never leave the director with
+    burst_on but no burst_off.
     """
     parts = value.split()
     if not parts or parts[0] not in ("fill", "steady", "stop"):
@@ -429,21 +438,35 @@ def parse_mode_line(value):
             continue
         if mode == "steady" and "=" in token:
             key, _, raw = token.partition("=")
-            try:
-                if key == "read":
-                    overrides["read_ratio"] = float(raw)
-                elif key == "delete":
-                    overrides["delete_ratio"] = float(raw)
-                elif key == "list":
-                    overrides["list_ratio"] = float(raw)
-                elif key == "size":
-                    overrides["write_size"] = int(raw)
-                elif key == "burst":
-                    on_raw, _, off_raw = raw.partition("/")
-                    overrides["burst_on"] = float(on_raw)
-                    overrides["burst_off"] = float(off_raw)
-            except ValueError:
-                pass
+            if key == "burst":
+                # both halves must parse before either is stored: a
+                # one-sided burst=<on> would KeyError the director's
+                # unconditional overrides["burst_off"] read and kill
+                # every worker mid-soak
+                on_raw, _, off_raw = raw.partition("/")
+                try:
+                    burst_on = float(on_raw)
+                    burst_off = float(off_raw)
+                except ValueError:
+                    burst_on = burst_off = None
+                if burst_on is not None and burst_off is not None:
+                    overrides["burst_on"] = burst_on
+                    overrides["burst_off"] = burst_off
+            else:
+                try:
+                    if key == "read":
+                        overrides["read_ratio"] = float(raw)
+                    elif key == "delete":
+                        overrides["delete_ratio"] = float(raw)
+                    elif key == "list":
+                        overrides["list_ratio"] = float(raw)
+                    elif key == "size":
+                        overrides["write_size"] = int(raw)
+                    elif key == "it":
+                        # ladder iteration tag - see the grammar note
+                        overrides["ladder_iteration"] = int(raw)
+                except ValueError:
+                    pass
         i += 1
     return mode, overrides
 

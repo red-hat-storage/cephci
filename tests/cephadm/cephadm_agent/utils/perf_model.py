@@ -76,44 +76,47 @@ def record_or_gate(
 ) -> Dict[str, Any]:
     """One measurement against one model.
 
-    Returns the decision dict and UPDATES ``models`` in place (append
-    the point; fit when unfitted). Decision "record" while the model
-    has fewer than ``min_fit_points`` points (or is unfittable), "pass"
-    when |measured - predicted|/predicted <= tolerance_pct, "drift"
-    otherwise - the caller decides whether drift fails the case or
-    warns (the ladder gates on baseline percentages; perf-model drift
-    starts as evidence).
+    Returns the decision dict and UPDATES ``models`` in place. Decision
+    "record" while the model has fewer than ``min_fit_points`` points
+    (or is unfitted), "pass" when |measured - predicted|/predicted <=
+    tolerance_pct, "drift" otherwise - the caller decides whether drift
+    fails the case or warns (the ladder gates on baseline percentages;
+    perf-model drift starts as evidence).
+
+    A drifting point is recorded to ``drift_points`` for triage but is
+    EXCLUDED from the fit: a single wild point (a transient 10x stall,
+    an mgr failover mid-step) must not redefine the model - not just
+    for the current decision, but for the persisted one either.
     """
     model = models.setdefault(key, {"a": None, "b": None, "points": []})
-    points = model["points"]
-    points.append({"n": float(n), "time_sec": float(measured_time)})
+    n = float(n)
+    measured_time = float(measured_time)
     decision = "record"
-    expected = None
-    if len(points) >= min_fit_points:
-        fit = fit_linear([(p["n"], p["time_sec"]) for p in points])
+    expected = predict(model, n)
+    if expected is not None and expected > 0:
+        drift_pct = 100.0 * abs(measured_time - expected) / expected
+        decision = "pass" if drift_pct <= tolerance_pct else "drift"
+    if decision == "drift":
+        model.setdefault("drift_points", []).append(
+            {"n": n, "time_sec": measured_time, "drift_pct": round(drift_pct, 2)}
+        )
+        return {
+            "decision": "drift",
+            "key": key,
+            "n": n,
+            "measured_sec": measured_time,
+            "predicted_sec": round(expected, 6),
+            "drift_pct": round(drift_pct, 2),
+        }
+    model["points"].append({"n": n, "time_sec": measured_time})
+    if len(model["points"]) >= min_fit_points:
+        fit = fit_linear([(p["n"], p["time_sec"]) for p in model["points"]])
         if fit is not None:
-            # refit on all points; the gate uses the PREVIOUS fit so a
-            # single wild point cannot silently redefine the model
-            prev_a, prev_b = model.get("a"), model.get("b")
             model["a"], model["b"] = round(fit[0], 6), round(fit[1], 6)
-            if prev_a is not None and prev_b is not None:
-                expected = prev_a + prev_b * float(n)
-                if expected > 0:
-                    drift_pct = 100.0 * abs(measured_time - expected) / expected
-                    decision = "pass" if drift_pct <= tolerance_pct else "drift"
-                    if decision == "drift":
-                        return {
-                            "decision": "drift",
-                            "key": key,
-                            "n": float(n),
-                            "measured_sec": float(measured_time),
-                            "predicted_sec": round(expected, 6),
-                            "drift_pct": round(drift_pct, 2),
-                        }
     return {
         "decision": decision,
         "key": key,
-        "n": float(n),
-        "measured_sec": float(measured_time),
+        "n": n,
+        "measured_sec": measured_time,
         "predicted_sec": round(expected, 6) if expected is not None else None,
     }

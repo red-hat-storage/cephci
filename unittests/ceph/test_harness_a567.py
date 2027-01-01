@@ -135,6 +135,29 @@ def test_divergence_check_flags_client_side_climb():
     assert out2["flags"] == []
 
 
+def test_divergence_check_requires_cluster_data():
+    """A missing cluster-side rate is absence, not evidence: with
+    prometheus down, a client p99 climb can never be flagged as
+    'cluster stayed flat' - the flag fabricates divergence the cluster
+    data neither supports nor contradicts."""
+    client_steps = [
+        {"name": "step1", "p99_ms": 10.0},
+        {"name": "step2", "p99_ms": 40.0},  # +300% with no cluster data
+    ]
+    # cluster rates entirely absent (prometheus unreachable)
+    out = ps.divergence_check(client_steps, [{"name": "step1"}, {"name": "step2"}])
+    assert out["flags"] == []
+    # baseline rate present but this step's rate missing
+    out2 = ps.divergence_check(
+        client_steps,
+        [
+            {"name": "step1", "cluster_mbps": 500.0},
+            {"name": "step2", "cluster_mbps": None},
+        ],
+    )
+    assert out2["flags"] == []
+
+
 # ---------------------------------------------------------------------------
 # A6: perf models + worker ladder knobs
 # ---------------------------------------------------------------------------
@@ -158,6 +181,16 @@ def test_perf_model_fit_and_gate():
     d4 = pm.record_or_gate(models, "m1_replay", 300, 200.0, tolerance_pct=10.0)
     assert d4["decision"] == "drift"
     assert d4["drift_pct"] > 50
+    # the drifting point must NOT redefine the stored fit: it lands in
+    # drift_points (triage) while points/(a, b) keep the passing history
+    assert len(model["points"]) == 3  # d1, d2, d3 only
+    assert len(model["drift_points"]) == 1
+    assert model["drift_points"][0]["n"] == 300.0
+    expected = model["a"] + model["b"] * 300.0
+    assert abs(expected - 128.0) < 20.0  # prediction unaffected by the wild point
+    # and the next healthy point gates against the unpolluted model
+    d5 = pm.record_or_gate(models, "m1_replay", 400, 168.0, tolerance_pct=10.0)
+    assert d5["decision"] == "pass"
 
 
 def test_perf_model_io_roundtrip(tmp_path):

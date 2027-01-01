@@ -176,7 +176,11 @@ def divergence_check(
         if base_p99 in (None, 0) or step.get("p99_ms") is None:
             continue
         p99_growth = 100.0 * (step["p99_ms"] - base_p99) / base_p99
-        rate_flat = True
+        # "cluster-side rate stayed flat" requires an actual cluster-side
+        # rate: with prometheus absent (base rate missing, or this step's
+        # rate missing) there is no cluster data to compare against, and
+        # absence must never be reported as divergence evidence
+        rate_flat = False
         if base_rate not in (None, 0) and cluster.get("cluster_mbps") is not None:
             rate_change = 100.0 * abs(cluster["cluster_mbps"] - base_rate) / base_rate
             rate_flat = rate_change <= cluster_flat_pct

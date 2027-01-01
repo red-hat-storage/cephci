@@ -135,6 +135,76 @@ def test_slope_insufficient_samples_is_none():
     assert gate.slope_kb_per_hour(samples, warmup_hours=0, min_samples=20) is None
 
 
+def _err(t, active="mgr.a", host="node1"):
+    """A collector error sample: t/identity/error only - a failed ps or
+    ssh carries no pid (the shape the real collector writes)."""
+    return {
+        "t": t,
+        "active_mgr": active,
+        "hostname": host,
+        "rss_kb": None,
+        "error": "ssh timed out",
+    }
+
+
+def test_error_samples_do_not_split_segments():
+    """A transient ssh timeout or CLI hiccup carries no pid, so it must
+    not fragment the RSS series: keying on the missing pid would turn a
+    2-sample blip mid-soak into three segments and change the reported
+    slope (fragments below min_samples are silently skipped)."""
+    samples = [
+        _mk(1.0, 100),
+        _mk(2.0, 110),
+        _err(2.5),
+        _err(3.0),
+        _mk(4.0, 120),
+    ]
+    segs = gate.segments(samples)
+    assert len(segs) == 1
+    # the error samples stay in the segment (visible in the summary,
+    # skipped by the regression) and never lead a segment
+    assert segs[0][2]["error"] == "ssh timed out"
+    segs = gate.segments([_err(0.5)] + samples)
+    assert len(segs) == 1
+    assert segs[0][0]["rss_kb"] == 100  # leading errors have nothing to join
+
+
+def test_warmup_consumed_segment_is_report_only():
+    """An mgr failover shortly before the gate job ran leaves a segment
+    entirely inside its own warmup window: slope is None, and the
+    enforced gate must PASS - 'no slope' is only a problem when the
+    segment had a full post-warmup window to regress on (the
+    23394/20993 sign-off must not fail on a healthy cluster)."""
+    # healthy 4-hour segment, then a failover 30 minutes before the gate
+    samples = [_mk(t * 3600.0, 100000) for t in range(0, 240, 2)]
+    failover_t = samples[-1]["t"] + 30.0
+    samples += [
+        _mk(failover_t + i * 30.0, 150000, active="mgr.b")
+        for i in range(60)  # 30 min at 30 s cadence: all inside warmup
+    ]
+    report = gate.evaluate_soak(
+        samples, max_rss_slope_kb_per_hour=51200, warmup_hours=1.0, min_samples=20
+    )
+    assert report["gate"] == "pass"
+    assert not report["problems"]
+    assert len(report["segments"]) == 2
+    assert report["segments"][1]["slope_kb_per_hour"] is None  # reported, not gated
+
+
+def test_no_slope_with_full_window_is_a_problem():
+    """Enough post-warmup samples to regress on but zero time variance
+    (a broken collector clock, duplicated timestamps) IS a gate problem:
+    the data cannot be judged and the gate says so instead of silently
+    skipping the segment."""
+    samples = [_mk(0.0, 100000)]
+    samples += [_mk(3700.0, 100000 + i) for i in range(25)]  # one shared timestamp
+    report = gate.evaluate_soak(
+        samples, max_rss_slope_kb_per_hour=51200, warmup_hours=1.0, min_samples=20
+    )
+    assert report["gate"] == "fail"
+    assert "no slope" in report["problems"][0]
+
+
 # ---------------------------------------------------------------------------
 # controlled-climb acceptance (A2.4 harness): real collector, real ps path
 # ---------------------------------------------------------------------------

@@ -405,6 +405,17 @@ class ProcessPack(DaemonPack):
         "else echo none; fi"
     )
 
+    def pgrep_pattern(self, target: Dict[str, str]) -> str:
+        """The pgrep pattern for one target.
+
+        Overridable instead of a settable instance attribute: targets are
+        sampled concurrently by PackMonitor's thread pool, so a pattern
+        that varies per target must be derived from ``target`` here -
+        shared instance state would race (last writer wins, and a
+        cephfs-mirror sample can record the rbd-mirror process).
+        """
+        return self.pgrep_target
+
     def sample_target(self, target: Dict[str, str]) -> Dict[str, Any]:
         hostname = target.get("hostname", "")
         if not hostname:
@@ -422,7 +433,7 @@ class ProcessPack(DaemonPack):
         # cmdline carries the command, and procps pgrep -n -f would return
         # the just-forked (already dead) substitution subshell on Linux
         # hosts - the same CI-caught lesson as soak_collector
-        pattern = self.pgrep_target
+        pattern = self.pgrep_pattern(target)
         if "-f" in self.pgrep_args:
             pattern = pgrep_safe_pattern(pattern)
         cmd = self.PS_CMD.format(pgrep_args=self.pgrep_args, pg=pattern, extra=extra)
@@ -636,6 +647,10 @@ class MirrorPack(ProcessPack):
     """A3.5: cephfs-mirror / rbd-mirror RSS + the series-identity watchdog."""
 
     name = "mirror"
+    # -f patterns: daemon ids are prefixes of the process cmdline, not the
+    # exact -x name (rbd-mirror.node10 -> "rbd-mirror", <fs>.mirror.* ->
+    # "<fs>")
+    pgrep_args = "-n -f"
     MIRROR_TYPES = ("cephfs-mirror", "rbd-mirror")
 
     def __init__(self, installer, ceph_cluster, interval=None):
@@ -651,11 +666,12 @@ class MirrorPack(ProcessPack):
             targets.extend(parse_orch_ps(text or "", daemon_type))
         return targets
 
+    def pgrep_pattern(self, target: Dict[str, str]) -> str:
+        # per-target, never instance state: PackMonitor samples cephfs-
+        # mirror and rbd-mirror targets concurrently
+        return str(target.get("daemon_id", "")).split(".")[0] or "rbd-mirror"
+
     def sample_target(self, target: Dict[str, str]) -> Dict[str, Any]:
-        self.pgrep_target = (
-            str(target.get("daemon_id", "")).split(".")[0] or "rbd-mirror"
-        )
-        self.pgrep_args = "-n -f"
         fields = super().sample_target(target)
         # series-identity watchdog (FM8's harness half): a pid change or a
         # vanished daemon means the series identity reset - record it, the

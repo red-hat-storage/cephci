@@ -200,14 +200,19 @@ provisioned at init if missing, counted in `steady_ops_read_hot`);
 `list_cap` config (G7 listing ops — streaming, never materialized, timed
 under the `list` op type, counted in `steady_ops_list`/`
 `steady_list_entries`); `burst=<on>/<off>` in the mode file (per-op-thread
-duty cycle, gaps-register item 4); `access_skew_alpha` (Pareto rank-skew
+duty cycle, gaps-register item 4 — both halves required; a one-sided
+`burst=<on>` is ignored, never half-applied); `it=<n>` in the mode file
+(ladder iteration tag — parsed but inert; it makes each iteration's raw
+line distinct so the apply-once contract re-applies `reset` per
+iteration); `access_skew_alpha` (Pareto rank-skew
 over the read index, 1.0 = uniform, ~7 ≈ 80/20); large payloads (> 64 KiB)
 repeat a 1 MiB seed block with a per-op salt instead of `os.urandom` per
 op (A1.5 — 64 MiB streams stay cheap; payloads are compressible, no shape
 enables pool compression). The suite-side T9 pin
-(`check_transport_pinned` in scale_burst_ops, set `perf_ladder: true` in
-the worker config) refuses the rados fallback at deploy time — perf
-ladders must run s3/nfs.
+(`check_transport_pinned` in scale_burst_ops — set `perf_ladder: true`
+in the worker config, or suite-level `scale.perf_ladder`, which the
+TC-B3 pass-through maps into it) refuses the rados fallback at deploy
+time — perf ladders must run s3/nfs.
 
 ### client_io_worker architecture and workflow
 

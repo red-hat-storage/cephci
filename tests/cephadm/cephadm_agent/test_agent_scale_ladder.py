@@ -20,7 +20,10 @@ Profiles (worker mode-file directives - the engine knobs from A1):
   admin_list   steady list=1.0                      G7's listing axis
 
 Every step: `reset` clears the rolling latency rings so the step's p99
-describes the step alone; client-side deltas (ops/s, MB/s, p99) come
+describes the step alone, and each iteration's directive carries an
+`it=<n>` tag (parsed but inert) so the worker's apply-once contract
+re-applies `reset` for every iteration of an identical profile line;
+client-side deltas (ops/s, MB/s, p99) come
 from the workers' stats v2 blocks; cluster-side numbers come from the
 A5 prometheus snapshot (recent-window instant queries). The FIRST run
 writes the baseline JSON (ladder_baseline, default the CWD); later runs
@@ -218,8 +221,13 @@ def execute_ladder(ceph_cluster, installer, scale, timings, monitor, orch, agent
         profile_steps = []
         for iteration in range(1, iterations + 1):
             before = _fleet_stats(assignments)
+            # `it=<n>` tags each iteration's directive: a directive line is
+            # applied only when its raw text changes, so an identical line
+            # per iteration would fire `reset` once and leave iterations
+            # 2+ reporting p99 smeared with earlier iterations' samples
+            mode_line = "{0} it={1}".format(profile["mode"], iteration)
             for a in assignments:
-                set_worker_mode(a["node"], profile["mode"])
+                set_worker_mode(a["node"], mode_line)
             time.sleep(step_sec)
             after = _fleet_stats(assignments)
             prom = snapshot_prom(installer, ceph_cluster, queries)
@@ -228,7 +236,7 @@ def execute_ladder(ceph_cluster, installer, scale, timings, monitor, orch, agent
             step = {
                 "profile": profile["name"],
                 "iteration": iteration,
-                "mode": profile["mode"],
+                "mode": mode_line,
                 "client": client,
                 "cluster": cluster,
             }
@@ -256,9 +264,17 @@ def execute_ladder(ceph_cluster, installer, scale, timings, monitor, orch, agent
         else:
             baseline[profile["name"]] = measured
 
-    # restore the suite's steady mix for whatever runs next
+    # restore the suite's steady mix for whatever runs next - every knob
+    # the profiles overrode is restored explicitly: a bare "steady" keeps
+    # the previous knob values, which after admin_listing would leave the
+    # fleet listing-only (list=1.0)
+    steady_read = float(scale.get("read_ratio", 0.7) or 0.7)
+    steady_delete = float(scale.get("steady_delete_ratio", 0.0) or 0.0)
     for a in assignments:
-        set_worker_mode(a["node"], "steady")
+        set_worker_mode(
+            a["node"],
+            "steady read={0} delete={1} list=0.0".format(steady_read, steady_delete),
+        )
 
     # A5.2: client-vs-cluster divergence across the profile medians
     client_steps = []

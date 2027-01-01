@@ -116,10 +116,11 @@ def execute_soak_start(
 
     log.info(
         "PASS soak start: collector alive (heartbeat rss_kb={0}), {1} workers "
-        "in steady, planned gate at {1:.0f}s out ({2} days). Run the gate "
-        "suite ({3}) against this cluster on/after the planned end.".format(
+        "in steady, planned gate at {2:.0f}s out ({3} days). Run the gate "
+        "suite ({4}) against this cluster on/after the planned end.".format(
             heartbeat.get("rss_kb"),
             len(assignments),
+            soak_days * 86400.0,
             soak_days,
             "test_agent_scale_soak_gate.py",
         )

@@ -291,6 +291,53 @@ def test_nfs_pack_samples_threads_and_fds():
     assert sample["fds"] == 94
 
 
+def test_mirror_pack_pattern_is_per_target():
+    """The pgrep pattern is derived per target, never from shared
+    instance state: PackMonitor samples cephfs-mirror and rbd-mirror
+    targets concurrently, and a shared attr would hand one daemon the
+    other's pattern (last writer wins - misattributed RSS and spurious
+    series_reset events in the FM8 watchdog)."""
+    installer = FakeInstaller(
+        {
+            "ceph orch ps --daemon-type rbd-mirror": json.dumps(
+                [
+                    {
+                        "daemon_id": "rbd-mirror.node10",
+                        "daemon_type": "rbd-mirror",
+                        "hostname": "node10",
+                    }
+                ]
+            ),
+            "ceph orch ps --daemon-type cephfs-mirror": json.dumps(
+                [
+                    {
+                        "daemon_id": "cephfs.mirror.node10",
+                        "daemon_type": "cephfs-mirror",
+                        "hostname": "node10",
+                    }
+                ]
+            ),
+        }
+    )
+    # one node serving a different ps row per bracket-escaped pattern
+    node = FakeNode(
+        "node10",
+        {
+            "[c]ephfs": "111  50000  0.1  0.2\n",
+            "[r]bd-mirror": "222  70000  0.1  0.2\n",
+        },
+    )
+    pack = dp.MirrorPack(installer, FakeNodeFactory([node]), interval=1)
+    executor = ThreadPoolExecutor(max_workers=2)
+    pack.run_cycle(executor)
+    by_daemon = {s.get("daemon_id"): s for s in pack.samples if s.get("rss_kb")}
+    assert by_daemon["cephfs.mirror.node10"]["rss_kb"] == 50000
+    assert by_daemon["rbd-mirror.node10"]["rss_kb"] == 70000
+    assert by_daemon["rbd-mirror.node10"]["pid"] == 222
+    # no shared instance state was mutated along the way
+    assert pack.pgrep_target == ""
+
+
 def test_mirror_pack_series_identity_watchdog():
     """A pid change across samples is a series_reset event (FM8's
     harness-side reset detection)."""

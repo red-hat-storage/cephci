@@ -16,10 +16,11 @@ tests pin, proven against real RGW/Ganesha from real clients:
   3. listing mode: ``steady list=1.0`` -> steady_ops_list grows,
      latency.list carries samples, entries counted (G7's op shape)
   4. hot-object mode (when shared_read_target is configured):
-     ``steady read=1.0`` -> every read in the window is a hot read
-     (delta steady_ops_read_hot == delta steady_ops_read) (G6's shape)
-  5. burst duty cycle: ``steady burst=2/3`` -> knobs recorded and ops
-     keep flowing through the burst windows
+     ``steady read=1.0 list=0.0`` -> every read in the window is a hot
+     read (delta steady_ops_read_hot == delta steady_ops_read) (G6's
+     shape); the explicit list=0.0 clears phase 3's sticky list=1.0
+  5. burst duty cycle: ``steady burst=2/3 list=0.0`` -> knobs recorded
+     and ops keep flowing through the burst windows
   6. restore the suite's steady mix; stop the workers when this is the
      suite's last case (engine_smoke_stop_workers, default true)
 """
@@ -160,7 +161,10 @@ def execute_engine_smoke(
     hot_target = scale.get("shared_read_target")
     if hot_target:
         before = _all_stats(assignments)
-        _set_mode(assignments, "steady read=1.0")
+        # list=0.0 is required: steady-mix knobs are sticky, and phase 3's
+        # list=1.0 would otherwise keep every iteration on the listing
+        # branch - no hot read would ever execute
+        _set_mode(assignments, "steady read=1.0 list=0.0")
         stats = fleet(
             lambda s: s.get("steady_ops_read_hot", 0) >= 20, 900, "hot reads flowing"
         )
@@ -184,7 +188,7 @@ def execute_engine_smoke(
         )
 
     # ---- phase 5: burst duty cycle ---------------------------------------
-    _set_mode(assignments, "steady burst=2/3")
+    _set_mode(assignments, "steady burst=2/3 list=0.0")
     fleet(
         lambda s: s.get("burst_on_s") == 2.0 and s.get("burst_off_s") == 3.0,
         300,
@@ -204,10 +208,22 @@ def execute_engine_smoke(
     log.info("phase 5 OK: burst duty cycle on {0} workers".format(len(stats)))
 
     # ---- phase 6: restore the suite's steady mix -------------------------
+    # every knob this TC overrode is restored explicitly: bare mode words
+    # keep the previous knob values, so a bare "steady" would leave the
+    # fleet on read=1.0 (phase 4) and list=1.0 (phase 3)
+    steady_read = float(scale.get("read_ratio", 0.7) or 0.7)
     steady_delete = float(scale.get("steady_delete_ratio", 0.0) or 0.0)
-    restore = "steady delete={0}".format(steady_delete) if steady_delete else "steady"
-    _set_mode(assignments, restore)
-    fleet(lambda s: s.get("mode") == "steady", 300, "steady mix restored")
+    _set_mode(
+        assignments,
+        "steady read={0} delete={1} list=0.0".format(steady_read, steady_delete),
+    )
+    fleet(
+        lambda s: s.get("mode") == "steady"
+        and s.get("read_ratio") == steady_read
+        and s.get("list_ratio") == 0.0,
+        300,
+        "steady mix restored",
+    )
 
     rec.finish(
         t0,

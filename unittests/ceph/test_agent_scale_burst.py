@@ -894,6 +894,23 @@ def test_parse_mode_line_directives():
     # junk values are dropped, not fatal
     assert client_io_worker.parse_mode_line("steady list=oops")[1] == {}
     assert client_io_worker.parse_mode_line("steady burst=bogus")[1] == {}
+    # a one-sided burst line stores NEITHER half: burst_on without
+    # burst_off would KeyError the director's apply block and kill the
+    # worker mid-soak
+    assert client_io_worker.parse_mode_line("steady burst=300")[1] == {}
+    assert client_io_worker.parse_mode_line("steady burst=300/x")[1] == {}
+    # it=<n> ladder iteration tag: parsed (so the grammar is explicit and
+    # testable) but inert - the director has no handler for it
+    assert client_io_worker.parse_mode_line("steady reset size=4096 read=0.5 it=2") == (
+        "steady",
+        {
+            "write_size": 4096,
+            "read_ratio": 0.5,
+            "reset_latency": True,
+            "ladder_iteration": 2,
+        },
+    )
+    assert client_io_worker.parse_mode_line("steady it=oops")[1] == {}
 
 
 def test_client_io_worker_fill_bump_and_delete_stream():
