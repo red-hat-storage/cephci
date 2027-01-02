@@ -16,7 +16,9 @@ the resources when complete.
    :caption: Contents:
 
    source/Introduction.rst
+   source/architecture.rst
    source/development_guidelines.rst
+   source/solid_assessment.rst
    source/contribution_guidelines.rst
    source/getting_started.rst
    source/github_guidelines.rst
