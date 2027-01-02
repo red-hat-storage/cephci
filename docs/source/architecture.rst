@@ -57,6 +57,101 @@ Component Overview
 ``pipeline/``
     Jenkins pipeline definitions that drive CI runs.
 
+Framework Classes and Objects
+-----------------------------
+
+The object model lives in ``ceph/ceph.py`` and ``ceph/ceph_admin/``. Tests
+receive instances of these classes through the ``run()`` entry point and use
+them to inspect and drive the cluster.
+
+Cluster and node objects (ceph/ceph.py)
+========================================
+
+``Ceph``
+    Representation of a Ceph cluster: a name, the list of ``CephNode``
+    objects and the RHCS version under test. It is the object passed to
+    every test as ``ceph_cluster``. Role-based accessors such as
+    ``get_nodes(role)``, ``get_ceph_object(role)`` and
+    ``get_ceph_objects(role)`` return the matching nodes/objects, and
+    helpers like ``get_osd_device()``, ``get_node_by_hostname()`` and
+    ``get_cluster_networks()`` answer cluster-level questions.
+
+``CephNode``
+    A single cluster node: addresses (IPv4/IPv6 with ``use_ipv6`` for
+    dual-stack OpenStack), hostname, ``RolesContainer`` role and the
+    attached ``NodeVolume`` devices. Authentication is key-based only.
+    Its most used method is ``exec_command()``, which runs a command over
+    SSH and returns ``(stdout, stderr)`` — or the exit code when
+    ``long_running`` is set — raising ``CommandFailed`` when ``check_ec``
+    is enabled and the exit code is non-zero. It also provides file
+    upload/download helpers, LVM creation for OSD devices, firewall
+    configuration and repository setup. ``__getstate__``/``__setstate__``
+    make it picklable, which is what the ``--store``/``--reuse`` workflow
+    serializes.
+
+``SSHConnectionManager``
+    The paramiko connection layer behind ``CephNode``. Password
+    authentication is deliberately unsupported — every host must authorize
+    the runner's public key. Connections carry an outage timeout with
+    automatic retry.
+
+``RolesContainer``
+    Holds one or more roles for a node. It is iterable, and the ``==``
+    operator behaves like ``in`` — ``node.role == "osd"`` is true when the
+    node has the ``osd`` role among possibly several others.
+
+``NodeVolume``
+    A disk attached to a node, with ``FREE``/``ALLOCATED`` status. OSD
+    creation draws from the node's free volumes.
+
+Exceptions
+    ``CommandFailed`` (non-zero exit code with ``check_ec``),
+    ``TimeoutException``, ``SocketTimeoutException`` and
+    ``ResourceNotFoundError`` are the framework's error vocabulary; tests
+    catch these to assert failure conditions.
+
+Ceph object model
+=================
+
+``CephObject`` is a thin proxy that binds a role to a ``CephNode`` and
+exposes ``exec_command``. The framework specialises it as:
+
+* ``CephDemon`` — a daemon instance (mon, mgr, rgw, mds, nfs, grafana),
+  tracking whether it is containerized.
+* ``CephOsd`` — an OSD tied to a specific device; the factory allocates a
+  free ``NodeVolume`` for it.
+* ``CephClient`` and ``CephInstaller`` — the client and installer roles.
+
+``CephObjectFactory`` maps a role string to the right class
+(``DEMON_ROLES`` are mon/osd/mgr/rgw/mds/nfs/grafana; unknown roles fall
+back to a generic ``CephObject``). ``Ceph.get_ceph_object(role)`` is the
+usual way tests obtain these.
+
+cephadm interface (ceph/ceph_admin/)
+====================================
+
+``CephAdmin`` glues the cephadm CLI to CephCI. It is composed of
+``BootstrapMixin``, ``ShellMixin`` and ``RegistryLoginMixin`` and wraps a
+``Ceph`` cluster plus the test ``config``. Operation wrappers
+(``bootstrap``, ``host``, ``osd``, ``mon``, ``rgw``, ...) render Jinja
+service specs from ``jinja_templates/`` and execute the commands on the
+installer node. Suite entries dispatch to these wrappers via
+``fetch_method()`` using the ``ceph.<module>`` key, which is how a single
+test module can drive arbitrary cluster operations. ``CephCLI`` extends
+``CephAdmin`` for direct ``ceph`` CLI access.
+
+Supporting objects
+==================
+
+* ``WinNode`` (``ceph/clients.py``) — a Windows iSCSI initiator node.
+  It is the one exception to key-based authentication, connecting with a
+  password over PowerShell.
+* ``CephTestManifest`` (``cephci/utils/build_info.py``) — describes the
+  artifact under test: product (community/redhat/ibm), release, build
+  type and platform, resolved from the QE ceph manifest.
+* ``Log`` (``utility/log.py``) — the logging wrapper used across the
+  framework and tests.
+
 High-Level Workflows
 --------------------
 
