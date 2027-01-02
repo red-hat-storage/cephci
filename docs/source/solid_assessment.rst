@@ -93,8 +93,9 @@ O — Open/Closed Principle
 
 * Cloud selection is an if/elif chain in ``run.py``'s ``create_nodes()``
   and cleanup paths — ``openstack``, ``ibmc``, ``aws``, ``onecloud``,
-  ``ocpvirt``. Adding a sixth cloud means modifying ``run.py`` in at
-  least two places instead of adding a ``compute/`` module.
+  ``ocpvirt``, ``baremetal``. Adding a seventh cloud means modifying
+  ``run.py`` in at least two places instead of adding a ``compute/``
+  module.
 * ``CephObjectFactory.create_ceph_object()`` maps roles to classes with
   an if-chain over hardcoded role names; a new daemon role requires
   editing the factory.
