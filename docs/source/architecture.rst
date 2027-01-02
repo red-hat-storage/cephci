@@ -236,5 +236,5 @@ Where to go next
 * ``development_guidelines.rst`` — design principles for test development.
 * The repository's ``CLAUDE.md`` — commands and workflow rules for working
   on CephCI itself.
-* The repository's ``CLAUDE.md`` — commands and workflow rules for working
-  on CephCI itself.
+* ``solid_assessment.rst`` — how well the framework follows the design
+  principles described in the development guidelines.
