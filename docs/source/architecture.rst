@@ -20,7 +20,8 @@ Component Overview
 
 ``suites/``
     Test suite definitions, one directory per Ceph release (jewel,
-    luminous, nautilus, pacific, quincy, reef, squid, tentacle, umbrella).
+    luminous, nautilus, pacific, quincy, reef, squid, tentacle, umbrella)
+    plus ``onecloud`` and ``compaction``.
 
 ``tests/``
     Test modules. Each module exposes a ``run()`` function that the
