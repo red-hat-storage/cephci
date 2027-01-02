@@ -30,6 +30,8 @@ yamllint -d relaxed --no-warnings .
 tox -e py312-coverage
 ```
 
+CI parity is tox's python3.12 env: `.tox/py312/bin/python -m pytest unittests`. If pytest collection fails with `ModuleNotFoundError` for repo packages (e.g. `cephci.utils`, `kubernetes`), the venv's editable install is stale — typically after the repo directory moved — refresh it with `python3 -m pip install --no-deps --no-build-isolation -e .`.
+
 Code style: `black` formatting, `isort` with `--profile black`, flake8 max line length 120. Unit tests live in `unittests/` (mirrors top-level package layout: `unittests/ceph/`, `unittests/utility/`, ...).
 
 To execute an actual test suite you need cloud credentials and a run like:
