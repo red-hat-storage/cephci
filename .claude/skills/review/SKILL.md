@@ -21,6 +21,6 @@ Follow the review-then-fix loop for this repo.
 **Phase 2 — Fix (only after user approval)**
 
 5. Wait for the user to approve the findings (all or a subset).
-6. Fix each approved finding in a **separate commit** (one concern per commit), running the full tox gate before each: `python3 -m flake8` + `pytest unittests` must pass, and changed modules must import cleanly.
+6. Fix each approved finding in a **separate commit** (one concern per commit), running the full tox gate before each: `pytest unittests`, `python3 -m flake8`, `python3 -m isort --profile black -c .`, `python3 -m black --check --diff .` and `python3 -m yamllint -d relaxed --no-warnings .` must pass, and changed modules must import cleanly.
 7. Commit with `git commit -s` (DCO trailer; GPG signing is on). Keep `git add` and `git commit` as separate commands so the pre-commit hook sees the staged files.
 8. Report the final state: findings fixed/skipped, commit hashes, test results.

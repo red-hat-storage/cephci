@@ -7,7 +7,7 @@ description: Run the pre-commit gate (flake8, import checks, pytest) and create 
 
 Commit staged (or given) changes following the repo's commit rules. Never commit if a gate fails — fix first.
 
-1. **Tox gate**: run `python3 -m flake8` on all changed Python files, then `pytest unittests` (full suite). Fix all failures before proceeding.
+1. **Tox gate**: `pytest unittests` (full suite), `python3 -m flake8`, `python3 -m isort --profile black -c .`, `python3 -m black --check --diff .` and `python3 -m yamllint -d relaxed --no-warnings .` — the same checks the tox env runs. Fix all failures before proceeding.
 2. **Import check**: verify every changed Python module imports cleanly — `python3 -c "import <module>"` with the repo root on `sys.path` (packages only; `python3 -m py_compile` for scripts). Optionally configure a local PreToolUse hook (in `.claude/settings.local.json`) to enforce this on `git commit` — it is not part of the repo, so don't rely on it existing.
 3. **Split staged changes into logical commits**, one concern per commit. Do not mix unrelated changes.
 4. **Sign and sign off**: commits must be GPG-signed (`git config commit.gpgsign true` if not already set) and include the DCO trailer — use `git commit -s`.

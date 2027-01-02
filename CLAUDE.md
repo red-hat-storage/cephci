@@ -68,7 +68,7 @@ Conventions worth knowing:
 
 ## Commit Rules
 
-- Before any commit, run the tox gate (flake8 + pytest). Never commit if lint or tests fail.
+- Before any commit, run the tox gate: `pytest unittests` + flake8 + isort + black + yamllint (the same set the tox env runs). Never commit if lint or tests fail.
 - Explicit pre-commit checklist, every time: (1) flake8 on changed files, (2) import-check every changed Python module (e.g. `python -c "import <module>"`) to catch rename/import breakage, (3) run the new/related unit tests, (4) proofread the commit message for typos.
 - Sign all commits (`git config commit.gpgsign true`) and include DCO `Signed-off-by:` trailers (see DCO.md; `git commit -s`). Verify signing works before the first push.
 - Split changes into logical commits, one concern per commit, and maintain a PR description doc per branch.
