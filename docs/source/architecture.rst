@@ -174,7 +174,7 @@ Suite execution (run.py)
    wraps them in ``CephNode`` objects with managed SSH connections.
 
 4. **Cluster state handling** — with ``--store``, the deployed cluster state
-   is pickled under ``cephci/rerun/``. A later run with ``--reuse <file>``
+   is pickled under ``rerun/`` in the working directory. A later run with ``--reuse <file>``
    skips provisioning, unpickles the nodes and reconnects to them, allowing
    additional suites to run against an existing cluster. ``--skip-cluster``
    runs tests against an already-deployed cluster.
